@@ -2,9 +2,11 @@
 //! exclusively through the `rightsize` crate, never the docker CLI or
 //! `bollard`.
 //!
-//! `RIGHTSIZE_BACKEND=docker` is required: sundog's gossip is UDP, and
-//! rightsize's microsandbox network emulation relays TCP only. Every CI job
-//! running `tests/container_*` sets it; see `.github/workflows`.
+//! `RIGHTSIZE_BACKEND=docker` is required: every sundog node gossips with
+//! and dials every other, and rightsize's microsandbox network emulation
+//! links a container only to those already running when it starts, one TCP
+//! connection at a time per link. Every CI job running `tests/container_*`
+//! sets it; see `.github/workflows`.
 #![allow(dead_code)]
 
 use std::future::Future;

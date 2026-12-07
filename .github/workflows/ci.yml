@@ -152,9 +152,11 @@ jobs:
   # Container-backed multi-node suite, exclusively through the `rightsize`
   # crate — no docker CLI, no bollard. Separate job because it needs the
   # musl target/toolchain and a container backend that the other lanes
-  # don't. RIGHTSIZE_BACKEND=docker: sundog's gossip is UDP, and rightsize's
-  # microsandbox network emulation relays TCP only, so the docker backend is
-  # the one that actually carries chitchat's traffic. Hosted GitHub runners
+  # don't. RIGHTSIZE_BACKEND=docker: every sundog node gossips with and dials
+  # every other, and rightsize's microsandbox network emulation links a
+  # container only to those already running when it starts, one TCP
+  # connection at a time per link, so the docker backend is the one that
+  # carries a full mesh. Hosted GitHub runners
   # have both KVM and docker, so the default SUNDOG_TEST_BASE_IMAGE
   # (alpine:3.22) pulls fine here.
   containers:
