@@ -24,6 +24,7 @@ mod request_handler;
 mod resolvers;
 mod serve_chunks;
 mod solo;
+mod turns;
 mod warmth;
 
 /// A single-node cluster over loopback, the common case for a test that

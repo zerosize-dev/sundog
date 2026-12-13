@@ -3,6 +3,26 @@
 All notable changes to this project are documented in this file. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+
+- **A write burst keeps gossip running and loses no writes to a false
+  departure.** The inbound dispatch loop and each cache's fan-out drained
+  their whole backlog in one poll, since every await inside resolves at once
+  while a backlog lasts, and a burst held a runtime worker for over a
+  second. Gossip on the same runtime missed heartbeats, the failure detector
+  declared live peers dead for a moment, and the mesh dropped the
+  replication frames queued for them, losing the writes whose only record
+  those frames were. The fan-out collapses each key's writes across the
+  whole backlog and sends it in turns of at most 1,024 writes; the inbound
+  loop applies a coalesced run once it holds 1,024 records and counts every
+  record, invalidation and refresh hint it handles toward a turn of 1,024.
+  Both yield to the runtime between turns. The distributed demo's preload
+  yields after each batch for the same reason. The weekly Scale run lost
+  about 87,000 of its 4 million keys this way during the preload and failed
+  its gate.
+
 ## [0.6.13] – 2026-11-27
 
 ### Security

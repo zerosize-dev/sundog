@@ -1,6 +1,7 @@
 //! The inbound loop: a wedged peer stalls neither it nor shutdown, and the re-forward lanes behind it.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures::SinkExt as _;
 use tokio::net::TcpStream;
@@ -8,8 +9,10 @@ use tokio::task::JoinHandle;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
 use super::background::wire_record_for_u32;
+use super::turns::spawn_probe;
 use super::*;
 use crate::cluster::inbound::inbound_loop;
+use crate::cluster::turns::TURN_RECORDS;
 use crate::hlc::Hlc;
 use crate::net::test_support::{BucketPullHandler, peer_at};
 use crate::wire::{Msg, WireRecord};
@@ -25,11 +28,23 @@ enum Applied {
 }
 
 /// A [`ShardOps`] double with an ownership view that records every
-/// invalidation and apply call it receives. Everything else panics if called.
+/// invalidation and apply call it receives, and the value of `ticks` at each.
+/// Everything else panics if called.
 struct ViewShard {
     view: Arc<OwnershipView>,
     invalidated: Arc<Mutex<Vec<Bytes>>>,
     applied: Arc<Mutex<Vec<Applied>>>,
+    ticks: Arc<AtomicUsize>,
+    ticks_seen: Arc<Mutex<Vec<usize>>>,
+}
+
+impl ViewShard {
+    fn note_tick(&self) {
+        self.ticks_seen
+            .lock()
+            .expect("fixture mutex is never poisoned")
+            .push(self.ticks.load(Ordering::Relaxed));
+    }
 }
 
 impl ShardOps for ViewShard {
@@ -37,6 +52,7 @@ impl ShardOps for ViewShard {
         Box::pin(async {})
     }
     fn apply_remote_batch(&self, recs: Vec<WireRecord>) -> futures::future::BoxFuture<'_, ()> {
+        self.note_tick();
         self.applied
             .lock()
             .expect("fixture mutex is never poisoned")
@@ -44,6 +60,7 @@ impl ShardOps for ViewShard {
         Box::pin(async {})
     }
     fn apply_forwarded_batch(&self, recs: Vec<WireRecord>) -> futures::future::BoxFuture<'_, ()> {
+        self.note_tick();
         self.applied
             .lock()
             .expect("fixture mutex is never poisoned")
@@ -51,10 +68,15 @@ impl ShardOps for ViewShard {
         Box::pin(async {})
     }
     fn invalidate(&self, key: Bytes, _ver: Hlc) -> futures::future::BoxFuture<'_, ()> {
+        self.note_tick();
         self.invalidated
             .lock()
             .expect("fixture mutex is never poisoned")
             .push(key);
+        Box::pin(async {})
+    }
+    fn refresh_hint(&self, _key: Bytes, _ver: Hlc) -> futures::future::BoxFuture<'_, ()> {
+        self.note_tick();
         Box::pin(async {})
     }
     fn ownership_view(&self) -> Option<Arc<OwnershipView>> {
@@ -135,19 +157,39 @@ type RecordingRegistry = (
 
 /// [`shard_registry`] plus the log of apply calls the shard receives.
 fn recording_registry(view: &Arc<OwnershipView>) -> RecordingRegistry {
+    let (shards, invalidated, applied, _ticks_seen) =
+        probed_registry(view, &Arc::new(AtomicUsize::new(0)));
+    (shards, invalidated, applied)
+}
+
+/// A [`RecordingRegistry`] plus the value of the probe's tick counter at each
+/// apply and invalidation the shard received.
+type ProbedRegistry = (
+    ShardRegistry,
+    Arc<Mutex<Vec<Bytes>>>,
+    Arc<Mutex<Vec<Applied>>>,
+    Arc<Mutex<Vec<usize>>>,
+);
+
+/// [`recording_registry`] whose shard also logs the value of `ticks` at each
+/// apply and invalidation it receives, returned last.
+fn probed_registry(view: &Arc<OwnershipView>, ticks: &Arc<AtomicUsize>) -> ProbedRegistry {
     let invalidated = Arc::new(Mutex::new(Vec::new()));
     let applied = Arc::new(Mutex::new(Vec::new()));
+    let ticks_seen = Arc::new(Mutex::new(Vec::new()));
     let shard: Arc<dyn ShardOps> = Arc::new(ViewShard {
         view: Arc::clone(view),
         invalidated: Arc::clone(&invalidated),
         applied: Arc::clone(&applied),
+        ticks: Arc::clone(ticks),
+        ticks_seen: Arc::clone(&ticks_seen),
     });
     let shards: ShardRegistry = Arc::new(RwLock::new(HashMap::new()));
     shards
         .write()
         .expect("lock")
         .insert(SmolStr::new("users"), shard);
-    (shards, invalidated, applied)
+    (shards, invalidated, applied, ticks_seen)
 }
 
 fn small_outbox() -> ClusterConfig {
@@ -774,12 +816,23 @@ mod reforwarder {
 /// An inbound loop on node 1 that is handed `messages` in one burst, then
 /// drained and cancelled: the apply calls its shard received, in order.
 async fn applied_from_one_burst(messages: Vec<InboundMsg>) -> Vec<Applied> {
+    probed_burst(messages, &Arc::new(AtomicUsize::new(0)))
+        .await
+        .0
+}
+
+/// [`applied_from_one_burst`], also answering the value of `ticks` at each
+/// apply and invalidation the shard received.
+async fn probed_burst(
+    messages: Vec<InboundMsg>,
+    ticks: &Arc<AtomicUsize>,
+) -> (Vec<Applied>, Vec<usize>) {
     let view = Arc::new(OwnershipView::compute(
         NodeId::from(1),
         vec![NodeId::from(1), NodeId::from(2)],
         std::num::NonZeroU8::new(2).expect("nonzero"),
     ));
-    let (shards, _invalidated, applied) = recording_registry(&view);
+    let (shards, _invalidated, applied, ticks_seen) = probed_registry(&view, ticks);
     let (mesh, _unused_inbound) = Mesh::spawn(
         "127.0.0.1:0".parse().expect("valid loopback addr"),
         NodeId::from(1),
@@ -789,7 +842,7 @@ async fn applied_from_one_burst(messages: Vec<InboundMsg>) -> Vec<Applied> {
     )
     .await
     .expect("bind loopback");
-    let (tx, rx) = mpsc::channel(64);
+    let (tx, rx) = mpsc::channel(messages.len().max(1));
     for message in messages {
         tx.send(message).await.expect("inbound open");
     }
@@ -804,7 +857,9 @@ async fn applied_from_one_burst(messages: Vec<InboundMsg>) -> Vec<Applied> {
         CancellationToken::new(),
     )
     .await;
-    applied.lock().expect("lock").clone()
+    let applied = applied.lock().expect("lock").clone();
+    let ticks_seen = ticks_seen.lock().expect("lock").clone();
+    (applied, ticks_seen)
 }
 
 /// A message of `count` records for the `users` cache: a `ForwardBatch`
@@ -855,6 +910,145 @@ async fn forward_batches_apply_as_forwards_and_never_share_a_call_with_replicate
             Applied::Forwarded(3),
             Applied::Replicated(4),
             Applied::Forwarded(1)
+        ]
+    );
+}
+
+/// A run applies once it holds a turn's records, before the burst ends, and
+/// what follows starts a new run.
+#[tokio::test]
+async fn a_run_that_fills_a_turn_is_applied_before_the_burst_ends() {
+    let over_half = TURN_RECORDS / 2 + 1;
+    let applied = applied_from_one_burst(vec![
+        burst_message(None, over_half),
+        burst_message(None, over_half),
+        burst_message(None, over_half),
+    ])
+    .await;
+    assert_eq!(
+        applied,
+        [
+            Applied::Replicated(2 * over_half),
+            Applied::Replicated(over_half)
+        ]
+    );
+}
+
+/// Each message of a burst fills a turn, so each applies on its own and the
+/// loop yields after it: on the current-thread runtime the probe ticks
+/// between every two applies.
+#[tokio::test]
+async fn the_inbound_loop_yields_between_the_turns_of_one_burst() {
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let probe = spawn_probe(&ticks);
+    let (applied, seen) = probed_burst(
+        (0..3).map(|_| burst_message(None, TURN_RECORDS)).collect(),
+        &ticks,
+    )
+    .await;
+    probe.abort();
+    assert_eq!(applied, [Applied::Replicated(TURN_RECORDS); 3]);
+    assert!(seen.windows(2).all(|pair| pair[0] < pair[1]), "{seen:?}");
+}
+
+/// An `Invalidate` for `cache`, or a `RefreshHint` with `hint`, of key `k{n}`.
+fn keyed_message(cache: &str, n: usize, hint: bool) -> InboundMsg {
+    let cache = SmolStr::new(cache);
+    let key = Bytes::from(format!("k{n}"));
+    let ver = Hlc {
+        wall_ms: 1,
+        logical: 0,
+        node: NodeId::from(2),
+    };
+    InboundMsg {
+        from: NodeId::from(2),
+        msg: if hint {
+            Msg::RefreshHint { cache, key, ver }
+        } else {
+            Msg::Invalidate { cache, key, ver }
+        },
+    }
+}
+
+/// A turn and one more of invalidations, or of refresh hints: each counts
+/// one record toward the turn, so the first turn's run back to back and the
+/// loop yields once they are handled.
+async fn assert_one_yield_after_a_turn_of(hint: bool) {
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let probe = spawn_probe(&ticks);
+    let messages = (0..=TURN_RECORDS)
+        .map(|n| keyed_message("users", n, hint))
+        .collect();
+    let (_, seen) = probed_burst(messages, &ticks).await;
+    probe.abort();
+    assert_eq!(seen.len(), TURN_RECORDS + 1);
+    assert!(
+        seen[..TURN_RECORDS].iter().all(|&tick| tick == seen[0]),
+        "a yield inside the turn"
+    );
+    assert!(
+        seen[TURN_RECORDS] > seen[TURN_RECORDS - 1],
+        "no yield once the turn was spent"
+    );
+}
+
+#[tokio::test]
+async fn invalidations_count_toward_a_turn() {
+    assert_one_yield_after_a_turn_of(false).await;
+}
+
+#[tokio::test]
+async fn refresh_hints_count_toward_a_turn() {
+    assert_one_yield_after_a_turn_of(true).await;
+}
+
+/// Messages for a cache not open here count toward the turn too: a turn of
+/// them between two invalidations of the open cache puts a yield between
+/// the two.
+#[tokio::test]
+async fn messages_for_an_unknown_cache_count_toward_a_turn() {
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let probe = spawn_probe(&ticks);
+    let mut messages = vec![keyed_message("users", 0, false)];
+    messages.extend((0..TURN_RECORDS).map(|n| keyed_message("gone", n, n % 2 == 0)));
+    messages.push(keyed_message("users", 1, false));
+    let (_, seen) = probed_burst(messages, &ticks).await;
+    probe.abort();
+    assert_eq!(seen.len(), 2);
+    assert!(
+        seen[1] > seen[0],
+        "no yield across a turn of unknown-cache messages"
+    );
+}
+
+/// A forward run counts the records their writer kept as well as the held
+/// ones: half of each fill a turn, so the run applies before the next
+/// forward joins it. Node 2 owns every part of the two-node view, so a
+/// record node 2 wrote is kept and one node 1 wrote is held.
+#[tokio::test]
+async fn a_forward_run_counts_its_kept_records_toward_a_turn() {
+    let view_hash = OwnershipView::compute(
+        NodeId::from(1),
+        vec![NodeId::from(1), NodeId::from(2)],
+        std::num::NonZeroU8::new(2).expect("nonzero"),
+    )
+    .view_hash();
+    let half = u32::try_from(TURN_RECORDS / 2).expect("a turn fits a u32");
+    let writes: Vec<(u32, u64)> = (0..2 * half)
+        .map(|key| (key, if key < half { 2 } else { 1 }))
+        .collect();
+    let applied = applied_from_one_burst(vec![
+        forward_from_two(view_hash, &writes),
+        forward_from_two(view_hash, &[(2 * half, 2)]),
+    ])
+    .await;
+    let half = TURN_RECORDS / 2;
+    assert_eq!(
+        applied,
+        [
+            Applied::Replicated(half),
+            Applied::Forwarded(half),
+            Applied::Replicated(1)
         ]
     );
 }

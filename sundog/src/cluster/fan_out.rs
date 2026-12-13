@@ -19,13 +19,15 @@ use serde::de::DeserializeOwned;
 use smol_str::SmolStr;
 use tokio_util::sync::CancellationToken;
 
+use super::turns::in_turns;
 use super::{Cluster, group_in_order};
 use crate::hlc::Hlc;
 use crate::net::{Mesh, MsgClass, OutFrame, SendBudget, batch_forward, batch_replicate};
 use crate::node::NodeId;
 use crate::ownership::OwnershipView;
 use crate::store::{
-    FanOutItem, FanOutQueue, FanOutRecords, Mode, PartId, Shard, ShardOps, newest_per_key,
+    FanOutItem, FanOutQueue, FanOutRecords, Mode, PartId, Shard, ShardOps, newest_per_backlog,
+    newest_per_key,
 };
 use crate::wire::{self, Msg, WireRecord};
 
@@ -34,9 +36,15 @@ use crate::wire::{self, Msg, WireRecord};
 /// `get_or_load` read-through fill fans out too, letting other
 /// `Replicated`-mode peers skip their own loader call.
 ///
-/// Each iteration takes the whole backlog at once, so a burst of writes
-/// costs one round of per-peer sends, not one per write. See [`FanOutQueue`]
-/// for why nothing drops for arriving too fast.
+/// Each iteration takes the whole backlog at once, collapses each key's
+/// writes to its newest ([`newest_per_backlog`]) and sends it in turns of up
+/// to [`TURN_RECORDS`] writes, yielding to the runtime between turns, so a
+/// burst of writes costs one round of per-peer sends per turn, not one per
+/// write, and leaves gossip a worker however long the burst runs (see
+/// [`turns`](super::turns)). See [`FanOutQueue`] for why nothing drops for
+/// arriving too fast.
+///
+/// [`TURN_RECORDS`]: super::turns::TURN_RECORDS
 pub(crate) async fn fan_out_task<K, V>(
     shard: Arc<Shard<K, V>>,
     cluster: Cluster,
@@ -49,21 +57,25 @@ pub(crate) async fn fan_out_task<K, V>(
     V: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
 {
     loop {
-        // A batch in flight is never raced against `cancel`: a write
-        // already acknowledged to the caller goes out, or is forwarded,
-        // before this task ends. Cancellation is observed between batches,
-        // and one last drain covers what arrived after the final wake-up.
+        // A drained backlog in flight is never raced against `cancel`: a
+        // write already acknowledged to the caller goes out, or is
+        // forwarded, before this task ends. Cancellation is observed between
+        // backlogs, and one last drain covers what arrived after the final
+        // wake-up.
         let items = tokio::select! {
             biased;
             () = cancel.cancelled() => break,
             () = queue.wait_nonempty() => queue.drain(),
         };
-        fan_out_batch(&shard, &cluster, &cache_name, mode, items).await;
+        in_turns(newest_per_backlog(items), |turn| {
+            fan_out_batch(&shard, &cluster, &cache_name, mode, turn)
+        })
+        .await;
     }
-    let items = queue.drain();
-    if !items.is_empty() {
-        fan_out_batch(&shard, &cluster, &cache_name, mode, items).await;
-    }
+    in_turns(newest_per_backlog(queue.drain()), |turn| {
+        fan_out_batch(&shard, &cluster, &cache_name, mode, turn)
+    })
+    .await;
 }
 
 /// One [`group_by_owner_set`] group: `records`, all sharing `owners` as

@@ -75,6 +75,43 @@ fn newest_per_key_keeps_the_highest_version_in_first_seen_order() {
     );
 }
 
+/// A key queued in two places of one backlog leaves one write, at its
+/// newest version, however the backlog is later split into turns; forwarded
+/// records follow, in queue order, never collapsed.
+#[test]
+fn newest_per_backlog_collapses_applied_writes_and_keeps_every_forward_in_order() {
+    let forward = |key: u32| {
+        FanOutItem::<u32>::Forward(WireRecord {
+            key: Bytes::from(key.to_be_bytes().to_vec()),
+            value: None,
+            ver: hlc(1, 2),
+            expires_at_ms: None,
+        })
+    };
+    let items = vec![
+        FanOutItem::Applied(7u32, hlc(9, 1)),
+        forward(1),
+        FanOutItem::Applied(8, hlc(2, 1)),
+        forward(1),
+        FanOutItem::Applied(7, hlc(4, 1)),
+        forward(2),
+    ];
+    assert_eq!(
+        newest_per_backlog(items),
+        vec![
+            FanOutItem::Applied(7, hlc(9, 1)),
+            FanOutItem::Applied(8, hlc(2, 1)),
+            forward(1),
+            forward(1),
+            forward(2),
+        ]
+    );
+    assert_eq!(
+        newest_per_backlog(Vec::<FanOutItem<u32>>::new()),
+        Vec::new()
+    );
+}
+
 #[test]
 fn newest_per_key_leaves_distinct_keys_and_empty_input_alone() {
     assert_eq!(newest_per_key(Vec::<(u32, Hlc)>::new()), Vec::new());

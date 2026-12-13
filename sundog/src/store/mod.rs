@@ -88,7 +88,7 @@ pub use fan_out::SimFanOut;
 #[cfg(feature = "spill")]
 use fan_out::spilled_needs_read;
 pub(crate) use fan_out::{
-    FanOutItem, FanOutQueue, FanOutRecords, ReadThroughRoute, newest_per_key,
+    FanOutItem, FanOutQueue, FanOutRecords, ReadThroughRoute, newest_per_backlog, newest_per_key,
 };
 use fan_out::{fan_out_ships_values, partition_writes};
 pub use load::{DEFAULT_MAX_BATCH_KEYS, LoadError, Loader};

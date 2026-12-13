@@ -21,6 +21,7 @@ pub(crate) mod rebalance;
 pub(crate) mod state_transfer;
 #[cfg(all(test, not(feature = "sim")))]
 pub(crate) mod test_support;
+mod turns;
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;

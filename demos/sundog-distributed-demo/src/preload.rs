@@ -5,6 +5,7 @@
 //! against that node, but every node's queue runs concurrently with the
 //! others.
 
+use std::future::Future;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -109,6 +110,34 @@ impl Report {
     }
 }
 
+/// Inserts `batches` in order through `insert`, adding each batch's size to
+/// `progress` once it lands, and yields to the runtime after each batch.
+/// `insert_many` resolves without waiting while the cache has room, so the
+/// loop would otherwise keep a worker for the whole preload, and the nodes'
+/// gossip on the same runtime would miss heartbeats long enough for a peer to
+/// be declared dead.
+///
+/// # Errors
+///
+/// Returns the first error `insert` returns; later batches are not inserted.
+pub(crate) async fn insert_batches<F, Fut>(
+    batches: Vec<Range<usize>>,
+    progress: &AtomicU64,
+    mut insert: F,
+) -> anyhow::Result<()>
+where
+    F: FnMut(Range<usize>) -> Fut,
+    Fut: Future<Output = anyhow::Result<()>>,
+{
+    for range in batches {
+        let len = u64::try_from(range.len()).unwrap_or(u64::MAX);
+        insert(range).await?;
+        progress.fetch_add(len, Ordering::Relaxed);
+        tokio::task::yield_now().await;
+    }
+    Ok(())
+}
+
 /// Preloads `keys` keys (`k{i}` = `v{i}`) across `nodes` in
 /// [`BATCH_SIZE`]-sized batches, round-robin, one node's batches never
 /// running ahead of the others by more than one in flight. `progress` is
@@ -144,18 +173,19 @@ pub(crate) async fn run(
         let node = Arc::clone(&nodes[node_index]);
         let progress = Arc::clone(progress);
         tasks.push(tokio::spawn(async move {
-            for range in batches {
-                let cache = node
-                    .cache()
-                    .with_context(|| format!("node{node_index}: not alive during preload"))?;
-                let entries = range.clone().map(|i| (key_for(i), value_for(i)));
-                cache.insert_many(entries).await.with_context(|| {
-                    format!("node{node_index}: insert_many failed for {range:?}")
-                })?;
-                let len = u64::try_from(range.len()).unwrap_or(u64::MAX);
-                progress.fetch_add(len, Ordering::Relaxed);
-            }
-            Ok::<(), anyhow::Error>(())
+            insert_batches(batches, &progress, |range| {
+                let node = Arc::clone(&node);
+                async move {
+                    let cache = node
+                        .cache()
+                        .with_context(|| format!("node{node_index}: not alive during preload"))?;
+                    let entries = range.clone().map(|i| (key_for(i), value_for(i)));
+                    cache.insert_many(entries).await.with_context(|| {
+                        format!("node{node_index}: insert_many failed for {range:?}")
+                    })
+                }
+            })
+            .await
         }));
     }
 
@@ -231,6 +261,61 @@ mod tests {
         assert_eq!(padded("v7".to_owned(), 5), "v7xxx");
         assert_eq!(padded("v7".to_owned(), 0), "v7");
         assert_eq!(padded("v1234567".to_owned(), 4), "v1234567");
+    }
+
+    /// A task that bumps `ticks` and yields, forever: each tick is a turn the
+    /// runtime gave to a task other than the preload.
+    fn spawn_probe(ticks: &Arc<AtomicU64>) -> tokio::task::JoinHandle<()> {
+        let ticks = Arc::clone(ticks);
+        tokio::spawn(async move {
+            loop {
+                ticks.fetch_add(1, Ordering::Relaxed);
+                tokio::task::yield_now().await;
+            }
+        })
+    }
+
+    /// On the current-thread runtime the probe runs only while the preload
+    /// is parked or yielded, so a tick between two batches is a yield after
+    /// the first, even though every insert resolves at once.
+    #[tokio::test]
+    async fn insert_batches_inserts_in_order_and_yields_after_each_batch() {
+        let ticks = Arc::new(AtomicU64::new(0));
+        let probe = spawn_probe(&ticks);
+        let progress = AtomicU64::new(0);
+        let mut inserted = Vec::new();
+        let mut seen = Vec::new();
+        insert_batches(batch_ranges(13, 5), &progress, |range| {
+            inserted.push(range);
+            seen.push(ticks.load(Ordering::Relaxed));
+            async { Ok(()) }
+        })
+        .await
+        .expect("every insert succeeds");
+        probe.abort();
+        assert_eq!(inserted, vec![0..5, 5..10, 10..13]);
+        assert_eq!(progress.load(Ordering::Relaxed), 13);
+        assert!(seen.windows(2).all(|pair| pair[0] < pair[1]), "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn insert_batches_stops_at_the_first_failed_batch_and_counts_only_what_landed() {
+        let progress = AtomicU64::new(0);
+        let mut calls = 0usize;
+        let outcome = insert_batches(batch_ranges(15, 5), &progress, |range| {
+            calls += 1;
+            let failed = range.start == 5;
+            async move {
+                if failed {
+                    anyhow::bail!("refused");
+                }
+                Ok(())
+            }
+        })
+        .await;
+        assert!(outcome.is_err());
+        assert_eq!(calls, 2);
+        assert_eq!(progress.load(Ordering::Relaxed), 5);
     }
 
     #[test]

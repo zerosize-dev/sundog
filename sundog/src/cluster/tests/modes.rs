@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::cluster::test_support::wait_until;
+use crate::cluster::turns::TURN_RECORDS;
 use crate::error::CacheError;
 use crate::store::{Event, Origin};
 
@@ -283,6 +284,47 @@ async fn cache_api_batch_writes_and_reads_replicate_across_nodes() {
         keys.sort_unstable();
         assert_eq!(keys, [3, 6], "the expiring batch is gone on both nodes");
         assert_eq!(cache.entry_count().await, 2);
+    }
+
+    cluster_a.shutdown().await;
+    cluster_b.shutdown().await;
+}
+
+/// One `insert_many` queues a backlog bigger than a turn, which the fan-out
+/// sends over several turns, yielding between them, and every write of it
+/// reaches the peer.
+#[tokio::test]
+async fn a_fan_out_backlog_over_several_turns_reaches_the_peer_whole() {
+    let (cluster_a, cluster_b) = two_node_cluster("cluster-it-fan-out-turns").await;
+
+    let cache_a = cluster_a
+        .cache::<u32, String>("catalog")
+        .mode(Mode::Replicated)
+        .open()
+        .await
+        .expect("a opens");
+    let cache_b = cluster_b
+        .cache::<u32, String>("catalog")
+        .mode(Mode::Replicated)
+        .open()
+        .await
+        .expect("b opens");
+
+    let count = 2 * TURN_RECORDS + 7;
+    let last = u32::try_from(count - 1).expect("a few thousand keys fit a u32");
+    cache_a
+        .insert_many((0..=last).map(|key| (key, format!("v{key}"))))
+        .await
+        .expect("a inserts the backlog");
+
+    wait_until(
+        Duration::from_secs(10),
+        "every write of the backlog reaches b",
+        async || cache_b.keys().len() == count,
+    )
+    .await;
+    for key in [0, last / 2, last] {
+        assert_eq!(cache_b.get(&key).await, Some(format!("v{key}")));
     }
 
     cluster_a.shutdown().await;

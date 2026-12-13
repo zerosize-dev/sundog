@@ -242,6 +242,28 @@ pub(crate) struct FanOutRecords {
     pub(crate) departed: Vec<WireRecord>,
 }
 
+/// A drained backlog with its `Applied` writes collapsed by
+/// [`newest_per_key`], followed by its `Forward` records in queue order: the
+/// dedupe one fan-out batch runs over the whole backlog, so a backlog sent in
+/// turns sends what one batch of it would. Pure; unit tested directly.
+pub(crate) fn newest_per_backlog<K: Hash + Eq + Clone>(
+    items: Vec<FanOutItem<K>>,
+) -> Vec<FanOutItem<K>> {
+    let mut applied = Vec::new();
+    let mut forwarded = Vec::new();
+    for item in items {
+        match item {
+            FanOutItem::Applied(key, ver) => applied.push((key, ver)),
+            FanOutItem::Forward(rec) => forwarded.push(FanOutItem::Forward(rec)),
+        }
+    }
+    newest_per_key(applied)
+        .into_iter()
+        .map(|(key, ver)| FanOutItem::Applied(key, ver))
+        .chain(forwarded)
+        .collect()
+}
+
 /// `items` with one entry per key, in first-seen order, holding the highest
 /// version queued for it. A burst that writes a key twice fans out its
 /// newest write once. Pure; unit tested directly.

@@ -11,6 +11,7 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use super::turns::{TurnBudget, run_fills_turn};
 use super::{InboundActivity, ShardRegistry, ShardRegistryExt, fan_out};
 use crate::net::{InboundMsg, Mesh, OutFrame, batch_forward};
 use crate::node::NodeId;
@@ -38,6 +39,13 @@ struct PendingRun {
     /// [`writer_kept`]), which the shard applies as
     /// [`ShardOps::apply_remote_batch`] does. Empty for a replicate run.
     kept: Vec<WireRecord>,
+}
+
+impl PendingRun {
+    /// The records the run applies: the held ones and the kept ones.
+    fn records(&self) -> usize {
+        self.recs.len() + self.kept.len()
+    }
 }
 
 /// Whether a message for `cache` (`forwarded` says it is a `ForwardBatch`)
@@ -84,9 +92,22 @@ async fn apply_pending_run(
     }
 }
 
+/// [`apply_pending_run`], then charges the run's records to `turn`, which
+/// yields to the runtime once the turn is spent.
+async fn apply_run_in_turn(
+    shards: &ShardRegistry,
+    shard_cache: &mut HashMap<SmolStr, Option<Arc<dyn ShardOps>>>,
+    run: PendingRun,
+    turn: &mut TurnBudget,
+) {
+    let records = run.records();
+    apply_pending_run(shards, shard_cache, run).await;
+    turn.spend(records).await;
+}
+
 /// Appends `recs` and `kept` to the pending run for `cache`, or applies the
 /// run in progress first when `cache` or `forwarded` differs and starts a
-/// new one.
+/// new one. A run that fills a turn ([`run_fills_turn`]) is applied at once.
 async fn queue_run(
     shards: &ShardRegistry,
     shard_cache: &mut HashMap<SmolStr, Option<Arc<dyn ShardOps>>>,
@@ -94,6 +115,7 @@ async fn queue_run(
     cache: SmolStr,
     forwarded: bool,
     (mut recs, mut kept): (Vec<WireRecord>, Vec<WireRecord>),
+    turn: &mut TurnBudget,
 ) {
     let joins = same_run(
         pending.as_ref().map(|run| (&run.cache, run.forwarded)),
@@ -107,7 +129,7 @@ async fn queue_run(
         }
         _ => {
             if let Some(old) = pending.take() {
-                apply_pending_run(shards, shard_cache, old).await;
+                apply_run_in_turn(shards, shard_cache, old, turn).await;
             }
             *pending = Some(PendingRun {
                 cache,
@@ -116,6 +138,9 @@ async fn queue_run(
                 kept,
             });
         }
+    }
+    if let Some(full) = pending.take_if(|run| run_fills_turn(run.records())) {
+        apply_run_in_turn(shards, shard_cache, full, turn).await;
     }
 }
 
@@ -184,9 +209,13 @@ fn burst_shard<'a>(
 /// under a stale view hash is handed to the [`Reforwarder`], which sends it
 /// on to its records' current owners from a lane per peer, then applied like
 /// any other: the loop waits on no socket, so a peer that stops reading
-/// holds back only the re-forwards queued toward it. On cancel, or once the
-/// channel closes, the loop gives the lanes [`REFORWARD_DRAIN_DEADLINE`] to
-/// hand their batches to the mesh before it returns.
+/// holds back only the re-forwards queued toward it. It applies a run once
+/// it holds a turn's records and yields to the runtime once a turn's worth
+/// of records, invalidations and refresh hints is handled (see
+/// [`turns`](super::turns)), so a burst never keeps a worker from gossip.
+/// On cancel, or once the channel closes, the loop gives the lanes
+/// [`REFORWARD_DRAIN_DEADLINE`] to hand their batches to the mesh before it
+/// returns.
 #[allow(
     clippy::too_many_lines,
     reason = "one match arm per inbound message kind; splitting it up would obscure the dispatch table"
@@ -201,6 +230,7 @@ pub(super) async fn inbound_loop(
 ) {
     let mut reforwarder = Reforwarder::new(mesh);
     let mut drained: Vec<InboundMsg> = Vec::with_capacity(INBOUND_DRAIN_CAP);
+    let mut turn = TurnBudget::new();
     loop {
         drained.clear();
         tokio::select! {
@@ -228,6 +258,7 @@ pub(super) async fn inbound_loop(
                         cache,
                         false,
                         (vec![rec], Vec::new()),
+                        &mut turn,
                     )
                     .await;
                 }
@@ -239,6 +270,7 @@ pub(super) async fn inbound_loop(
                         cache,
                         false,
                         (recs, Vec::new()),
+                        &mut turn,
                     )
                     .await;
                 }
@@ -270,22 +302,33 @@ pub(super) async fn inbound_loop(
                             split = (held, kept);
                         }
                     }
-                    queue_run(&shards, &mut shard_cache, &mut pending, cache, true, split).await;
+                    queue_run(
+                        &shards,
+                        &mut shard_cache,
+                        &mut pending,
+                        cache,
+                        true,
+                        split,
+                        &mut turn,
+                    )
+                    .await;
                 }
                 Msg::Invalidate { cache, key, ver } => {
                     if let Some(run) = pending.take() {
-                        apply_pending_run(&shards, &mut shard_cache, run).await;
+                        apply_run_in_turn(&shards, &mut shard_cache, run, &mut turn).await;
                     }
-                    let Some(shard) = burst_shard(&mut shard_cache, &shards, &cache) else {
+                    if let Some(shard) = burst_shard(&mut shard_cache, &shards, &cache) {
+                        shard.invalidate(key, ver).await;
+                    } else {
                         tracing::trace!(%cache, %from, "invalidate for unknown cache; dropped");
-                        continue;
-                    };
-                    shard.invalidate(key, ver).await;
+                    }
+                    turn.spend(1).await;
                 }
                 Msg::RefreshHint { cache, key, ver } => {
                     if let Some(shard) = burst_shard(&mut shard_cache, &shards, &cache) {
                         shard.refresh_hint(key, ver).await;
                     }
+                    turn.spend(1).await;
                 }
                 // `Hello` and the request/response messages never reach this channel.
                 Msg::Hello { .. }
@@ -320,7 +363,7 @@ pub(super) async fn inbound_loop(
             }
         }
         if let Some(run) = pending.take() {
-            apply_pending_run(&shards, &mut shard_cache, run).await;
+            apply_run_in_turn(&shards, &mut shard_cache, run, &mut turn).await;
         }
     }
     reforwarder.shutdown().await;
