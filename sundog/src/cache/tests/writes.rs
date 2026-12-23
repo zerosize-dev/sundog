@@ -118,8 +118,22 @@ async fn a_new_lifetime_replicates_to_every_replica() {
 /// holds nothing. A key no owner holds answers `false`.
 #[tokio::test]
 async fn expire_from_a_node_that_does_not_own_the_key_reaches_its_owners() {
-    let ((a, cache_a), (b, cache_b), (c, cache_c), unowned_key) =
-        three_node_distributed("cache-it-ttl-forward", "prices").await;
+    let (a, b, c, unowned_key) = three_node_distributed_on(
+        "cache-it-ttl-forward",
+        "prices",
+        patient_config(),
+        patient_config(),
+    )
+    .await;
+    let nodes = [a, b, c];
+    let absent = (unowned_key + 1..u32::MAX)
+        .find(|k| !nodes[0].1.owners_of(k).contains(&nodes[0].0.node_id()))
+        .expect("another key a does not own");
+    // Neither call below gets an answer from owners that are all cold.
+    for key in [unowned_key, absent] {
+        wait_for_warm_owners(&nodes, key).await;
+    }
+    let [(a, cache_a), (b, cache_b), (c, cache_c)] = nodes;
     cache_b
         .insert(unowned_key, "value".to_string())
         .await
@@ -153,9 +167,6 @@ async fn expire_from_a_node_that_does_not_own_the_key_reaches_its_owners() {
         Some("value".to_string())
     );
 
-    let absent = (unowned_key + 1..u32::MAX)
-        .find(|k| !cache_a.owners_of(k).contains(&a.node_id()))
-        .expect("another key a does not own");
     assert!(
         !cache_a.persist(&absent).await.expect("the owners answer"),
         "no owner holds the key"

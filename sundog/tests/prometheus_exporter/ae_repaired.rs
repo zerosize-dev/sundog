@@ -14,7 +14,8 @@ const CACHE: &str = "ae-repaired-pin";
 /// raw writer handed it, which only anti-entropy carries to the other: one
 /// stamped now, and one stamped an hour ahead. The pulling node refuses
 /// stamps more than a minute ahead and its rounds run every 150 ms, the
-/// offering node's once an hour. The record that landed counts, and the
+/// offering node's once an hour, with no warm-up from the pulling node, whose
+/// closing round would count a push. The record that landed counts, and the
 /// counter then stays where it is while `sundog_clock_skew_rejected_total`
 /// proves further rounds offered the refused one.
 pub(crate) async fn ae_repaired_pin_metrics(metrics_addr: SocketAddr) {
@@ -25,6 +26,7 @@ pub(crate) async fn ae_repaired_pin_metrics(metrics_addr: SocketAddr) {
         c.max_clock_skew = None;
         c.ae_interval = Duration::from_hours(1);
         c.tombstone_ttl = Duration::from_hours(4);
+        c.state_transfer_budget = Duration::ZERO;
     });
     let offering = Cluster::builder("it-ae-repaired")
         .seeds(std::iter::empty())

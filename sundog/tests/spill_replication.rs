@@ -12,7 +12,7 @@
 //!
 //! Own test binary, so installing the process-global Prometheus recorder
 //! here never races another test; [`metrics_handle`] shares one
-//! installation across this file's three tests.
+//! installation across this file's tests.
 
 #![cfg(all(feature = "spill", feature = "prometheus", not(feature = "sim")))]
 
@@ -274,8 +274,10 @@ async fn anti_entropy_pushes_a_spilled_winner_held_at_the_lower_version() {
     common::wait_for_peer_count(&cluster_b, 1, Duration::from_secs(15)).await;
 
     let dir = fresh_temp_dir("winner");
+    // Its own name: the tests of this binary share one recorder, whose repair
+    // counter is labelled by cache alone.
     let cache_a = cluster_a
-        .cache::<u32, String>("orders")
+        .cache::<u32, String>("winners")
         .mode(Mode::Replicated)
         .resolver(Arc::new(LongerValueWins))
         .max_capacity(2)
@@ -284,7 +286,7 @@ async fn anti_entropy_pushes_a_spilled_winner_held_at_the_lower_version() {
         .await
         .expect("a opens with spill composing with Replicated's max_capacity");
     let cache_b = cluster_b
-        .cache::<u32, String>("orders")
+        .cache::<u32, String>("winners")
         .mode(Mode::Replicated)
         .resolver(Arc::new(LongerValueWins))
         .open()

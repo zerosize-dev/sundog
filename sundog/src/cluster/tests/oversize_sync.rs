@@ -16,7 +16,7 @@ use super::*;
 use crate::cache::Cache;
 use crate::cluster::anti_entropy::{RoundOutcome, run_round_against};
 use crate::cluster::handler::ClusterRequestHandler;
-use crate::cluster::test_support::registered_shard;
+use crate::cluster::test_support::{quiet_config, registered_shard};
 use crate::hlc::Hlc;
 use crate::store::crdt::{OrSet, OrSetResolver};
 use crate::store::{Mode, now_ms};
@@ -216,15 +216,9 @@ fn peer_record(key: u32) -> WireRecord {
 async fn the_node_holding_the_unshippable_record_pushes_every_other_key_in_its_own_round() {
     let name = SmolStr::new("big");
     // A background round would push the keys before the one under test does.
-    let quiet = || {
-        loopback_config().with(|c| {
-            c.ae_interval = Duration::from_secs(3_600);
-            c.tombstone_ttl = Duration::from_hours(4);
-        })
-    };
     let cluster_a = Cluster::builder("cluster-it-oversize-push")
         .seeds(std::iter::empty())
-        .config(quiet())
+        .config(quiet_config())
         .build()
         .await
         .expect("node a builds");
@@ -238,7 +232,7 @@ async fn the_node_holding_the_unshippable_record_pushes_every_other_key_in_its_o
     shard_a.apply_remote(unshippable_record(&name)).await;
     let cluster_b = Cluster::builder("cluster-it-oversize-push")
         .seeds([cluster_a.inner.membership.local_peer().gossip_addr])
-        .config(quiet())
+        .config(quiet_config())
         .build()
         .await
         .expect("node b builds");
@@ -251,7 +245,7 @@ async fn the_node_holding_the_unshippable_record_pushes_every_other_key_in_its_o
             .open(),
     )
     .await
-    .expect("the join completes within the state-transfer budget")
+    .expect("the join completes")
     .expect("b opens");
     // Arrivals from a peer are not fanned out, so b gets these from a's round alone.
     for key in 1..=SMALL_KEYS {

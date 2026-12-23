@@ -76,6 +76,13 @@ fn steady_config() -> ClusterConfig {
     loopback_config().with(|c| c.phi_threshold = 1_000.0)
 }
 
+/// [`steady_config`] with a fetch timeout that lets an owner whose runtime
+/// is busy computing views still answer: for a test whose nodes all stay up
+/// and that needs an owner's answer to its one call.
+fn patient_config() -> ClusterConfig {
+    steady_config().with(|c| c.fetch_timeout = Duration::from_secs(5))
+}
+
 async fn wait_for_peer_count(cluster: &Cluster, expected: usize) {
     wait_until(
         Duration::from_secs(15),
@@ -308,14 +315,9 @@ async fn three_loading_nodes(
 ) -> Vec<(Cluster, Cache<u32, String>)> {
     let mut nodes: Vec<(Cluster, Cache<u32, String>)> = Vec::new();
     for index in 0..3 {
-        // Every owner here stays up: a longer fetch timeout lets one
-        // whose runtime is busy computing views still answer, and the
-        // failure detector never marks down a node too busy to gossip,
-        // which would move the view and cool the parts a test waits on.
-        let builder = Cluster::builder(name).config(loopback_config().with(|c| {
-            c.fetch_timeout = Duration::from_secs(5);
-            c.phi_threshold = 1_000.0;
-        }));
+        // A node marked down for being too busy to gossip would move the
+        // view and cool the parts a test waits on.
+        let builder = Cluster::builder(name).config(patient_config());
         let cluster = match nodes.first() {
             None => builder.seeds(std::iter::empty()),
             Some((seed, _)) => builder.seeds([seed.local_gossip_addr()]),

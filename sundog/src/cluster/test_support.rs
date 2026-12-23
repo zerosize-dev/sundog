@@ -31,6 +31,19 @@ pub(crate) fn loopback_config() -> ClusterConfig {
     }
 }
 
+/// [`loopback_config`] on which no repair round runs but the ones a test
+/// starts: the scheduler waits an hour, and with no state-transfer budget a
+/// node that opened its cache alone does not warm up, and end that in a round
+/// of its own, once a peer appears.
+pub(crate) fn quiet_config() -> ClusterConfig {
+    ClusterConfig {
+        ae_interval: Duration::from_hours(1),
+        tombstone_ttl: Duration::from_hours(4),
+        state_transfer_budget: Duration::ZERO,
+        ..loopback_config()
+    }
+}
+
 pub(crate) async fn wait_for_peer_count(cluster: &Cluster, expected: usize) {
     let mut peers = cluster.inner.membership.peers();
     tokio::time::timeout(Duration::from_secs(15), async {

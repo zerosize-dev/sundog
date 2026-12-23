@@ -208,6 +208,10 @@ async fn replicated_mode_fans_a_sync_insert_out_to_the_peer() {
     cluster_b.shutdown().await;
 }
 
+/// A lifetime that ends within a test and still leaves a busy runner the time
+/// to replicate the entry and read it on the peer first.
+const READABLE_TTL: Duration = Duration::from_secs(3);
+
 #[tokio::test]
 async fn cache_api_batch_writes_and_reads_replicate_across_nodes() {
     let (cluster_a, cluster_b) = two_node_cluster("cluster-it-cache-api").await;
@@ -236,7 +240,7 @@ async fn cache_api_batch_writes_and_reads_replicate_across_nodes() {
     cache_a
         .insert_many_with_ttl(
             [(4, "brief".to_string()), (5, "brief".into())],
-            Duration::from_millis(300),
+            READABLE_TTL,
         )
         .await
         .expect("a inserts an expiring batch");
@@ -278,12 +282,17 @@ async fn cache_api_batch_writes_and_reads_replicate_across_nodes() {
     )
     .await;
 
-    tokio::time::sleep(Duration::from_millis(1500)).await;
     for cache in [&cache_a, &cache_b] {
-        let mut keys = cache.keys();
-        keys.sort_unstable();
-        assert_eq!(keys, [3, 6], "the expiring batch is gone on both nodes");
-        assert_eq!(cache.entry_count().await, 2);
+        wait_until(
+            Duration::from_secs(10),
+            "the expiring batch is gone on both nodes",
+            async || {
+                let mut keys = cache.keys();
+                keys.sort_unstable();
+                keys == [3, 6] && cache.entry_count().await == 2
+            },
+        )
+        .await;
     }
 
     cluster_a.shutdown().await;
@@ -349,7 +358,7 @@ async fn per_entry_ttl_replicates_and_expires_on_the_peer() {
         .expect("b opens");
 
     cache_a
-        .insert_with_ttl(1, "ephemeral".into(), Duration::from_millis(300))
+        .insert_with_ttl(1, "ephemeral".into(), READABLE_TTL)
         .await
         .expect("a inserts with ttl");
     cache_a
@@ -365,13 +374,13 @@ async fn per_entry_ttl_replicates_and_expires_on_the_peer() {
     .await
     .expect("both entries replicate to b within the bound");
 
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    assert_eq!(cache_a.get(&1).await, None, "origin expires its own copy");
-    assert_eq!(
-        cache_b.get(&1).await,
-        None,
-        "the replica expires from the deadline a stamped, with no TTL of its own"
-    );
+    wait_until(
+        Duration::from_secs(10),
+        "the origin expires its own copy, and the replica its copy from the deadline a stamped, \
+         with no TTL of its own",
+        async || cache_a.get(&1).await.is_none() && cache_b.get(&1).await.is_none(),
+    )
+    .await;
     assert_eq!(cache_b.get(&2).await.as_deref(), Some("durable"));
 
     cluster_a.shutdown().await;

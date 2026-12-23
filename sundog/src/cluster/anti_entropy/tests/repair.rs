@@ -9,11 +9,12 @@ use super::*;
 /// is not pushed back; a key whose merge mints a new version still is.
 #[tokio::test]
 async fn a_merging_round_does_not_push_back_a_key_it_adopted_from_the_peer() {
-    use crate::cluster::test_support::{loopback_config, registered_shard, wait_for_peer_count};
+    use crate::cluster::test_support::{quiet_config, registered_shard, wait_for_peer_count};
     use crate::store::Mode;
     use crate::store::crdt::{PnCounter, PnCounterResolver, WriterId};
 
-    let config = loopback_config();
+    // A background round would deliver a record before the repairs under test.
+    let config = quiet_config();
     let cluster_a = Cluster::builder("cluster-it-apply-repairs-merging")
         .seeds(std::iter::empty())
         .config(config.clone())
@@ -46,7 +47,7 @@ async fn a_merging_round_does_not_push_back_a_key_it_adopted_from_the_peer() {
             .open(),
     )
     .await
-    .expect("open completes within the state-transfer budget")
+    .expect("open completes")
     .expect("b opens");
 
     let name = SmolStr::new("counters");
@@ -374,16 +375,18 @@ async fn enqueue_pushed_counts_only_the_frames_the_outbox_takes() {
 #[cfg(not(feature = "sim"))]
 #[tokio::test]
 async fn apply_repairs_counts_no_pulled_record_the_receiver_refuses() {
-    use crate::cluster::test_support::{loopback_config, registered_shard, wait_for_peer_count};
+    use crate::cluster::test_support::{quiet_config, registered_shard, wait_for_peer_count};
     use crate::store::Mode;
 
     let recorder = metrics_util::debugging::DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
     let _guard = metrics::set_default_local_recorder(&recorder);
     let name = SmolStr::new("users");
+    // A background round would push a's records and count them.
+    let quiet = |skew| quiet_config().with(|c| c.max_clock_skew = skew);
     let cluster_a = Cluster::builder("cluster-it-ae-refused")
         .seeds(std::iter::empty())
-        .config(loopback_config().with(|c| c.max_clock_skew = None))
+        .config(quiet(None))
         .build()
         .await
         .expect("node a builds");
@@ -397,7 +400,7 @@ async fn apply_repairs_counts_no_pulled_record_the_receiver_refuses() {
     let gossip_a = cluster_a.inner.membership.local_peer().gossip_addr;
     let cluster_b = Cluster::builder("cluster-it-ae-refused")
         .seeds([gossip_a])
-        .config(loopback_config().with(|c| c.max_clock_skew = Some(Duration::from_secs(1))))
+        .config(quiet(Some(Duration::from_secs(1))))
         .build()
         .await
         .expect("node b builds");

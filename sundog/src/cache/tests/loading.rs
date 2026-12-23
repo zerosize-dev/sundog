@@ -698,7 +698,7 @@ async fn refreshing_nodes(
     let calls = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let mut nodes: Vec<(Cluster, Cache<u32, String>)> = Vec::new();
     for index in 0..count {
-        let builder = Cluster::builder(name).config(loopback_config());
+        let builder = Cluster::builder(name).config(patient_config());
         let cluster = match nodes.first() {
             None => builder.seeds(std::iter::empty()),
             Some((seed, _)) => builder.seeds([seed.local_gossip_addr()]),
@@ -878,6 +878,8 @@ async fn refresh_ahead_reloads_a_distributed_key_a_non_owner_fetches_on_its_owne
         },
     )
     .await;
+    // Cold owners decline the load, which then runs on a and is stored nowhere.
+    wait_for_warm_owners(&nodes, key).await;
     assert!(cache_a.load(&key).await.expect("load").is_some());
     let first = log.lock().expect("log lock").len();
 
@@ -927,6 +929,8 @@ async fn explain_does_not_start_a_refresh_inside_the_refresh_window() {
         },
     )
     .await;
+    // Cold owners decline the load, which then runs on a and is stored nowhere.
+    wait_for_warm_owners(&nodes, key).await;
     assert!(cache_a.load(&key).await.expect("load").is_some());
     let loaded = log.lock().expect("log lock").len();
     wait_for_local_record(
