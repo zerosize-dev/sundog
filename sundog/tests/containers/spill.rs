@@ -226,8 +226,8 @@ async fn replicated_cluster_serves_spilled_entries_and_settles_without_repair_lo
 }
 
 /// A spilling node's tier is discarded, not restored, across a restart: the
-/// freshly reopened tier starts at zero `sundog_spill_entries`, then the node
-/// rewarms to a full copy via state transfer from its still-live peers and,
+/// reopened tier falls back cold and replays no record, and the node rewarms
+/// to a full copy via state transfer from its still-live peers and,
 /// once its RAM budget is exceeded again, resumes serving some of its reads
 /// from disk.
 #[tokio::test]
@@ -282,34 +282,27 @@ async fn spilling_node_survives_a_restart_and_rewarms_from_peers() {
     // dir: the point is that `attach_spill` always opens a brand new tier
     // from scratch (`SpillTier::open` "recreates them from scratch every
     // time"), so this stands in for that discard-and-reopen either way.
-    //
-    // Waits for `GET /metrics` rather than the usual `testnode-ready` log
-    // line: `ClusterBuilder::prometheus_listen`'s HTTP server comes up
-    // during `Cluster::builder(..).build()`, well before the `Mode::
-    // Replicated` cache's state transfer even starts, let alone finishes
-    // re-filling and re-spilling past the RAM budget. Racing a scrape
-    // against `testnode-ready` (printed only once state transfer has
-    // already landed) would never observe a genuine zero; this does.
-    let a = Node::spawn_with_env_and_wait(
-        &net,
-        CLUSTER,
-        "a",
-        &[&seed("b"), &seed("c")],
-        &a_env_refs,
-        Wait::for_http("/metrics").for_port(METRICS_PORT),
-    )
-    .await;
+    let a = Node::spawn_with_env(&net, CLUSTER, "a", &[&seed("b"), &seed("c")], &a_env_refs).await;
 
-    let spill_entries_at_start = scrape_metric(&a, "sundog_spill_entries", ("cache", "it")).await;
+    // Counted once at the open, so these read the same however much of the
+    // rewarmed content a has spilled again by now.
     assert_eq!(
-        spill_entries_at_start, 0,
-        "a freshly reopened spill tier starts empty, discarding whatever was on disk before the \
-         restart rather than resuming it"
+        scrape_metric(
+            &a,
+            "sundog_spill_reopen_total",
+            ("outcome", "cold_fallback")
+        )
+        .await,
+        1,
+        "a reopens its spill tier cold"
+    );
+    assert_eq!(
+        scrape_metric(&a, "sundog_spill_reopen_records_total", ("cache", "it")).await,
+        0,
+        "a reopened spill tier starts empty, discarding whatever was on disk before the restart \
+         rather than resuming it"
     );
 
-    // The control port is not necessarily up yet at this point (state
-    // transfer, then `churn`'s own open, run before it binds), so `count`
-    // failing early is expected and `eventually` keeps retrying.
     eventually(CONVERGE_WAIT, || async {
         a.count().await == Ok(FILL_COUNT as usize)
     })

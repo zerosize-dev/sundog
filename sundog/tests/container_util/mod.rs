@@ -1156,6 +1156,70 @@ pub async fn eventually_reporting<F, Fut>(
     }
 }
 
+/// Waits until every one of `nodes`, the whole cluster, names the same owners
+/// of `key` and each owner would answer a peer for it, and returns those
+/// owners in rendezvous order. [`wait_for_peers`] proves neither. A node ranks
+/// a peer only once the peer's cache advert arrives, so one asked right after
+/// a join can name an owner the key is about to leave. An owner still pulling
+/// the key's part declines a load, which then runs on the node that asked and
+/// is stored nowhere.
+/// # Panics
+///
+/// Panics if the owners have not settled within 30 seconds.
+pub async fn wait_for_settled_owners(nodes: &[&Node], key: &str) -> Vec<u64> {
+    let settled = std::cell::RefCell::new(Vec::new());
+    eventually_reporting(
+        "every node names the same owners of the key and each would answer",
+        Duration::from_secs(30),
+        nodes,
+        || async {
+            let mut replies = Vec::new();
+            for node in nodes {
+                replies.push(node.explain(key).await?);
+            }
+            let owners = settled_owners(&replies)?;
+            settled.replace(owners);
+            Ok(())
+        },
+    )
+    .await;
+    settled.into_inner()
+}
+
+/// The owners `replies` name, one `explain` of a key from every node of the
+/// cluster, in rendezvous order.
+/// # Errors
+///
+/// Describes what is unsettled: the nodes name different owners or none, or
+/// an owner would decline a peer's request for the key.
+pub fn settled_owners(replies: &[serde_json::Value]) -> Result<Vec<u64>, String> {
+    let named: Vec<&serde_json::Value> = replies
+        .iter()
+        .map(|reply| &reply["distributed"]["owners"])
+        .collect();
+    let owners = named
+        .first()
+        .and_then(|owners| owners.as_array())
+        .filter(|owners| !owners.is_empty() && named.iter().all(|other| *other == named[0]))
+        .ok_or_else(|| format!("the nodes name {named:?}"))?;
+    owners
+        .iter()
+        .map(|owner| {
+            let serves = replies
+                .iter()
+                .find(|reply| reply["node"] == *owner)
+                .map(|reply| &reply["distributed"]["serves_peers"]);
+            if !serves.is_some_and(|serves| serves == "serve" || serves == "miss") {
+                return Err(format!("owner {owner} answers a peer with {serves:?}"));
+            }
+            owner
+                .as_str()
+                .and_then(|id| u64::from_str_radix(id, 16).ok())
+                .ok_or_else(|| format!("bad owner id {owner}"))
+        })
+        .collect()
+}
+
 /// Prints each of `nodes`' captured log tail and `sundog_` metrics to
 /// stderr, for the timeout paths of [`eventually_with_logs`] and
 /// [`eventually_reporting`].
