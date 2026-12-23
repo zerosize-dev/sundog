@@ -373,18 +373,26 @@ pub(crate) async fn refresh_discarded_pin_metric(cluster: &Cluster) {
 /// refresh-ahead at 0.5: 16 keys load on `cluster` and replicate, and once
 /// due both nodes read every key. Each key reloads on its one refresher,
 /// so the other node sends exactly one hint for it: 16 across both nodes,
-/// whichever of the two each key's refresher is.
+/// whichever of the two each key's refresher is. The loader holds every
+/// reload until both nodes have read every key, since a reload that landed
+/// between the two reads of its key would leave the second nothing due.
 pub(crate) async fn refresh_hints_pin_metric(cluster: &Cluster, peer: &Cluster) {
     let calls = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (all_read, reloads) = tokio::sync::watch::channel(false);
     let open = |node: &Cluster| {
         let calls = Arc::clone(&calls);
+        let reloads = reloads.clone();
         node.cache::<u32, String>("refresh-hint-pin")
             .mode(Mode::Replicated)
             .ttl(Duration::from_secs(2))
             .refresh_ahead(0.5)
             .batch_loader(move |keys: Vec<u32>| {
                 let call = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                let mut reloads = reloads.clone();
                 async move {
+                    if call > 1 {
+                        let _ = reloads.wait_for(|&open| open).await;
+                    }
                     Ok::<_, SourceDown>(
                         keys.into_iter()
                             .map(|key| (key, format!("v{key}.{call}")))
@@ -416,6 +424,7 @@ pub(crate) async fn refresh_hints_pin_metric(cluster: &Cluster, peer: &Cluster) 
         assert!(here.get(key).await.is_some());
         assert!(there.get(key).await.is_some());
     }
+    all_read.send_replace(true);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     for key in &keys {
         let first = format!("v{key}.1");
