@@ -114,8 +114,7 @@ impl Report {
 /// `progress` once it lands, and yields to the runtime after each batch.
 /// `insert_many` resolves without waiting while the cache has room, so the
 /// loop would otherwise keep a worker for the whole preload, and the nodes'
-/// gossip on the same runtime would miss heartbeats long enough for a peer to
-/// be declared dead.
+/// fan-out and applies on the same runtime would wait behind it.
 ///
 /// # Errors
 ///

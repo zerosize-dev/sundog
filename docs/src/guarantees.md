@@ -441,6 +441,14 @@ anti-entropy brings it back to the other owners.
 `fan_out_stall_timeout` to `Duration::MAX` to wait instead for as long as the
 owner stays live, with the fan-out backlog growing meanwhile.
 
+A node whose async runtime is busy stays in the live set: gossip runs on its
+own thread, so a stall under `runtime_stall_timeout`, 10 seconds by default,
+costs no write. A node whose runtime runs nothing for longer stops gossiping
+and counts as failed, as a crashed one does, until it runs again. If it never
+does, the writes its peers sent it since it hung are lost with it where they
+have no other copy, as writes in flight to a crashed node are; with two or
+more owners the other owners hold them.
+
 ### Reads while ownership moves
 
 While `Distributed` nodes join, leave or crash, `fetch` answers one of

@@ -333,7 +333,7 @@ async fn explain_probe_reports_an_owner_on_another_view_as_stale_view() {
         .await
         .expect("b opens alone");
     let peer_b = b.local_peer();
-    a.mesh().update_peers(vec![peer_b.clone()]);
+    feed_mesh_by_hand(&a, vec![peer_b.clone()]).await;
 
     // a's view ranks a and b, b's ranks b alone: the hashes differ.
     let view = Arc::new(OwnershipView::compute(
@@ -457,13 +457,8 @@ async fn explain_probes_the_owners_at_once() {
         .expect("node a builds");
     let silent = [NodeId::from(0xb), NodeId::from(0xc)];
     let addrs = [silent_peer_addr().await, silent_peer_addr().await];
-    // The cluster republishes its empty peer list once, when its mesh
-    // task first runs: let that happen before the peers are injected.
-    tokio::task::yield_now().await;
-    a.mesh().update_peers(vec![
-        peer_at(silent[0], addrs[0]),
-        peer_at(silent[1], addrs[1]),
-    ]);
+    let peers = vec![peer_at(silent[0], addrs[0]), peer_at(silent[1], addrs[1])];
+    feed_mesh_by_hand(&a, peers).await;
     let view = Arc::new(OwnershipView::compute(
         a.node_id(),
         vec![a.node_id(), silent[0], silent[1]],

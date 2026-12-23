@@ -37,7 +37,6 @@ use std::time::{Duration, Instant, SystemTime};
 
 use chitchat::{Chitchat, ChitchatHandle, ChitchatId, Heartbeat, NodeState, Version};
 use futures::StreamExt as _;
-use futures::stream::{BoxStream, FusedStream};
 use smol_str::SmolStr;
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::time::{self, MissedTickBehavior};
@@ -47,6 +46,7 @@ use crate::config::ClusterConfig;
 use crate::discovery::statics::Static;
 use crate::discovery::{Discovery, DiscoveryKind, candidates_holding};
 use crate::error::JoinError;
+use crate::membership::gossip_thread::{self, Inputs, RuntimePulse, RuntimeState};
 use crate::membership::{
     CacheModes, Peer, collect_initial_seeds, is_departing, now_incarnation_ms, parse_cache_modes,
     parse_peer, start_gossip,
@@ -264,27 +264,40 @@ impl ObserverBuilder {
         // The empty key list is the seam: without a `node_id` key no member's
         // `parse_peer` accepts this entry, so it is never a peer. No
         // announce either: the observer is not to be found.
-        let (handle, chitchat_id, gossip_addr) = start_gossip(
-            &name,
-            &node_name,
-            now_incarnation_ms(),
-            &config,
-            seed_nodes,
-            Vec::new(),
-        )
-        .await?;
-
         let (snapshot_tx, snapshot_rx) =
             watch::channel(Arc::new(ClusterSnapshot::new(name.clone(), Vec::new(), 0)));
         let (commands_tx, commands_rx) = mpsc::unbounded_channel();
-        tokio::spawn(observe_loop(
-            handle,
-            seeds,
-            chitchat_id,
-            settle_window(config.gossip_interval),
-            snapshot_tx,
-            commands_rx,
-        ));
+        let inputs = Inputs {
+            seeds: gossip_thread::forward_seeds(seeds),
+            commands: commands_rx,
+            // No member relies on an observer, so a stall never silences it.
+            pulse: RuntimePulse::start(Duration::MAX),
+        };
+        let cluster = name.clone();
+        let gossip_addr = gossip_thread::start(async move |started| {
+            let gossip = start_gossip(
+                &cluster,
+                &node_name,
+                now_incarnation_ms(),
+                &config,
+                seed_nodes,
+                Vec::new(),
+            )
+            .await;
+            let (handle, chitchat_id, gossip_addr) = match gossip {
+                Ok(gossip) => gossip,
+                Err(error) => {
+                    let _ = started.send(Err(error));
+                    return None;
+                }
+            };
+            // A caller that stopped waiting dropped the command sender with
+            // its future, which ends the loop.
+            let _ = started.send(Ok(gossip_addr));
+            let settle = settle_window(config.gossip_interval);
+            observe_loop(handle, inputs, chitchat_id, settle, snapshot_tx).await
+        })
+        .await?;
         tracing::info!(cluster = %name, %gossip_addr, "observer started");
 
         Ok(Observer {
@@ -687,13 +700,16 @@ async fn publish(
 /// receiver.
 async fn observe_loop(
     handle: ChitchatHandle,
-    seeds: BoxStream<'static, SocketAddr>,
+    inputs: Inputs<Command>,
     self_id: ChitchatId,
     settle: Duration,
     snapshot: watch::Sender<Arc<ClusterSnapshot>>,
-    mut commands: mpsc::UnboundedReceiver<Command>,
-) {
-    let mut seeds = seeds.fuse();
+) -> Option<oneshot::Sender<()>> {
+    let Inputs {
+        mut seeds,
+        mut commands,
+        mut pulse,
+    } = inputs;
     let chitchat = handle.chitchat();
     let mut live_nodes = chitchat.lock().await.live_nodes_watch_stream().fuse();
     let mut refresh = time::interval(REFRESH_INTERVAL);
@@ -709,17 +725,24 @@ async fn observe_loop(
                             tracing::warn!(%error, "chitchat shutdown reported an error");
                         }
                         tracing::info!("observer stopped");
-                        let _ = reply.send(());
+                        return Some(reply);
                     }
                     // Every clone is gone with no `shutdown()` call.
-                    None => handle.abort(),
+                    None => {
+                        handle.abort();
+                        return None;
+                    }
                 }
-                return;
+            }
+            state = pulse.next(false) => {
+                if state == RuntimeState::Gone {
+                    handle.abort();
+                    return None;
+                }
             }
             // The arm retires when the discovery stream ends. The contract
-            // forbids that and a custom source can still do it;
-            // `select_next_some` would panic on the poll after the end.
-            Some(addr) = seeds.next(), if !seeds.is_terminated() => {
+            // forbids that and a custom source can still do it.
+            Some(addr) = seeds.recv() => {
                 if let Err(error) = handle.gossip(addr) {
                     tracing::debug!(%error, %addr, "failed to queue gossip with discovered peer");
                 }

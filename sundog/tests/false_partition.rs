@@ -1,11 +1,13 @@
-//! `Mode::Distributed` behavior while nodes are wrongly detected as gone.
+//! `Mode::Distributed` behavior while a node's runtime is stalled: a short
+//! stall keeps the node in every view, and a long one gets it detected as
+//! gone while it still holds everything it owned.
 //!
 //! Each node runs on its own runtime, as it would in its own process. A
-//! node's runtime has one worker, and a task blocking that worker freezes
-//! the node whole: its gossip, data plane and timers stop, and its copy of
-//! every key stays in memory, as in a process stopped with `SIGSTOP`. The
-//! other nodes' failure detectors drop it, while it still holds everything
-//! it owned.
+//! node's runtime has one worker, and a task blocking that worker stops its
+//! data plane and timers, while its copy of every key stays in memory. Its
+//! gossip runs on for [`ClusterConfig::runtime_stall_timeout`], or for less
+//! under a [`TOMBSTONE_TTL`] this short, and then pauses, and the other
+//! nodes' failure detectors drop it.
 
 #![cfg(not(feature = "sim"))]
 
@@ -68,8 +70,8 @@ fn build(rt: &tokio::runtime::Runtime, seeds: &[SocketAddr], config: ClusterConf
     })
 }
 
-/// Freezes the node on `rt`, a one-worker runtime: its only worker blocks
-/// until the returned sender sends or drops.
+/// Stalls the runtime `rt`, which has one worker: that worker blocks until
+/// the returned sender sends or drops.
 fn freeze(rt: &tokio::runtime::Runtime) -> mpsc::Sender<()> {
     let (thaw, frozen) = mpsc::channel::<()>();
     rt.spawn(async move {
@@ -97,6 +99,148 @@ fn keys_owned_only_by(caches: &[&Cache<String, String>], only: &[NodeId]) -> Vec
         })
         .take(KEYS as usize)
         .collect()
+}
+
+/// Node a's runtime runs nothing for five seconds, longer than the failure
+/// detector gives a silent node and half the default `runtime_stall_timeout`.
+/// Its gossip runs on, so neither node drops the other, and what b wrote
+/// meanwhile reaches a once it runs again.
+#[test]
+fn a_node_whose_runtime_is_busy_stays_live_and_misses_no_write() {
+    const BUSY: Duration = Duration::from_secs(5);
+    let config = || {
+        config().with(|c| {
+            c.runtime_stall_timeout = ClusterConfig::default().runtime_stall_timeout;
+            // Long enough that it does not shorten the stall timeout.
+            c.tombstone_ttl = Duration::from_secs(60);
+        })
+    };
+    let rt_a = node_runtime(1);
+    let rt_b = node_runtime(2);
+    let cluster_a = build(&rt_a, &[], config());
+    let cluster_b = build(&rt_b, &[cluster_a.local_gossip_addr()], config());
+    for (rt, cluster) in [(&rt_a, &cluster_a), (&rt_b, &cluster_b)] {
+        rt.block_on(common::wait_for_peer_count(
+            cluster,
+            1,
+            Duration::from_secs(15),
+        ));
+    }
+    let cache_a = rt_a.block_on(open(&cluster_a));
+    let cache_b = rt_b.block_on(open(&cluster_b));
+
+    let busy_until = std::time::Instant::now() + BUSY;
+    let thaw = freeze(&rt_a);
+    rt_b.block_on(async {
+        for i in 0..KEYS {
+            cache_b
+                .insert(key(i), format!("v-{i}"))
+                .await
+                .expect("insert succeeds");
+        }
+        while std::time::Instant::now() < busy_until {
+            assert_eq!(cluster_b.peers().len(), 1, "b dropped a busy node");
+            assert_eq!(cluster_a.peers().len(), 1, "a busy node dropped b");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    thaw.send(()).expect("node a's blocked task is waiting");
+
+    rt_b.block_on(common::eventually(Duration::from_secs(15), || async {
+        assert_eq!(cluster_b.peers().len(), 1, "b dropped a as it resumed");
+        (0..KEYS).all(|i| cache_a.get_sync(&key(i)) == Some(format!("v-{i}")))
+    }));
+
+    rt_b.block_on(cluster_b.shutdown());
+    rt_a.block_on(cluster_a.shutdown());
+}
+
+/// Node b deletes every key while node a's runtime is stalled and a still
+/// counts as live, and the frames carrying the deletes to a are dropped, so
+/// only b's tombstones know of them. The stall outlasts `tombstone_ttl`, and a
+/// asks for a `runtime_stall_timeout` longer still: its gossip pauses early
+/// enough that b has dropped it, and so keeps the tombstones, by then.
+#[test]
+fn a_delete_a_hung_node_missed_while_still_live_stays_deleted() {
+    const TTL: Duration = Duration::from_secs(5);
+    let config = || {
+        config().with(|c| {
+            c.tombstone_ttl = TTL;
+            c.runtime_stall_timeout = Duration::from_secs(60);
+            c.outbox_bytes = 256 * 1024;
+            c.fan_out_stall_timeout = Duration::from_millis(100);
+        })
+    };
+    let rt_a = node_runtime(1);
+    let rt_b = node_runtime(2);
+    let cluster_a = build(&rt_a, &[], config());
+    let cluster_b = build(&rt_b, &[cluster_a.local_gossip_addr()], config());
+    for (rt, cluster) in [(&rt_a, &cluster_a), (&rt_b, &cluster_b)] {
+        rt.block_on(common::wait_for_peer_count(
+            cluster,
+            1,
+            Duration::from_secs(15),
+        ));
+    }
+    let cache_a = rt_a.block_on(open(&cluster_a));
+    let cache_b = rt_b.block_on(open(&cluster_b));
+    rt_b.block_on(async {
+        for i in 0..KEYS {
+            cache_b
+                .insert(key(i), format!("v-{i}"))
+                .await
+                .expect("insert succeeds");
+        }
+        common::eventually(Duration::from_secs(15), || async {
+            (0..KEYS).all(|i| cache_a.get_sync(&key(i)).is_some())
+        })
+        .await;
+    });
+
+    let thaw = freeze(&rt_a);
+    rt_b.block_on(async {
+        // More than the connection and the outbox hold, so nothing written
+        // after it reaches a.
+        for i in 0..32 {
+            cache_b
+                .insert(format!("ballast-{i}"), "x".repeat(1024 * 1024))
+                .await
+                .expect("insert succeeds");
+        }
+        for i in 0..KEYS {
+            cache_b.remove(&key(i)).await.expect("remove succeeds");
+        }
+        assert_eq!(cluster_b.peers().len(), 1, "a is still live to b");
+        // Past the TTL and the collection after it.
+        tokio::time::sleep(TTL + Duration::from_secs(3)).await;
+        assert!(cluster_b.peers().is_empty(), "b has dropped a");
+    });
+    assert!(
+        (0..KEYS).all(|i| cache_a.get_sync(&key(i)).is_some()),
+        "a missed every delete"
+    );
+
+    thaw.send(()).expect("node a's blocked task is waiting");
+    let held = || {
+        let on = |cache: &Cache<String, String>| {
+            (0..KEYS)
+                .filter(|&i| cache.get_sync(&key(i)).is_some())
+                .count()
+        };
+        (on(&cache_a), on(&cache_b))
+    };
+    rt_b.block_on(async {
+        common::wait_for_peer_count(&cluster_b, 1, Duration::from_secs(20)).await;
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < until {
+            assert_eq!(held().1, 0, "a deleted key returned to b");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    assert_eq!(held(), (0, 0), "deleted keys still held (on a, on b)");
+
+    rt_b.block_on(cluster_b.shutdown());
+    rt_a.block_on(cluster_a.shutdown());
 }
 
 /// Node a is frozen past `tombstone_ttl` while node b deletes every key.

@@ -3,7 +3,7 @@
 use crate::common;
 use crate::support::{
     DENSE_BUCKET_COUNT, SKETCH_FILL, keys_in_one_bucket, node_config, scrape_metrics,
-    scraped_metric_value,
+    scraped_metric_value, scraped_unlabelled_value,
 };
 use std::net::{Ipv4Addr, SocketAddr};
 use std::num::NonZeroU8;
@@ -517,6 +517,43 @@ pub(crate) async fn seed_distributed_metrics(
             .map(Cluster::crash),
     )
     .await;
+}
+
+/// Drives `sundog_gossip_pauses_total`: one scenario-local node on a runtime
+/// of its own with a single worker, which blocks until the counter shows that
+/// the node's gossip paused. Shuts the node down before it returns.
+pub(crate) async fn seed_gossip_pause_metric(metrics_addr: SocketAddr) {
+    let main = tokio::runtime::Handle::current();
+    // Off the async workers, where a runtime can block and be dropped.
+    tokio::task::spawn_blocking(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("the node's runtime builds");
+        let node = runtime.block_on(async {
+            Cluster::builder("it-gossip-pause")
+                .seeds(std::iter::empty())
+                .config(node_config(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))))
+                .build()
+                .await
+                .expect("the node builds")
+        });
+        let (thaw, blocked) = std::sync::mpsc::channel::<()>();
+        runtime.spawn(async move {
+            let _ = blocked.recv();
+        });
+        main.block_on(common::eventually(Duration::from_secs(15), || async {
+            scrape_metrics(metrics_addr).await.is_some_and(|body| {
+                scraped_unlabelled_value(&body, "sundog_gossip_pauses_total")
+                    .is_some_and(|pauses| pauses >= 1.0)
+            })
+        }));
+        drop(thaw);
+        runtime.block_on(node.shutdown());
+    })
+    .await
+    .expect("the pause scenario passes");
 }
 
 /// The `Distributed` cache [`seed_fan_out_stall_metrics`] stalls.

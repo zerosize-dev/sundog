@@ -50,6 +50,8 @@ runs have each passed on that exact commit.
    `tests/false_partition.rs` freezes a node's runtime for longer than
    `tombstone_ttl` while its peer deletes fifty keys, then thaws it, and
    requires every key to stay deleted: the end-to-end pin for the pause guard.
+   It also keeps a node's runtime busy for five seconds and requires both
+   nodes to keep each other in view and to miss no write.
 3. **Container integration** through [`rightsize`](https://crates.io/crates/rightsize).
    Separate processes run on a real virtual network: three-node
    convergence, tombstones reaching every node, cold joins of up to a

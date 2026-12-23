@@ -805,6 +805,7 @@ async fn spawn_observed_hands_the_observer_each_live_set_before_the_peers_watch(
     };
     let seen: Arc<StdMutex<Vec<HashMap<NodeId, LiveFlags>>>> = Arc::default();
     let log = Arc::clone(&seen);
+    let node2_addr = addr(9302);
     let membership1 = Membership::spawn_observed(
         cluster_name.clone(),
         NodeId::random(),
@@ -812,7 +813,9 @@ async fn spawn_observed_hands_the_observer_each_live_set_before_the_peers_watch(
         addr(9301),
         &config,
         stream::pending().boxed(),
-        Some(Box::new(move |live| {
+        Some(Box::new(move |live, peers| {
+            let listed: Vec<_> = peers.iter().map(|peer| peer.data_addr).collect();
+            assert_eq!(listed, vec![node2_addr; live.len()]);
             log.lock().expect("unpoisoned").push(live.clone());
         })),
     )
@@ -1044,4 +1047,86 @@ fn incarnation_is_dead_is_false_for_a_never_observed_member() {
         now,
         Duration::from_secs(60)
     ));
+}
+
+/// Edits of a node's own state that arrive while its runtime is stalled wait
+/// for no lock and let no heartbeat out: the peer still drops the node, and
+/// reads the edits once the runtime runs again.
+#[tokio::test]
+async fn edits_during_a_stall_reach_peers_only_after_it() {
+    let cluster_name: SmolStr = "membership-test-stalled-edits".into();
+    let config = ClusterConfig {
+        gossip_bind_addr: addr(0),
+        runtime_stall_timeout: Duration::from_millis(300),
+        ..ClusterConfig::default()
+    };
+    let peer = Membership::spawn(
+        cluster_name.clone(),
+        NodeId::random(),
+        "peer",
+        addr(9303),
+        &config,
+        stream::pending().boxed(),
+    )
+    .await
+    .expect("the peer starts");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("the node's runtime builds");
+    let stalled_id = NodeId::random();
+    let node = {
+        let seed = peer.local_peer().gossip_addr;
+        runtime
+            .spawn(async move {
+                Membership::spawn(
+                    cluster_name,
+                    stalled_id,
+                    "stalled",
+                    addr(9304),
+                    &config,
+                    repeating_stream(seed),
+                )
+                .await
+                .expect("the node starts")
+            })
+            .await
+            .expect("the start does not panic")
+    };
+    wait_for_peer_count(peer.peers(), 1, Duration::from_secs(15)).await;
+
+    let (thaw, blocked) = std::sync::mpsc::channel::<()>();
+    runtime.spawn(async move {
+        let _ = blocked.recv();
+    });
+    // Past the limit, so every edit below lands in the stall.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let mut edits = 0;
+    let dropped = tokio::time::timeout(Duration::from_secs(20), async {
+        while !peer.peers().borrow().is_empty() {
+            node.set_cache_mode(&format!("c{edits}"), Mode::Replicated);
+            edits += 1;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(dropped.is_ok(), "{edits} edits kept a hung node live");
+
+    drop(thaw);
+    let mut modes = peer.cache_modes();
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        modes.wait_for(|modes| {
+            modes
+                .get(&stalled_id)
+                .is_some_and(|caches| caches.len() == edits)
+        }),
+    )
+    .await
+    .expect("the node returns with every edit")
+    .expect("the peer runs on");
+    node.shutdown().await;
+    peer.shutdown().await;
+    runtime.shutdown_background();
 }

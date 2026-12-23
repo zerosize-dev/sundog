@@ -108,7 +108,7 @@ async fn build_rejects_a_mesh_keepalive_no_kernel_accepts_and_takes_the_bounds()
 #[tokio::test]
 async fn build_rejects_each_setting_that_must_be_nonzero_at_zero() {
     type Zeroing = (&'static str, fn(&mut ClusterConfig));
-    let zeroed: [Zeroing; 5] = [
+    let zeroed: [Zeroing; 6] = [
         ("crdt_compact_batch", |c| c.crdt_compact_batch = 0),
         ("outbox_capacity", |c| c.outbox_capacity = 0),
         ("outbox_bytes", |c| c.outbox_bytes = 0),
@@ -117,6 +117,9 @@ async fn build_rejects_each_setting_that_must_be_nonzero_at_zero() {
         }),
         ("fan_out_stall_timeout", |c| {
             c.fan_out_stall_timeout = Duration::ZERO;
+        }),
+        ("runtime_stall_timeout", |c| {
+            c.runtime_stall_timeout = Duration::ZERO;
         }),
     ];
     for (setting, zero) in zeroed {

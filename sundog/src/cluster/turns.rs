@@ -1,9 +1,9 @@
 //! Cooperative turns for the loops that drain a backlog: the inbound
 //! dispatch and each cache's fan-out. Every await inside such a loop resolves
 //! at once while its backlog lasts, so without a yield it keeps a runtime
-//! worker for the whole burst. Gossip shares that runtime, and a peer whose
-//! heartbeats stop arriving for long enough is declared dead by the failure
-//! detector, which drops the frames queued for it. Each loop handles at most
+//! worker for the whole burst, and the application's own tasks, the mesh
+//! connections and the pulse that tells gossip this runtime is alive (see
+//! `membership::gossip_thread`) wait behind it. Each loop handles at most
 //! [`TURN_RECORDS`] records per turn and yields between turns.
 
 use std::future::Future;

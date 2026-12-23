@@ -40,7 +40,7 @@ use crate::wire::{self, Msg, WireRecord};
 /// writes to its newest ([`newest_per_backlog`]) and sends it in turns of up
 /// to [`TURN_RECORDS`] writes, yielding to the runtime between turns, so a
 /// burst of writes costs one round of per-peer sends per turn, not one per
-/// write, and leaves gossip a worker however long the burst runs (see
+/// write, and leaves other tasks a worker however long the burst runs (see
 /// [`turns`](super::turns)). See [`FanOutQueue`] for why nothing drops for
 /// arriving too fast.
 ///

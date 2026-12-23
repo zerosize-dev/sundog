@@ -67,6 +67,7 @@ addresses once it forms, under `cluster formed`.
 |---|---|
 | `sundog_live_peers` | peers this node sees alive: one for each remote node id, at its newest incarnation, so a node that restarted under a persisted id before its old incarnation was reaped counts once. A live process that carries this node's own id is not a peer; see [Two nodes share a node id](#two-nodes-share-a-node-id). 0 once the node has shut down |
 | `sundog_open_caches` | caches open on this node; 0 once the node has shut down |
+| `sundog_gossip_pauses_total` | times this node stopped gossiping because its async runtime ran no task for `runtime_stall_timeout`; see [A node leaves the cluster while its process runs](#a-node-leaves-the-cluster-while-its-process-runs) |
 | `sundog_frames_sent_total` | data-plane frames sent |
 | `sundog_bytes_sent_total` | data-plane bytes sent |
 | `sundog_accept_dropped_total{reason}` | data-plane connections this node closed: before a hello, `hello_timeout` (no complete hello within 10 seconds of the connection's handler first running, TLS handshake included) or `over_cap` (512 connections from addresses that are not a peer's already waited for their hello); at accept, `open_cap` (2048 connections from such addresses were already open); after a hello, `first_frame_timeout` (a connection from such an address sent no frame for 60 seconds) or `frame_stall` (a frame's length prefix arrived and the rest did not for 30 seconds) |
@@ -243,6 +244,20 @@ departed write's invalidation an owner missed, are lost, counted in
 [guarantees](guarantees.md#per-mode)). A peer that stops reading delays only
 the writes and re-forwards aimed at it: a node keeps applying what every other
 peer sends, and a re-forward waits in a lane for that peer alone.
+
+### A node leaves the cluster while its process runs
+
+Gossip runs on a thread of its own, named `sundog-gossip`, so an application
+that keeps its async runtime busy does not make its node look dead. A runtime
+that runs no task at all for `runtime_stall_timeout`, 10 seconds by default and
+less under a `tombstone_ttl` of seconds, is hung as far as the cluster can
+tell: the node logs a warning, counts `sundog_gossip_pauses_total` and stops
+gossiping, and its peers drop it a few seconds later. It gossips again, and
+rejoins, as soon as its runtime runs a task. Look for blocking calls or long
+computations on async workers and move them to `spawn_blocking` or a thread.
+Reads and writes sent to the node during a shorter stall wait for it: a
+`fetch` tries another owner after `fetch_timeout`, and a writer waits up to
+`fan_out_stall_timeout`.
 
 ### Repairs climb steadily
 

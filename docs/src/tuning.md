@@ -32,6 +32,7 @@ Cache-level settings, `mode`, `max_capacity`, `max_resident_bytes`, `ttl`,
 | `phi_initial_interval` | 500 ms | the first heartbeats arrive slower than this |
 | `phi_max_interval` | 5 s | never, unless heartbeats legitimately pause longer |
 | `phi_sampling_window_size` | 1,000 heartbeats | heartbeat intervals shift and the detector should follow the shift sooner, from fewer samples, or smooth over more of them |
+| `runtime_stall_timeout` | 10 s | the application blocks its async runtime for longer and its node should stay in the cluster meanwhile, or a hung node should leave it sooner. Gossip has its own thread, so a shorter stall does not show; past this, the node stops gossiping and its peers drop it until its runtime runs again. A `tombstone_ttl` of seconds shortens it, so that a hung node is dropped while its peers still hold the tombstones of what it missed |
 | `dead_node_grace_period` | 10 min | a departed node's id should be forgotten sooner or later |
 | `kv_tombstone_grace_period` | 15 min | deleted gossip keys, such as a closed cache's advertisement, should leave the gossiped state sooner or later; a peer that missed a deletion older than this pulls that node's whole state again. These are chitchat's key tombstones, not a cache's |
 
@@ -78,7 +79,8 @@ would let a released bucket's stale copy bring a removed key back.
 `ClusterBuilder::build` fails with `JoinError::InvalidConfig` for these
 values:
 
-- `gossip_interval`, `fetch_timeout` and `fan_out_stall_timeout` of zero
+- `gossip_interval`, `fetch_timeout`, `fan_out_stall_timeout` and
+  `runtime_stall_timeout` of zero
 - `phi_sampling_window_size` of zero
 - `phi_threshold` that is NaN, infinite, zero or negative
 - `crdt_sweep_interval` of `Some(Duration::ZERO)`

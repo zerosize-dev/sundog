@@ -14,6 +14,26 @@ All notable changes to this project are documented in this file. Format follows
   link with `undefined symbol: _critical_section_1_0_acquire`, unless another
   dependency turns `std` on. sundog turns it on itself. On an earlier sundog,
   add `once_cell = "1"` to the application's dependencies.
+- **A busy async runtime does not get a live node declared dead.** Gossip
+  shared the application's runtime, so an application that kept its workers
+  busy for about three seconds stopped its node's heartbeats, its peers
+  dropped the node, and writes queued for it were lost. Every cluster node and
+  observer gossips on a thread of its own, `sundog-gossip`. A node whose
+  runtime runs no task for `runtime_stall_timeout` still stops gossiping, so a
+  hung node leaves the cluster, and `sundog_gossip_pauses_total` counts it.
+- **A peer in `Cluster::peers` can be reached at once.** On a runtime with
+  several workers, a caller could see a new peer before the mesh had opened
+  its lane to it. A write sent to that peer in between went nowhere until
+  anti-entropy repaired it, and a `fetch` from it failed. The lane opens
+  before the peer is published.
+
+### Added
+
+- **`ClusterConfig::runtime_stall_timeout`**, 10 seconds by default: how long
+  a node's runtime can run no task before the node counts as hung. A hung node
+  is dropped that much later than in 0.6.14, and a crashed one as soon. A
+  `tombstone_ttl` of seconds shortens it, so that a hung node is always
+  dropped while its peers hold the tombstones of what it missed.
 
 ### Changed
 

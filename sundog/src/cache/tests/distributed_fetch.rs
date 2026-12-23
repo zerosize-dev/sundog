@@ -473,7 +473,7 @@ async fn fetch_retries_a_stale_owner_for_one_fetch_timeout_before_giving_up() {
         .expect("b opens alone");
     cache_b.insert(1, "one".to_string()).await.expect("insert");
     let peer_b = b.local_peer();
-    a.mesh().update_peers(vec![peer_b.clone()]);
+    feed_mesh_by_hand(&a, vec![peer_b.clone()]).await;
 
     let phantom = NodeId::from(u64::MAX);
     let owners = Mode::DEFAULT_OWNERS;
@@ -589,7 +589,7 @@ async fn owner_answer_decides_locally_under_a_view_that_moved_during_the_fetch()
         .await
         .expect("b opens alone");
     let peer_b = b.local_peer();
-    a.mesh().update_peers(vec![peer_b.clone()]);
+    feed_mesh_by_hand(&a, vec![peer_b.clone()]).await;
 
     let owners = std::num::NonZeroU8::MIN;
     let old = Arc::new(crate::ownership::OwnershipView::compute(

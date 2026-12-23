@@ -325,6 +325,57 @@ async fn an_observer_sees_members_their_caches_and_ownership() {
     }
 }
 
+/// An observer keeps watching while the runtime it was built on is stalled,
+/// however long: a member that crashes meanwhile turns up as down.
+#[tokio::test]
+async fn an_observer_on_a_stalled_runtime_still_sees_a_crash() {
+    let name = "observe-it-stalled";
+    let member = Cluster::builder(name)
+        .seeds(std::iter::empty())
+        .config(loopback_config())
+        .build()
+        .await
+        .expect("the member builds");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("the observer's runtime builds");
+    let seed = member.local_gossip_addr();
+    let observer = runtime
+        .spawn(async move {
+            Observer::builder(name)
+                .seeds([seed])
+                .config(loopback_config().with(|c| {
+                    c.runtime_stall_timeout = Duration::from_millis(1);
+                }))
+                .build()
+                .await
+                .expect("the observer builds")
+        })
+        .await
+        .expect("the build does not panic");
+    let id = member.node_id();
+    eventually("the observer shows the member", async || {
+        status_of_node(&observer.snapshot(), id) == Some(MemberStatus::Live)
+    })
+    .await;
+
+    let (thaw, blocked) = std::sync::mpsc::channel::<()>();
+    runtime.spawn(async move {
+        let _ = blocked.recv();
+    });
+    member.crash().await;
+    eventually("the stalled observer shows the crash", async || {
+        status_of_node(&observer.snapshot(), id) == Some(MemberStatus::Down)
+    })
+    .await;
+
+    drop(thaw);
+    observer.shutdown().await;
+    runtime.shutdown_background();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_observer_tells_a_graceful_leave_from_a_crash() {
     let name = "observe-it-leave-crash";

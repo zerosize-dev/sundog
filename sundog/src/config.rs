@@ -259,6 +259,26 @@ pub struct ClusterConfig {
     /// Initial assumed heartbeat interval, used before the failure detector
     /// has enough samples of its own to adapt.
     pub phi_initial_interval: Duration,
+    /// How long the runtime this node was built on can run no task before the
+    /// node counts as hung. Gossip runs on a thread of its own, so a runtime
+    /// that is busy for less keeps its node in every peer's live set; past
+    /// it, the node stops gossiping and its peers' failure detectors drop it,
+    /// until the runtime runs a task again. Meanwhile its peers still route
+    /// reads and writes to it, so a longer limit holds a read that asks it
+    /// for [`fetch_timeout`](Self::fetch_timeout) before it tries another
+    /// owner. An [`Observer`](crate::observe::Observer) ignores it.
+    ///
+    /// A hung node holds the old value of a key deleted meanwhile, and its
+    /// peers keep the delete's tombstone past
+    /// [`tombstone_ttl`](Self::tombstone_ttl) only for a member they saw
+    /// leave. So whatever this is set to, a node stops gossiping early enough
+    /// to be dropped one [`ae_interval`](Self::ae_interval) before that TTL
+    /// ends, which shortens this only under a `tombstone_ttl` of seconds.
+    ///
+    /// Must be nonzero: `ClusterBuilder::build` rejects zero. Default: 10s,
+    /// the default of [`fan_out_stall_timeout`](Self::fan_out_stall_timeout),
+    /// for which a writer waits on a peer that takes nothing.
+    pub runtime_stall_timeout: Duration,
     /// How long a dead node's chitchat state is retained before this node
     /// forgets it. Bounded well below chitchat's own 24h default.
     pub dead_node_grace_period: Duration,
@@ -423,6 +443,28 @@ impl ClusterConfig {
         self.tombstone_ttl >= self.ae_interval.saturating_mul(3)
     }
 
+    /// How long this node's runtime can run no task before its gossip pauses:
+    /// [`runtime_stall_timeout`](Self::runtime_stall_timeout), or less where
+    /// that would keep a hung node live until its peers collect the
+    /// tombstones it is missing. The peers' failure detectors take up to
+    /// `phi_threshold` heartbeat intervals to drop a silent node, which leaves
+    /// one [`ae_interval`](Self::ae_interval) of
+    /// [`tombstone_ttl`](Self::tombstone_ttl) for the node to be repaired in
+    /// if it wakes just before they do. Never under
+    /// [`gossip_interval`](Self::gossip_interval), one missed round. Pure;
+    /// unit tested directly.
+    pub(crate) fn stall_limit(&self) -> Duration {
+        let heartbeat = self.phi_initial_interval.max(self.gossip_interval);
+        let detection = Duration::try_from_secs_f64(self.phi_threshold * heartbeat.as_secs_f64())
+            .unwrap_or(Duration::MAX);
+        let longest = self
+            .tombstone_ttl
+            .saturating_sub(self.ae_interval)
+            .saturating_sub(detection)
+            .max(self.gossip_interval);
+        self.runtime_stall_timeout.min(longest)
+    }
+
     /// The longest a `Mode::Distributed` node holds a bucket it no longer
     /// owns before its hand-off round pushes that copy to the owners:
     /// `ae_interval * (2 * distributed_disown_grace_rounds + 2)`, twice the
@@ -578,6 +620,7 @@ impl Default for ClusterConfig {
             phi_sampling_window_size: 1_000,
             phi_max_interval: Duration::from_secs(5),
             phi_initial_interval: Duration::from_millis(500),
+            runtime_stall_timeout: Duration::from_secs(10),
             dead_node_grace_period: Duration::from_secs(600),
             kv_tombstone_grace_period: Duration::from_mins(15),
             state_transfer_budget: Duration::from_secs(20),
@@ -1090,6 +1133,49 @@ mod tests {
         assert_eq!(
             ClusterConfig::default().fan_out_stall_timeout,
             Duration::from_secs(10)
+        );
+    }
+
+    #[test]
+    fn default_runtime_stall_timeout_is_the_fan_out_stall_timeouts_default() {
+        let config = ClusterConfig::default();
+        assert_eq!(config.runtime_stall_timeout, Duration::from_secs(10));
+        assert_eq!(config.runtime_stall_timeout, config.fan_out_stall_timeout);
+    }
+
+    /// The stall limit, the time the failure detector takes, and one
+    /// anti-entropy interval fit inside `tombstone_ttl`, whatever the
+    /// configured timeout, down to the floor of one gossip round.
+    #[test]
+    fn a_hung_node_is_dropped_before_its_peers_forget_what_it_missed() {
+        let secs = Duration::from_secs;
+        let limit = |ttl: Duration, ae: Duration, stall: Duration| {
+            ClusterConfig::default()
+                .with(|c| {
+                    c.tombstone_ttl = ttl;
+                    c.ae_interval = ae;
+                    c.runtime_stall_timeout = stall;
+                })
+                .stall_limit()
+        };
+        // The detector takes six heartbeats of half a second each.
+        assert_eq!(ClusterConfig::default().stall_limit(), secs(10));
+        assert_eq!(limit(secs(90), secs(30), secs(10)), secs(10));
+        assert_eq!(limit(secs(90), secs(30), Duration::MAX), secs(90 - 30 - 3));
+        assert_eq!(limit(secs(15), secs(5), secs(10)), secs(15 - 5 - 3));
+        let round = ClusterConfig::default().gossip_interval;
+        assert_eq!(limit(secs(3), secs(1), secs(10)), round);
+        assert_eq!(
+            limit(secs(3), secs(1), Duration::from_millis(50)),
+            Duration::from_millis(50),
+            "a shorter timeout is the application's choice"
+        );
+        assert_eq!(
+            ClusterConfig::default()
+                .with(|c| c.phi_threshold = f64::MAX)
+                .stall_limit(),
+            round,
+            "a detector that never drops a node leaves only the floor"
         );
     }
 

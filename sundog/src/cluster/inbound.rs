@@ -212,7 +212,7 @@ fn burst_shard<'a>(
 /// holds back only the re-forwards queued toward it. It applies a run once
 /// it holds a turn's records and yields to the runtime once a turn's worth
 /// of records, invalidations and refresh hints is handled (see
-/// [`turns`](super::turns)), so a burst never keeps a worker from gossip.
+/// [`turns`](super::turns)), so a burst never keeps a worker from other tasks.
 /// On cancel, or once the channel closes, the loop gives the lanes
 /// [`REFORWARD_DRAIN_DEADLINE`] to hand their batches to the mesh before it
 /// returns.

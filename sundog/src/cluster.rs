@@ -4,11 +4,11 @@
 //! `build()` resolves the data-plane address, starts [`Membership`] over
 //! gossip, announces through [`Discovery`], and starts the [`Mesh`] with a
 //! [`RequestHandler`] that answers state-transfer and anti-entropy requests
-//! from this cluster's shard registry. Background tasks, all stopped by
-//! [`Cluster::shutdown`], carry membership changes into the mesh and the
-//! absence tracker, dispatch inbound messages to shards by cache name, and,
-//! per opened cache, fan local writes out per [`Mode`] and collect expired
-//! tombstones.
+//! from this cluster's shard registry. Membership hands every live set to the
+//! absence tracker and the mesh before it publishes it. Background tasks, all
+//! stopped by [`Cluster::shutdown`], dispatch inbound messages to shards by
+//! cache name, and, per opened cache, fan local writes out per [`Mode`] and
+//! collect expired tombstones.
 
 pub(crate) mod absence;
 pub(crate) mod anti_entropy;
@@ -17,6 +17,7 @@ pub(crate) mod crdt_compact;
 pub(crate) mod fan_out;
 mod handler;
 mod inbound;
+mod mesh_feed;
 pub(crate) mod rebalance;
 pub(crate) mod state_transfer;
 #[cfg(all(test, not(feature = "sim")))]
@@ -44,7 +45,7 @@ use crate::discovery::mdns::Mdns;
 use crate::discovery::statics::Static;
 use crate::discovery::{Discovery, DiscoveryKind, candidates_holding};
 use crate::error::JoinError;
-use crate::membership::{CacheModes, Membership, Peer};
+use crate::membership::{CacheModes, LiveObserver, Membership, Peer};
 use crate::net::{BoundListener, Greeting, InboundMsg, Mesh, RequestHandler};
 use crate::node::{NodeId, NodeName};
 use crate::ownership::OwnershipView;
@@ -52,6 +53,7 @@ use crate::store::{Mode, PartId, Shard, ShardOps, gc_period_ms};
 use crate::wire;
 use handler::ClusterRequestHandler;
 use inbound::inbound_loop;
+use mesh_feed::MeshFeed;
 
 /// The cluster's type-erased cache registry: `cache name -> Arc<dyn ShardOps>`.
 /// Shared with the [`RequestHandler`] passed to [`Mesh::spawn`].
@@ -200,7 +202,7 @@ impl InboundActivity {
         })
     }
 
-    /// Forgets the peers outside `live`. [`membership_to_mesh_task`] calls it
+    /// Forgets the peers outside `live`. [`live_peers_task`] calls it
     /// on each view change, so the stamp every inbound replicate frame writes
     /// stays one insert. A frame that lands after its peer left stamps the
     /// peer again, and the next view change forgets it.
@@ -1151,7 +1153,7 @@ impl ClusterBuilder {
         let advertise_data_addr = SocketAddr::new(advertise_ip, data_bind_addr.port());
 
         let absence = absence::AbsenceTracker::new(absence::ForgetPolicy::for_config(&config));
-        let observed = absence.clone();
+        let mesh_feed = Arc::new(MeshFeed::new());
         let membership = Membership::spawn_observed(
             name.clone(),
             node,
@@ -1159,7 +1161,7 @@ impl ClusterBuilder {
             advertise_data_addr,
             &config,
             candidates_holding(Arc::clone(&discovery)),
-            Some(Box::new(move |live| observed.observe(live))),
+            Some(live_observer(absence.clone(), Arc::clone(&mesh_feed))),
         )
         .await?;
 
@@ -1168,7 +1170,6 @@ impl ClusterBuilder {
             tracing::warn!(%error, "discovery announce failed; continuing as a healthy single-node cluster");
         }
 
-        let incarnation = membership.local_peer().incarnation;
         let shards: ShardRegistry = Arc::new(RwLock::new(HashMap::new()));
         let handler: Arc<dyn RequestHandler> = Arc::new(ClusterRequestHandler {
             shards: Arc::clone(&shards),
@@ -1180,10 +1181,11 @@ impl ClusterBuilder {
         });
         let greeting = Greeting {
             node,
-            incarnation,
+            incarnation: membership.local_peer().incarnation,
             cluster: wire::cluster_id(&name),
         };
         let (mesh, inbound_rx) = Mesh::spawn_on(data_listener, greeting, &config, handler)?;
+        mesh_feed.attach(mesh.clone());
 
         #[cfg(feature = "prometheus")]
         serve_readiness_listener(metrics_listener, &local_modes, &warmth)?;
@@ -1235,6 +1237,15 @@ impl crate::telemetry::ReadinessSource for ClusterReadiness {
     fn is_ready(&self) -> bool {
         is_ready_from(&cache_health(&self.local_modes, &self.warmth))
     }
+}
+
+/// What sees every live set before it publishes: the absence tracker, then
+/// the mesh.
+fn live_observer(absence: absence::AbsenceTracker, mesh_feed: Arc<MeshFeed>) -> LiveObserver {
+    Box::new(move |flags, live| {
+        absence.observe(flags);
+        mesh_feed.publish(live);
+    })
 }
 
 /// Whether an unset discovery mechanism falls back to
@@ -1327,6 +1338,11 @@ fn validate_config(config: &ClusterConfig) -> Result<(), JoinError> {
     if config.fan_out_stall_timeout.is_zero() {
         return Err(JoinError::InvalidConfig(
             "ClusterConfig::fan_out_stall_timeout must be nonzero".to_string(),
+        ));
+    }
+    if config.runtime_stall_timeout.is_zero() {
+        return Err(JoinError::InvalidConfig(
+            "ClusterConfig::runtime_stall_timeout must be nonzero".to_string(),
         ));
     }
     validate_timings(config)?;
@@ -1473,13 +1489,12 @@ fn serve_readiness_listener(
     })
 }
 
-/// Spawns every background loop a freshly built [`Cluster`] keeps running: peer
-/// republishing, the mode-mismatch sweep, absence tracking, inbound dispatch,
-/// and the open-cache gauge.
+/// Spawns every background loop a freshly built [`Cluster`] keeps running: the
+/// live-peer gauge, the mode-mismatch sweep, inbound dispatch, and the
+/// open-cache gauge.
 fn spawn_cluster_background_tasks(cluster: &Cluster, inbound_rx: mpsc::Receiver<InboundMsg>) {
-    cluster.spawn_tracked(membership_to_mesh_task(
+    cluster.spawn_tracked(live_peers_task(
         cluster.inner.membership.peers(),
-        cluster.inner.mesh.clone(),
         Arc::clone(&cluster.inner.inbound_activity),
         cluster.cancel_token(),
     ));
@@ -1526,18 +1541,16 @@ where
     groups
 }
 
-/// Republishes [`Membership::peers`] changes as [`Mesh::update_peers`] calls.
-/// Each change also has [`InboundActivity::retain_live`] forget the peers that
-/// left.
-async fn membership_to_mesh_task(
+/// Follows [`Membership::peers`]: publishes its size as the
+/// `sundog_live_peers` gauge, and has [`InboundActivity::retain_live`] forget
+/// the peers that left. The mesh is not fed from here but from [`MeshFeed`],
+/// before the peers publish.
+async fn live_peers_task(
     mut peers: watch::Receiver<Vec<Peer>>,
-    mesh: Mesh,
     activity: Arc<InboundActivity>,
     cancel: CancellationToken,
 ) {
-    let initial = peers.borrow_and_update().clone();
-    set_live_peers_gauge(initial.len());
-    mesh.update_peers(initial);
+    set_live_peers_gauge(peers.borrow_and_update().len());
     loop {
         let Some(changed) = cancel.run_until_cancelled(peers.changed()).await else {
             break;
@@ -1549,7 +1562,6 @@ async fn membership_to_mesh_task(
         tracing::info!(peer_count = current.len(), "membership view changed");
         set_live_peers_gauge(current.len());
         activity.retain_live(&current);
-        mesh.update_peers(current);
     }
     // The node is out of the cluster: `sundog_live_peers` reads 0, as it
     // does on a node that never had a peer.

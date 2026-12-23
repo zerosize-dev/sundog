@@ -13,6 +13,7 @@ use smol_str::SmolStr;
 use super::{Cluster, ShardRegistryExt};
 use crate::config::ClusterConfig;
 use crate::discovery::Discovery;
+use crate::membership::Peer;
 use crate::store::ShardOps;
 
 /// Loopback-only config: skips the outbound-interface probe and keeps
@@ -62,6 +63,14 @@ pub(crate) async fn wait_for_no_peers(cluster: &Cluster) {
     })
     .await
     .expect("the peer disappears from the live set within the bound");
+}
+
+/// Makes `peers` the only peers `cluster`'s mesh knows, for a test that
+/// stands in for membership. Gossip stops first: each live set it publishes
+/// replaces the mesh's peers, and it publishes from a thread of its own.
+pub(crate) async fn feed_mesh_by_hand(cluster: &Cluster, peers: Vec<Peer>) {
+    cluster.inner.membership.clone().crash().await;
+    cluster.mesh().update_peers(peers);
 }
 
 /// `cluster`'s registered shard for `cache`, as

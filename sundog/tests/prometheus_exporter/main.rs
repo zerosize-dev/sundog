@@ -34,8 +34,8 @@ use crate::pins::{
 };
 use crate::seeds::{
     FAN_OUT_STALL_PIN, seed_crdt_compaction_metrics, seed_departed_peer_backlog_metric,
-    seed_distributed_metrics, seed_fan_out_stall_metrics, seed_part_mismatch,
-    seed_pull_timeout_metric, seed_sketch_mismatch,
+    seed_distributed_metrics, seed_fan_out_stall_metrics, seed_gossip_pause_metric,
+    seed_part_mismatch, seed_pull_timeout_metric, seed_sketch_mismatch,
 };
 #[cfg(feature = "spill")]
 use crate::spill::{
@@ -165,6 +165,9 @@ async fn metrics_endpoint_serves_sundog_metrics_after_cache_ops() {
     // Also independent: its three nodes are crashed or shut down before it
     // returns.
     seed_fan_out_stall_metrics(metrics_addr).await;
+    // Also independent: its one node runs on its own runtime and is shut down
+    // before it returns.
+    seed_gossip_pause_metric(metrics_addr).await;
     // Closes the caches it opens, so nothing after it sees them.
     closed_cache_gauge_pins(&cluster, metrics_addr).await;
     // Also independent: its writer is shut down and its victim crashed before
@@ -1036,6 +1039,16 @@ async fn metrics_endpoint_serves_sundog_metrics_after_cache_ops() {
         )
         .is_some_and(|lost| lost >= 1.0),
         "a forward that reached neither owner is a lost write; got body:\n{body}"
+    );
+
+    // sundog_gossip_pauses_total: pinned by `seed_gossip_pause_metric`, whose
+    // node's runtime stalls once. The two-second `tombstone_ttl` here leaves
+    // every node one gossip round to stall in, which a loaded machine can
+    // exceed on another node too, so this is a lower bound.
+    assert!(
+        scraped_unlabelled_value(&body, "sundog_gossip_pauses_total")
+            .is_some_and(|pauses| pauses >= 1.0),
+        "a stalled runtime pauses its node's gossip; got body:\n{body}"
     );
 
     // sundog_backlog_dropped_total{peer}: pinned by

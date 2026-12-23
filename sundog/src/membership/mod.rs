@@ -2,9 +2,12 @@
 //! data-plane address, incarnation, and a `cache:<name>` key per open cache
 //! holding that cache's [`Mode`]. The live peer set and the per-peer cache
 //! modes are published as `watch` streams that drive the net, store, and
-//! cluster layers.
+//! cluster layers. chitchat and the loop that reads it run on a thread of
+//! their own, `sundog-gossip`.
 
-use std::collections::{HashMap, HashSet};
+pub(crate) mod gossip_thread;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -13,15 +16,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chitchat::transport::UdpTransport;
 use chitchat::{
-    ChitchatConfig, ChitchatHandle, ChitchatId, FailureDetectorConfig, NodeState, ProtocolVersion,
-    spawn_chitchat,
+    Chitchat, ChitchatConfig, ChitchatHandle, ChitchatId, FailureDetectorConfig, NodeState,
+    ProtocolVersion, spawn_chitchat,
 };
 use futures::StreamExt;
-use futures::stream::{BoxStream, FusedStream};
+use futures::stream::BoxStream;
 use smol_str::SmolStr;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Mutex, OwnedMutexGuard, mpsc, oneshot, watch};
 use tokio::time;
 
+use self::gossip_thread::{Inputs, RuntimePulse, RuntimeState};
 use crate::config::ClusterConfig;
 use crate::error::JoinError;
 use crate::node::{NodeId, NodeName};
@@ -118,7 +122,7 @@ pub(crate) struct LiveFlags {
 
 /// Receives every live set [`Membership::spawn_observed`] publishes; see
 /// there.
-pub(crate) type LiveObserver = Box<dyn Fn(&HashMap<NodeId, LiveFlags>) + Send>;
+pub(crate) type LiveObserver = Box<dyn Fn(&HashMap<NodeId, LiveFlags>, &[Peer]) + Send>;
 
 /// A request to the background gossip loop, the sole owner of the chitchat
 /// handle.
@@ -150,16 +154,22 @@ pub struct Membership {
 
 impl Membership {
     /// Starts gossip-based membership for one node, returning a handle once
-    /// the background gossip loop is running. `seeds` is a continuous
-    /// stream of candidate gossip addresses: an initial window seeds
-    /// chitchat's static seed list, and every address afterward forwards
-    /// to [`ChitchatHandle::gossip`] for this session's lifetime.
+    /// the background gossip loop is running on its own thread. `seeds` is a
+    /// continuous stream of candidate gossip addresses, polled on the
+    /// caller's runtime: an initial window seeds chitchat's static seed list,
+    /// and every address afterward forwards to [`ChitchatHandle::gossip`] for
+    /// this session's lifetime.
+    ///
+    /// The session ends with the caller's runtime, and gossips only while
+    /// that runtime runs tasks: once it has run none for
+    /// [`runtime_stall_timeout`](ClusterConfig::runtime_stall_timeout), the
+    /// session is silent until it does.
     ///
     /// # Errors
     ///
     /// Returns [`JoinError::Bind`] if `config.gossip_bind_addr` cannot be
-    /// bound, or [`JoinError::Membership`] if the gossip backend fails to
-    /// start.
+    /// bound, or [`JoinError::Membership`] if the gossip thread or the gossip
+    /// backend fails to start.
     pub async fn spawn(
         cluster_name: SmolStr,
         node: NodeId,
@@ -172,10 +182,12 @@ impl Membership {
     }
 
     /// [`Membership::spawn`] with `observer` handed every live set, each
-    /// peer with its [`LiveFlags`], before the peers and cache modes of the
-    /// same membership change publish: a peer's last flags and its
-    /// disappearance arrive together, and an observer never misses a peer
-    /// that drops out and returns between two reads of a watch.
+    /// peer with its [`LiveFlags`] and its [`Peer`] record, before the peers
+    /// and cache modes of the same membership change publish: a peer's last
+    /// flags and its disappearance arrive together, an observer never misses
+    /// a peer that drops out and returns between two reads of a watch, and
+    /// whatever it sets up for a new peer is there before anyone sees that
+    /// peer. It runs on the gossip thread and must not block.
     ///
     /// # Errors
     ///
@@ -202,33 +214,6 @@ impl Membership {
             ),
         ];
 
-        let (handle, chitchat_id, gossip_advertise_addr) = start_gossip(
-            &cluster_name,
-            &name,
-            incarnation,
-            config,
-            seed_nodes,
-            initial_key_values,
-        )
-        .await?;
-
-        tracing::info!(
-            %cluster_name,
-            %node,
-            gossip_addr = %gossip_advertise_addr,
-            %data_addr,
-            "membership started"
-        );
-
-        let local = Peer {
-            node,
-            name,
-            gossip_addr: gossip_advertise_addr,
-            data_addr,
-            incarnation,
-            protocol: crate::wire::PROTOCOL_VERSION,
-        };
-
         let (peers_tx, peers_rx) = watch::channel(Vec::new());
         let (cache_modes_tx, cache_modes_rx) = watch::channel(HashMap::new());
         let (cache_loaders_tx, cache_loaders_rx) = watch::channel(HashMap::new());
@@ -249,19 +234,59 @@ impl Membership {
             observer,
             twins: Arc::clone(&twins),
         };
-        tokio::spawn(run(
-            handle,
-            seeds,
-            publishers,
-            LocalIdentity {
-                chitchat_id,
-                node: local.node,
-                name: local.name.clone(),
+        let inputs = Inputs {
+            seeds: gossip_thread::forward_seeds(seeds),
+            commands: commands_rx,
+            pulse: RuntimePulse::start(config.stall_limit()),
+        };
+        let config = config.clone();
+        let (cluster, local_name) = (cluster_name.clone(), name.clone());
+        let gossip_advertise_addr = gossip_thread::start(async move |started| {
+            let gossip = start_gossip(
+                &cluster,
+                &local_name,
                 incarnation,
-            },
-            commands_rx,
-            departure_notice,
-        ));
+                &config,
+                seed_nodes,
+                initial_key_values,
+            )
+            .await;
+            let (handle, chitchat_id, gossip_addr) = match gossip {
+                Ok(gossip) => gossip,
+                Err(error) => {
+                    let _ = started.send(Err(error));
+                    return None;
+                }
+            };
+            // A caller that stopped waiting dropped the command sender with
+            // its future, which ends `run` as a crash.
+            let _ = started.send(Ok(gossip_addr));
+            let local = LocalIdentity {
+                chitchat_id,
+                node,
+                name: local_name,
+                incarnation,
+            };
+            run(handle, inputs, publishers, local, departure_notice).await
+        })
+        .await?;
+
+        tracing::info!(
+            %cluster_name,
+            %node,
+            gossip_addr = %gossip_advertise_addr,
+            %data_addr,
+            "membership started"
+        );
+
+        let local = Peer {
+            node,
+            name,
+            gossip_addr: gossip_advertise_addr,
+            data_addr,
+            incarnation,
+            protocol: crate::wire::PROTOCOL_VERSION,
+        };
 
         Ok(Self {
             peers: peers_rx,
@@ -361,7 +386,8 @@ impl Membership {
     }
 
     /// Gossips a departure, waits three gossip intervals for it to spread,
-    /// then leaves the cluster and stops the background gossip loop. Peers
+    /// then leaves the cluster, stops the background gossip loop and closes
+    /// the gossip socket. Peers
     /// read the departure off the last state they saw, so the leave never
     /// counts as absence; the failure detector still reclaims the silent
     /// node after its grace period.
@@ -372,8 +398,9 @@ impl Membership {
         }
     }
 
-    /// Stops gossiping at once with no departure: peers find out through
-    /// the failure detector alone, as they would from a killed process.
+    /// Stops gossiping at once with no departure, and closes the gossip
+    /// socket: peers find out through the failure detector alone, as they
+    /// would from a killed process.
     pub async fn crash(self) {
         let (reply_tx, reply_rx) = oneshot::channel();
         if self.commands.send(Command::Crash(reply_tx)).is_ok() {
@@ -818,10 +845,6 @@ pub(crate) fn incarnation_is_dead(
     }
 }
 
-/// Owns the chitchat handle for one membership session: forwards discovered
-/// addresses into gossip, republishes live-set changes as `Vec<Peer>`, and
-/// performs shutdown on request. Spawned once, so `ChitchatHandle::shutdown`
-/// has exactly one owner regardless of how many [`Membership`] clones exist.
 /// Where [`run`] republishes membership state, bundled to keep its argument
 /// count down: two watch channels, and the observer that sees every live
 /// set first.
@@ -943,94 +966,154 @@ fn view_entries<'a>(
     entries
 }
 
+/// What [`publish_live`] has logged once and does not repeat while it lasts.
+#[derive(Default)]
+struct Noticed {
+    /// Peers whose protocol version has been logged. A peer that leaves the
+    /// view is dropped, and noticed again when it returns.
+    protocols: HashSet<NodeId>,
+    /// Twins of this node still in the view.
+    twins: HashSet<TwinKey>,
+}
+
+/// Publishes one live set: to the observer, then to the peers and advertised
+/// cache watches.
+fn publish_live(
+    live: &BTreeMap<ChitchatId, NodeState>,
+    local: &LocalIdentity,
+    publishers: &Publishers,
+    noticed: &mut Noticed,
+) {
+    let mut peers: Vec<Peer> = Vec::new();
+    let mut cache_modes: CacheModes = HashMap::new();
+    let mut cache_loaders: CacheLoaders = HashMap::new();
+    let mut cache_refreshers: CacheRefreshers = HashMap::new();
+    let mut live_flags: HashMap<NodeId, LiveFlags> = HashMap::new();
+    for (peer, state) in view_entries(live, local, &mut noticed.twins, &publishers.twins) {
+        if let Some(notice) = protocol_notice(peer.protocol)
+            && noticed.protocols.insert(peer.node)
+        {
+            tracing::warn!(peer = %peer.node, peer_protocol = peer.protocol, "{notice}");
+        }
+        cache_modes.insert(peer.node, advertised_cache_modes(state));
+        let loaders = advertised_loaders(state);
+        if !loaders.is_empty() {
+            cache_loaders.insert(peer.node, loaders);
+        }
+        let refreshers = advertised_refreshers(state);
+        if !refreshers.is_empty() {
+            cache_refreshers.insert(peer.node, refreshers);
+        }
+        live_flags.insert(
+            peer.node,
+            LiveFlags {
+                departing: is_departing(state),
+            },
+        );
+        peers.push(peer);
+    }
+    forget_departed_notices(&mut noticed.protocols, &live_flags);
+    tracing::debug!(count = peers.len(), "membership view updated");
+    // The observer first: an ownership view built from the new peers or modes
+    // then never runs ahead of the live set `Cluster::away_within` reads, nor
+    // of the mesh's lanes.
+    if let Some(observer) = &publishers.observer {
+        observer(&live_flags, &peers);
+    }
+    let _ = publishers.cache_loaders.send(cache_loaders);
+    let _ = publishers.cache_refreshers.send(cache_refreshers);
+    let _ = publishers.cache_modes.send(cache_modes);
+    let _ = publishers.peers.send(peers);
+}
+
+/// Edits this node's own gossip state, through `held_still` when gossip is
+/// paused, so an edit made meanwhile lets no heartbeat out.
+async fn edit_own_state(
+    chitchat: &Mutex<Chitchat>,
+    held_still: &mut Option<OwnedMutexGuard<Chitchat>>,
+    edit: impl FnOnce(&mut NodeState),
+) {
+    match held_still {
+        Some(held) => edit(held.self_node_state()),
+        None => edit(chitchat.lock().await.self_node_state()),
+    }
+}
+
+/// Owns the chitchat handle for one membership session: forwards discovered
+/// addresses into gossip, republishes live-set changes as `Vec<Peer>`, and
+/// performs shutdown on request. Spawned once, so `ChitchatHandle::shutdown`
+/// has exactly one owner regardless of how many [`Membership`] clones exist.
+///
+/// Holds gossip still while the node's runtime is stalled, by holding
+/// chitchat's own lock: the chitchat server then sends no heartbeat and
+/// answers none. Ends on a shutdown or a crash, returning the sender to
+/// answer once the gossip socket is closed, and on the end of the runtime or
+/// of every [`Membership`] clone.
 async fn run(
     handle: ChitchatHandle,
-    seeds: BoxStream<'static, SocketAddr>,
+    inputs: Inputs<Command>,
     publishers: Publishers,
     local: LocalIdentity,
-    mut commands_rx: mpsc::UnboundedReceiver<Command>,
     departure_notice: Duration,
-) {
-    let Publishers {
-        peers: peers_tx,
-        cache_modes: cache_modes_tx,
-        cache_loaders: cache_loaders_tx,
-        cache_refreshers: cache_refreshers_tx,
-        observer,
-        twins: twin_count,
-    } = publishers;
-    let mut seeds = seeds.fuse();
+) -> Option<oneshot::Sender<()>> {
+    let Inputs {
+        mut seeds,
+        commands: mut commands_rx,
+        mut pulse,
+    } = inputs;
     let chitchat = handle.chitchat();
     let mut live_nodes = chitchat.lock().await.live_nodes_watch_stream().fuse();
-    // Peers whose protocol version has been logged once, so a view refresh
-    // does not repeat the notice; a peer that leaves the view is dropped and
-    // noticed again when it returns.
-    let mut protocol_noticed: HashSet<NodeId> = HashSet::new();
-    // Twins already reported, so each is logged once while it stays live.
-    let mut twins_noticed: HashSet<TwinKey> = HashSet::new();
+    let mut noticed = Noticed::default();
+    // Chitchat's lock, held while the runtime is stalled.
+    let mut held_still: Option<OwnedMutexGuard<Chitchat>> = None;
 
     loop {
         tokio::select! {
+            state = pulse.next(held_still.is_some()) => match state {
+                RuntimeState::Running => {
+                    if held_still.take().is_some() {
+                        tracing::info!("the node's runtime runs again; gossip resumes");
+                    }
+                }
+                RuntimeState::Stalled => {
+                    held_still = Some(Arc::clone(&chitchat).lock_owned().await);
+                    metrics::counter!("sundog_gossip_pauses_total").increment(1);
+                    tracing::warn!(
+                        limit = ?pulse.limit(),
+                        "the node's runtime ran no task for the whole limit; gossip pauses \
+                         until it does, so peers drop this node"
+                    );
+                }
+                // The runtime was dropped with no `shutdown()`: a crash.
+                RuntimeState::Gone => {
+                    handle.abort();
+                    return None;
+                }
+            },
             // The arm retires when the discovery stream ends. The contract
-            // forbids that and a custom source can still do it;
-            // `select_next_some` would panic on the poll after the end.
-            Some(addr) = seeds.next(), if !seeds.is_terminated() => {
+            // forbids that and a custom source can still do it.
+            Some(addr) = seeds.recv() => {
                 if let Err(error) = handle.gossip(addr) {
                     tracing::debug!(%error, %addr, "failed to queue gossip with discovered peer");
                 }
             }
             live = live_nodes.select_next_some() => {
-                let mut peers: Vec<Peer> = Vec::new();
-                let mut cache_modes: CacheModes = HashMap::new();
-                let mut cache_loaders: CacheLoaders = HashMap::new();
-                let mut cache_refreshers: CacheRefreshers = HashMap::new();
-                let mut live_flags: HashMap<NodeId, LiveFlags> = HashMap::new();
-                let entries = view_entries(&live, &local, &mut twins_noticed, &twin_count);
-                for (peer, state) in entries {
-                    if let Some(notice) = protocol_notice(peer.protocol)
-                        && protocol_noticed.insert(peer.node)
-                    {
-                        tracing::warn!(peer = %peer.node, peer_protocol = peer.protocol, "{notice}");
-                    }
-                    cache_modes.insert(peer.node, advertised_cache_modes(state));
-                    let loaders = advertised_loaders(state);
-                    if !loaders.is_empty() {
-                        cache_loaders.insert(peer.node, loaders);
-                    }
-                    let refreshers = advertised_refreshers(state);
-                    if !refreshers.is_empty() {
-                        cache_refreshers.insert(peer.node, refreshers);
-                    }
-                    live_flags.insert(
-                        peer.node,
-                        LiveFlags {
-                            departing: is_departing(state),
-                        },
-                    );
-                    peers.push(peer);
-                }
-                forget_departed_notices(&mut protocol_noticed, &live_flags);
-                tracing::debug!(count = peers.len(), "membership view updated");
-                // The observer first: an ownership view built from the new
-                // peers or modes then never runs ahead of the live set
-                // `Cluster::away_within` reads.
-                if let Some(observer) = &observer {
-                    observer(&live_flags);
-                }
-                let _ = cache_loaders_tx.send(cache_loaders);
-                let _ = cache_refreshers_tx.send(cache_refreshers);
-                let _ = cache_modes_tx.send(cache_modes);
-                let _ = peers_tx.send(peers);
+                publish_live(&live, &local, &publishers, &mut noticed);
             }
             command = commands_rx.recv() => {
                 match command {
                     Some(Command::SetKey(key, value)) => {
-                        chitchat.lock().await.self_node_state().set(key, value);
+                        edit_own_state(&chitchat, &mut held_still, |state| state.set(key, value))
+                            .await;
                     }
                     Some(Command::DeleteKey(key)) => {
-                        chitchat.lock().await.self_node_state().delete(&key);
+                        edit_own_state(&chitchat, &mut held_still, |state| state.delete(&key))
+                            .await;
                     }
                     Some(Command::Shutdown(reply)) => {
+                        // A departure is worth gossiping even from a node
+                        // whose runtime is stalled.
+                        drop(held_still);
                         // Gossips the departure before leaving, and waits
                         // for it to reach peers: `AbsenceTracker` reads it
                         // off the last state a peer had before dropping
@@ -1046,13 +1129,11 @@ async fn run(
                             tracing::warn!(%error, "chitchat shutdown reported an error");
                         }
                         tracing::info!("membership stopped");
-                        let _ = reply.send(());
-                        return;
+                        return Some(reply);
                     }
                     Some(Command::Crash(reply)) => {
                         handle.abort();
-                        let _ = reply.send(());
-                        return;
+                        return Some(reply);
                     }
                     None => {
                         // Every `Membership` clone (hence its `commands`
@@ -1061,7 +1142,7 @@ async fn run(
                         // rather than leaving it gossiping on, detached from
                         // anything this process still holds.
                         handle.abort();
-                        return;
+                        return None;
                     }
                 }
             }

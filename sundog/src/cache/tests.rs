@@ -45,7 +45,7 @@ use super::*;
 use crate::cache::load::{LoadTarget, load_target};
 use crate::cache::open::{DistributedContext, trust_sole_owner_at_open};
 use crate::cache::reconcile::reconcile_warm_buckets;
-use crate::cluster::test_support::wait_until;
+use crate::cluster::test_support::{feed_mesh_by_hand, wait_until};
 use crate::cluster::{Cluster, anti_entropy};
 use crate::config::ClusterConfig;
 use crate::explain::{

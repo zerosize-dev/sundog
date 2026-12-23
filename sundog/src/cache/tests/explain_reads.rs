@@ -116,12 +116,8 @@ async fn explain_reports_a_moved_view() {
     let config = loopback_config().with(|c| c.fetch_timeout = Duration::from_millis(300));
     let a = solo_cluster(name, config).await;
     let me = a.node_id();
-    // The cluster republishes its empty peer list the first time its
-    // background tasks are polled, which would remove the peer below.
-    tokio::task::yield_now().await;
     let silent = NodeId::from(u64::MAX);
-    a.mesh()
-        .update_peers(vec![peer_at(silent, silent_peer_addr().await)]);
+    feed_mesh_by_hand(&a, vec![peer_at(silent, silent_peer_addr().await)]).await;
 
     // Under `old` this node and the silent peer own every part; under
     // `moved` another node owns about half of them.
