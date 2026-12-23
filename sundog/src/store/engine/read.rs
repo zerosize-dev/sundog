@@ -17,7 +17,30 @@ use super::EntryState;
 use super::expiry::{decode_expiry, lapse_cause};
 use super::keys::{encode_key_for_read, hash_key_bytes, stripe_index_from_hash};
 use super::record::{decode_key, decode_value, record_key, record_value, record_value_bytes};
-use super::{Engine, Lapsed, is_resident, is_spilled};
+use super::{Engine, Lapsed, Live, Stripe, is_resident, is_spilled};
+
+/// What a value read finds for a key under its stripe's lock.
+enum Slot<'a, K, V> {
+    /// A live entry with its value in RAM, its recency already touched.
+    Resident(&'a Live<K, V>),
+    /// A live entry whose value is on disk.
+    Spilled,
+    /// No entry a read returns.
+    Absent,
+}
+
+/// [`Engine::read_stripe`]'s answer for one key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BatchRead<V> {
+    /// The value in RAM and, when the call asked for lifetimes, the entry's
+    /// version and absolute expiry, `None` for no expiry.
+    Resident(V, Option<(Hlc, Option<u64>)>),
+    /// A live entry whose value is on disk. The read leaves its recency as it
+    /// was.
+    Spilled,
+    /// No entry a read returns: never written, deleted, expired or idle.
+    Absent,
+}
 
 impl<K, V> Engine<K, V>
 where
@@ -42,17 +65,72 @@ where
     /// documented contract.
     pub(crate) fn get_by_bytes(&self, key_bytes: &[u8], hash: u64, now_ms: u64) -> Option<V> {
         let stripe = self.stripes[stripe_index_from_hash(hash)].read();
-        let live = stripe
+        match self.read_in(&stripe, key_bytes, hash, now_ms) {
+            Slot::Resident(live) => Some(decode_value(record_value(live.record.as_slice()))),
+            Slot::Spilled | Slot::Absent => None,
+        }
+    }
+
+    /// The lookup every value read makes in a stripe it holds: finds the key
+    /// by hash and bytes, judges expiry and idleness at `now_ms`, and touches
+    /// the recency of a live entry whose value is in RAM.
+    #[inline]
+    fn read_in<'a>(
+        &self,
+        stripe: &'a Stripe<K, V>,
+        key_bytes: &[u8],
+        hash: u64,
+        now_ms: u64,
+    ) -> Slot<'a, K, V> {
+        let Some(live) = stripe
             .live
-            .find(hash, |l| record_key(&l.record) == key_bytes)?;
+            .find(hash, |l| record_key(&l.record) == key_bytes)
+        else {
+            return Slot::Absent;
+        };
         if self.is_absent(live, key_bytes, &stripe.long_ttl, now_ms) {
-            return None;
+            return Slot::Absent;
         }
         if !is_resident(live) {
-            return None;
+            return Slot::Spilled;
         }
         self.touch(live, now_ms);
-        Some(decode_value(record_value(live.record.as_slice())))
+        Slot::Resident(live)
+    }
+
+    /// Reads every key of `keys`, encoded and hashed, under one read lock of
+    /// `stripe`, the stripe all of their hashes belong to, and replaces the
+    /// contents of `out` with one answer per key, in order. Each key reads as
+    /// [`Engine::get_by_bytes`] reads it, judged at `now_ms`; `lifetimes`
+    /// asks for each resident entry's version and expiry, as
+    /// [`Engine::get_with_lifetime`] returns them. The lock is released on
+    /// return.
+    pub(crate) fn read_stripe<'k>(
+        &self,
+        stripe: usize,
+        keys: impl IntoIterator<Item = (&'k [u8], u64)>,
+        lifetimes: bool,
+        now_ms: u64,
+        out: &mut Vec<BatchRead<V>>,
+    ) {
+        out.clear();
+        let held = self.stripes[stripe].read();
+        out.extend(keys.into_iter().map(|(key_bytes, hash)| {
+            debug_assert_eq!(stripe_index_from_hash(hash), stripe);
+            match self.read_in(&held, key_bytes, hash, now_ms) {
+                Slot::Resident(live) => BatchRead::Resident(
+                    decode_value(record_value(live.record.as_slice())),
+                    lifetimes.then(|| {
+                        (
+                            live.ver(),
+                            decode_expiry(live.wall_ms, live.expiry, key_bytes, &held.long_ttl),
+                        )
+                    }),
+                ),
+                Slot::Spilled => BatchRead::Spilled,
+                Slot::Absent => BatchRead::Absent,
+            }
+        }));
     }
 
     /// [`Engine::get_by_bytes`] that also returns the entry's version and
@@ -65,13 +143,9 @@ where
         now_ms: u64,
     ) -> Option<(V, Hlc, Option<u64>)> {
         let stripe = self.stripes[stripe_index_from_hash(hash)].read();
-        let live = stripe
-            .live
-            .find(hash, |l| record_key(&l.record) == key_bytes)?;
-        if self.is_absent(live, key_bytes, &stripe.long_ttl, now_ms) || !is_resident(live) {
+        let Slot::Resident(live) = self.read_in(&stripe, key_bytes, hash, now_ms) else {
             return None;
-        }
-        self.touch(live, now_ms);
+        };
         let deadline = decode_expiry(live.wall_ms, live.expiry, key_bytes, &stripe.long_ttl);
         Some((
             decode_value(record_value(live.record.as_slice())),

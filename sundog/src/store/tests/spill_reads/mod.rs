@@ -2,6 +2,7 @@
 
 mod claim_cancel;
 mod fan_out;
+mod get_many;
 mod pressure;
 mod unreadable;
 

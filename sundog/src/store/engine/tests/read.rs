@@ -335,3 +335,91 @@ fn written_record_for_hides_an_idle_entry_because_idleness_does_not_travel() {
         "idle for the whole time-to-idle"
     );
 }
+
+/// [`Engine::read_stripe`] over every key of one stripe answers each as
+/// [`Engine::get_by_bytes`] and [`Engine::get_with_lifetime`] do: live,
+/// expired, idle, deleted and never written.
+#[test]
+fn read_stripe_agrees_with_single_reads_on_every_kind_of_key() {
+    let engine = engine_u32_string(u64::MAX, Some(Duration::from_millis(500)));
+    let stripe = stripe_index_from_hash(hash_key_bytes(key_bytes(0).as_ref()));
+    let keys: Vec<u32> = (0..u32::MAX)
+        .filter(|&key| stripe_index_from_hash(hash_key_bytes(key_bytes(key).as_ref())) == stripe)
+        .take(6)
+        .collect();
+    let [live, ttl, expired, idle, deleted, never] = keys[..] else {
+        panic!("six keys of one stripe");
+    };
+    for (key, expires_at_ms, written_at) in [
+        (live, None, 2_000),
+        (ttl, Some(7_000), 2_000),
+        (expired, Some(2_100), 2_000),
+        (idle, None, 1_000),
+    ] {
+        put(
+            &engine,
+            key,
+            key_bytes(key),
+            format!("v{key}"),
+            hlc(1_000, 1),
+            expires_at_ms,
+            written_at,
+        );
+    }
+    tombstone(&engine, deleted, key_bytes(deleted), hlc(1_200, 2), 2_000);
+    let now = 2_100;
+    let encoded: Vec<(Bytes, u64)> = [live, ttl, expired, idle, deleted, never]
+        .iter()
+        .map(|&key| {
+            let bytes = key_bytes(key);
+            let hash = hash_key_bytes(bytes.as_ref());
+            (bytes, hash)
+        })
+        .collect();
+    let batch = |lifetimes, at| {
+        let mut out = vec![BatchRead::Spilled];
+        engine.read_stripe(
+            stripe,
+            encoded.iter().map(|(bytes, hash)| (bytes.as_ref(), *hash)),
+            lifetimes,
+            at,
+            &mut out,
+        );
+        out
+    };
+
+    let resident = |key: u32, expires_at_ms| {
+        BatchRead::Resident(format!("v{key}"), Some((hlc(1_000, 1), expires_at_ms)))
+    };
+    assert_eq!(
+        batch(true, now),
+        vec![
+            resident(live, None),
+            resident(ttl, Some(7_000)),
+            BatchRead::Absent,
+            BatchRead::Absent,
+            BatchRead::Absent,
+            BatchRead::Absent,
+        ],
+        "the earlier contents of `out` are replaced"
+    );
+    let plain = batch(false, now);
+    for ((bytes, hash), read) in encoded.iter().zip(plain) {
+        let single = engine.get_by_bytes(bytes.as_ref(), *hash, now);
+        let with_lifetime = engine.get_with_lifetime(bytes.as_ref(), *hash, now);
+        assert_eq!(single, with_lifetime.map(|(value, ..)| value));
+        assert_eq!(
+            read,
+            single.map_or(BatchRead::Absent, |value| BatchRead::Resident(value, None))
+        );
+    }
+
+    // A batch read is an access: it restarts the idle clock.
+    batch(false, 2_400);
+    assert!(
+        engine
+            .get_by_bytes(encoded[0].0.as_ref(), encoded[0].1, 2_800)
+            .is_some(),
+        "idle only since the batch read at 2400"
+    );
+}

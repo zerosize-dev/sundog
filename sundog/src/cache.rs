@@ -707,6 +707,29 @@ where
         self.shard.get_sync(key)
     }
 
+    /// [`Cache::get`] for many keys: the map holds every key this node has a
+    /// value for, and a key without one is left out. It reads this node's
+    /// copy only, without triggering read-through and without asking any
+    /// other node.
+    ///
+    /// Duplicate keys are read once. The keys are read under one stripe lock
+    /// per distinct anti-entropy bucket among them, where a bucket with more
+    /// than 64 of the keys is read in holds of 64, and the call yields to the
+    /// runtime each time it has read 1024 keys. Each value is decoded under
+    /// the lock, as [`Cache::get`] decodes it. The result is not a snapshot
+    /// across keys: a write that runs during the call shows in some keys and
+    /// not others. A key that fails to encode is a miss. A spilled entry is
+    /// read from disk and promoted as [`Cache::get`] does. No read takes a
+    /// TTL.
+    ///
+    /// Counts `sundog_cache_hits_total{cache}` once for each distinct key
+    /// returned and `sundog_cache_misses_total{cache}` once for each distinct
+    /// key left out. A batch read is not sampled into
+    /// `sundog_read_duration_seconds`.
+    pub async fn get_many(&self, keys: impl IntoIterator<Item = K>) -> HashMap<K, V> {
+        self.shard.get_many(keys).await
+    }
+
     /// Reads `key`: local if this node owns its part (no network,
     /// counted `sundog_fetch_total{outcome="local"}`), otherwise one request
     /// to a live owner, tried in rendezvous-score order until one answers.

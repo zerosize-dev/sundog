@@ -34,6 +34,7 @@ mod distributed_fill;
 mod expiry_tombstone;
 mod fan_out_view;
 mod gc_digests;
+mod get_many;
 mod invalidation_fold;
 mod merge_cap;
 mod merge_expiry;

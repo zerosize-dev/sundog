@@ -42,6 +42,7 @@ mod shard_ops;
 mod shard_oversize;
 mod shard_pause;
 mod shard_read;
+mod shard_read_many;
 mod shard_rearm;
 mod shard_serve;
 mod shard_skew;

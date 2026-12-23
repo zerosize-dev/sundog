@@ -11,6 +11,7 @@ mod fan_out_departed;
 mod fan_out_stall;
 mod forwarding;
 mod forwarding_skew;
+mod get_many;
 mod lifecycle;
 mod load_next_owner;
 mod loading;

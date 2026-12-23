@@ -135,6 +135,7 @@ use self::merge::{merge_version, resolve_conflict};
 use self::prefold::peek_stored_seed;
 #[cfg(feature = "spill")]
 pub(crate) use self::promote::SpilledLookup;
+pub(crate) use self::read::BatchRead;
 use self::record::{Record, record_key};
 #[cfg(doc)]
 use self::record::{
