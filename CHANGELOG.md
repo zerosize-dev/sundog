@@ -12,8 +12,9 @@ All notable changes to this project are documented in this file. Format follows
   others. tracing-core turned `std` on until 0.1.37, released 2026-12-11, and
   since then an application whose lockfile resolves to that version fails to
   link with `undefined symbol: _critical_section_1_0_acquire`, unless another
-  dependency turns `std` on. sundog turns it on itself. On an earlier sundog,
-  add `once_cell = "1"` to the application's dependencies.
+  dependency turns `std` on. sundog turns it on itself, through a
+  dependency on once_cell 1.21.4. On an earlier sundog, add `once_cell = "1"`
+  to the application's dependencies.
 - **A busy async runtime does not get a live node declared dead.** Gossip
   shared the application's runtime, so an application that kept its workers
   busy for about three seconds stopped its node's heartbeats, its peers
@@ -21,6 +22,8 @@ All notable changes to this project are documented in this file. Format follows
   observer gossips on a thread of its own, `sundog-gossip`. A node whose
   runtime runs no task for `runtime_stall_timeout` still stops gossiping, so a
   hung node leaves the cluster, and `sundog_gossip_pauses_total` counts it.
+  `Cluster::shutdown` still returns with the gossip port free; an application
+  that drops its runtime without it frees the port a moment after the drop.
 - **A peer in `Cluster::peers` can be reached at once.** On a runtime with
   several workers, a caller could see a new peer before the mesh had opened
   its lane to it. A write sent to that peer in between went nowhere until
@@ -33,15 +36,19 @@ All notable changes to this project are documented in this file. Format follows
   the writer had folded, two `crdt_retire_after` later. A node that came back
   after more than `crdt_retire_after` away hit the same. A writer newer
   than the last run seen of its node now waits `crdt_retire_after` from the
-  sweep's first sight of it, as the writer of a node never seen does.
+  sweep's first sight of it, as the writer of a node never seen does. In a
+  rolling upgrade, a peer can still retire a restarted node's writer until it
+  runs 0.6.15 itself.
 
 ### Added
 
 - **`ClusterConfig::runtime_stall_timeout`**, 10 seconds by default: how long
   a node's runtime can run no task before the node counts as hung. A hung node
-  is dropped that much later than in 0.6.14, and a crashed one as soon. A
-  `tombstone_ttl` of seconds shortens it, so that a hung node is always
-  dropped while its peers hold the tombstones of what it missed.
+  is dropped that much later than in 0.6.14, and a crashed one as soon as
+  before. A `tombstone_ttl` of seconds shortens it, so that a hung node is
+  dropped while its peers hold the tombstones of what it missed; at the
+  default failure-detector settings that takes a TTL of at least
+  `ae_interval` plus 3.2 seconds.
 
 ### Changed
 

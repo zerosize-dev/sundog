@@ -271,9 +271,13 @@ pub struct ClusterConfig {
     /// A hung node holds the old value of a key deleted meanwhile, and its
     /// peers keep the delete's tombstone past
     /// [`tombstone_ttl`](Self::tombstone_ttl) only for a member they saw
-    /// leave. So whatever this is set to, a node stops gossiping early enough
-    /// to be dropped one [`ae_interval`](Self::ae_interval) before that TTL
-    /// ends, which shortens this only under a `tombstone_ttl` of seconds.
+    /// leave. So a `tombstone_ttl` of seconds shortens this, down to one
+    /// [`gossip_interval`](Self::gossip_interval), to have a hung node
+    /// dropped one [`ae_interval`](Self::ae_interval) before that TTL ends.
+    /// The failure detector takes up to
+    /// [`phi_threshold`](Self::phi_threshold) heartbeat intervals, 3 seconds
+    /// by default, to drop a node that went quiet. Under a TTL shorter than
+    /// those three together, the drop can come later than that.
     ///
     /// Must be nonzero: `ClusterBuilder::build` rejects zero. Default: 10s,
     /// the default of [`fan_out_stall_timeout`](Self::fan_out_stall_timeout),
