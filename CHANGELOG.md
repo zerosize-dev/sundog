@@ -5,6 +5,16 @@ All notable changes to this project are documented in this file. Format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- **A new project that depends on sundog links again.** hickory-resolver
+  uses once_cell's `critical-section` feature and leaves its `std` feature to
+  others. tracing-core turned `std` on until 0.1.37, released 2026-12-11, and
+  since then an application whose lockfile resolves to that version fails to
+  link with `undefined symbol: _critical_section_1_0_acquire`, unless another
+  dependency turns `std` on. sundog turns it on itself. On an earlier sundog,
+  add `once_cell = "1"` to the application's dependencies.
+
 ### Changed
 
 - **sundog requires serde 1.0.230.** 1.0.229, the version it named before,

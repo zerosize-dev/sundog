@@ -83,6 +83,12 @@ jobs:
             exit 1
           fi
 
+      # Links sundog into a binary with the features sundog's own dependencies
+      # turn on and no others. A build of the whole workspace also has the
+      # features other members turn on, which hides one that sundog is missing.
+      - name: cargo build (sundog in a binary of its own)
+        run: cargo build --package sundog-bench
+
       - name: cargo doc
         run: cargo doc --workspace --no-deps
 
