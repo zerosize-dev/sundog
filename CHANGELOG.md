@@ -3,6 +3,18 @@
 All notable changes to this project are documented in this file. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Changed
+
+- **sundog requires serde 1.0.230.** 1.0.229, the version it named before,
+  is yanked from crates.io.
+- **Mesh TLS sets no process-wide rustls provider.** The `tls` feature
+  passes rustls the application's default `CryptoProvider`, or aws-lc-rs when
+  none is installed, instead of installing aws-lc-rs as the default. An
+  application that links more than one provider and relied on sundog for the
+  default installs its own.
+
 ## [0.6.14] – 2026-12-13
 
 ### Fixed

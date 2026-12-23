@@ -21,7 +21,7 @@
 
 use std::io;
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use rustls::crypto::CryptoProvider;
@@ -94,15 +94,16 @@ pub(crate) struct MeshTls {
     acceptor: TlsAcceptor,
 }
 
-// `ServerConfig::builder()`/`ClientConfig::builder()` panic if the
-// process-default crypto provider is ambiguous, which happens once any
-// other dependency unifies a second provider alongside aws-lc-rs. Install
-// ours explicitly, once, so mesh TLS never depends on what else is linked in.
-fn ensure_crypto_provider() {
-    static INSTALLED: OnceLock<()> = OnceLock::new();
-    INSTALLED.get_or_init(|| {
-        let _ = CryptoProvider::install_default(rustls::crypto::aws_lc_rs::default_provider());
-    });
+/// The crypto provider of the mesh: `installed`, the process default the
+/// application chose, or aws-lc-rs when it chose none. Passed to rustls
+/// explicitly, so mesh TLS neither depends on which providers other
+/// dependencies link in nor sets a process default of its own. Pure; unit
+/// tested directly.
+fn mesh_provider(installed: Option<&Arc<CryptoProvider>>) -> Arc<CryptoProvider> {
+    installed.map_or_else(
+        || Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+        Arc::clone,
+    )
 }
 
 impl MeshTls {
@@ -111,21 +112,24 @@ impl MeshTls {
     /// Returns [`rustls::Error`] if `config`'s certificate chain, key, or
     /// root CA material is malformed or inconsistent.
     pub(crate) fn new(config: &TlsConfig) -> Result<Self, rustls::Error> {
-        ensure_crypto_provider();
+        let provider = mesh_provider(CryptoProvider::get_default());
         let mut roots = RootCertStore::empty();
         for ca in &config.root_ca_certs {
             roots.add(ca.clone())?;
         }
         let roots = Arc::new(roots);
 
-        let client_verifier = WebPkiClientVerifier::builder(Arc::clone(&roots))
-            .build()
-            .map_err(|source| rustls::Error::General(source.to_string()))?;
-        let server_config = ServerConfig::builder()
+        let client_verifier =
+            WebPkiClientVerifier::builder_with_provider(Arc::clone(&roots), Arc::clone(&provider))
+                .build()
+                .map_err(|source| rustls::Error::General(source.to_string()))?;
+        let server_config = ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()?
             .with_client_cert_verifier(client_verifier)
             .with_single_cert(config.cert_chain.clone(), config.private_key.clone_key())?;
 
-        let client_config = ClientConfig::builder()
+        let client_config = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
             .with_root_certificates(roots)
             .with_client_auth_cert(config.cert_chain.clone(), config.private_key.clone_key())?;
 
@@ -215,8 +219,38 @@ mod tests {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::TcpListener;
 
-    use super::fixtures::{generate_ca, generate_node_cert, tls_config};
+    use super::fixtures::{generate_ca, generate_node_cert, mesh_tls_pair, tls_config};
     use super::*;
+
+    #[test]
+    fn the_mesh_uses_the_applications_provider_and_aws_lc_rs_without_one() {
+        let chosen = Arc::new(CryptoProvider {
+            cipher_suites: Vec::new(),
+            ..rustls::crypto::aws_lc_rs::default_provider()
+        });
+        assert!(Arc::ptr_eq(&mesh_provider(Some(&chosen)), &chosen));
+
+        let default = mesh_provider(None);
+        let suites = |provider: &CryptoProvider| -> Vec<rustls::CipherSuite> {
+            provider
+                .cipher_suites
+                .iter()
+                .map(rustls::SupportedCipherSuite::suite)
+                .collect()
+        };
+        assert_eq!(
+            suites(&default),
+            suites(&rustls::crypto::aws_lc_rs::default_provider())
+        );
+    }
+
+    /// The process default belongs to the application: building the mesh's
+    /// contexts leaves it unset.
+    #[test]
+    fn mesh_tls_sets_no_process_default_provider() {
+        let _contexts = mesh_tls_pair();
+        assert!(CryptoProvider::get_default().is_none());
+    }
 
     #[tokio::test]
     async fn mutual_tls_handshake_succeeds_between_certs_from_the_same_ca() {
