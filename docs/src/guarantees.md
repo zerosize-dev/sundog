@@ -135,7 +135,9 @@ for the bound; a fleet that replaces every node faster than that bound lowers
 `crdt_retire_after`, or merged values keep a slot for every deploy
 ([Tuning](tuning.md)). A writer the sweep meets for the first time waits a
 full bound before it retires, so a live node that gossip has not shown yet is
-a peer by then and never retires. The sweep reads resident records only, so a
+a peer by then and never retires. A node that restarts gets the same wait: a
+writer newer than the run this node last saw of it also counts as absent from
+the sweep's first sight. The sweep reads resident records only, so a
 spilled record keeps its slots until it is read back.
 
 A `Replicated` or `Distributed` cache folds a retirement away once it has

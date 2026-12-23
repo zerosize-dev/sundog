@@ -112,12 +112,14 @@ pub(crate) type CacheLoaders = HashMap<NodeId, HashSet<SmolStr>>;
 /// A peer with refresh-ahead on no cache is absent.
 pub(crate) type CacheRefreshers = HashMap<NodeId, HashSet<SmolStr>>;
 
-/// A live peer's flags [`cluster::absence`](crate::cluster::absence) needs
-/// captured at the instant it drops out of the live set: whether it
-/// gossiped a graceful departure ([`DEPARTING_KEY`]).
+/// What [`cluster::absence`](crate::cluster::absence) needs of a live peer,
+/// captured at the instant it drops out of the live set.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LiveFlags {
+    /// Whether it gossiped a graceful departure ([`DEPARTING_KEY`]).
     pub(crate) departing: bool,
+    /// The incarnation it runs under.
+    pub(crate) incarnation: u64,
 }
 
 /// Receives every live set [`Membership::spawn_observed`] publishes; see
@@ -829,7 +831,8 @@ pub(crate) fn member_is_quiet(member: &MemberView, now: Instant, bound: Duration
 /// restart can't pin an old incarnation live forever). A member with no
 /// live incarnation and no absent time, one never observed at all, is not
 /// dead: no information means not dead. The CRDT sweep avoids that state for
-/// the writer of a node it never observed by passing the later of the
+/// a writer it knows no run of, one of a node it never observed or of a run
+/// newer than the one membership last saw, by passing the later of the
 /// process start and its first sight of the writer as `absent_since`.
 pub(crate) fn incarnation_is_dead(
     member: &MemberView,
@@ -1008,6 +1011,7 @@ fn publish_live(
             peer.node,
             LiveFlags {
                 departing: is_departing(state),
+                incarnation: peer.incarnation,
             },
         );
         peers.push(peer);

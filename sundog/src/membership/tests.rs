@@ -177,7 +177,13 @@ fn forget_departed_notices_keeps_exactly_the_notices_of_live_peers() {
     let mut noticed = HashSet::from([live, departed]);
     let view = HashMap::from([
         (live, LiveFlags::default()),
-        (NodeId::from(3), LiveFlags { departing: true }),
+        (
+            NodeId::from(3),
+            LiveFlags {
+                departing: true,
+                ..LiveFlags::default()
+            },
+        ),
     ]);
     forget_departed_notices(&mut noticed, &view);
     assert_eq!(
@@ -834,6 +840,7 @@ async fn spawn_observed_hands_the_observer_each_live_set_before_the_peers_watch(
     )
     .await
     .expect("node2 starts");
+    let node2_incarnation = membership2.local_peer().incarnation;
 
     let observed_live = |node: NodeId| {
         seen.lock()
@@ -862,6 +869,12 @@ async fn spawn_observed_hands_the_observer_each_live_set_before_the_peers_watch(
     assert!(
         seen.last().is_some_and(HashMap::is_empty),
         "the observer saw node2 leave no later than the peers watch"
+    );
+    assert!(
+        seen.iter()
+            .filter_map(|live| live.get(&node2))
+            .all(|flags| flags.incarnation == node2_incarnation),
+        "each live set carries the run node2 is on: {seen:?}"
     );
     assert!(
         seen.iter()

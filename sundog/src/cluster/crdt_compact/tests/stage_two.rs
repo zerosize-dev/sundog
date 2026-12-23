@@ -44,10 +44,7 @@ async fn crdt_compact_tick_folds_a_replicated_cache_and_keeps_an_invalidation_ca
     // The writer's node leaves just before the wait, so the tracker still
     // remembers it (it forgets a member gone for the receipt lifetime).
     let absence = absence::AbsenceTracker::default();
-    absence.observe(&HashMap::from([(
-        dead_writer.node(),
-        membership::LiveFlags { departing: false },
-    )]));
+    absence.observe(&live_run(dead_writer));
     absence.observe(&HashMap::new());
     tokio::time::sleep(retire_after + Duration::from_millis(50)).await;
 

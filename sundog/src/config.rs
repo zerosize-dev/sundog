@@ -160,11 +160,11 @@ pub struct ClusterConfig {
     /// resurrect data" if it returns, and the trust boundary CRDT
     /// compaction's writer-retirement rule relies on for the same reason.
     ///
-    /// A writer whose node this node never saw as a member counts as gone
-    /// from the later of this node's start and the sweep's first sight of
-    /// the writer, so the slots earlier deploys left retire once this node
-    /// has run for this long, and values stay bounded once any node runs
-    /// that long. A fleet that replaces every node faster than this lowers
+    /// A writer whose node this node never saw as a member, or saw only on
+    /// an earlier run, counts as gone from the later of this node's start and
+    /// the sweep's first sight of the writer, so the slots earlier deploys
+    /// left retire once this node has run for this long, and values stay
+    /// bounded once any node runs that long. A fleet that replaces every node faster than this lowers
     /// it, or merged values keep a slot for every deploy.
     ///
     /// A `Replicated` or `Distributed` cache folds a retirement into a

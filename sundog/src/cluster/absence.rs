@@ -17,7 +17,7 @@ use crate::store::{Mode, gc_period_ms};
 /// by [`NodeId`]. Liveness is `present_since.is_some()`.
 #[derive(Default, Clone, Copy)]
 struct MemberRecord {
-    /// Last-seen flags while live; `departing` marks a graceful leave.
+    /// The flags this member had when last seen live.
     flags: LiveFlags,
     /// Set when this member drops out of live without a graceful departure.
     absent_since: Option<Instant>,
@@ -70,6 +70,15 @@ impl MemberRecord {
         }
         self
     }
+}
+
+/// A member's last departure, as [`AbsenceTracker::departure`] answers it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Departure {
+    pub(crate) since: Instant,
+    /// The incarnation the member ran under when it left. The departure says
+    /// nothing about a later run of the same node.
+    pub(crate) incarnation: u64,
 }
 
 /// How long the tracker keeps what it knows about a member that left, and
@@ -374,6 +383,17 @@ impl AbsenceTracker {
         self.state().members.get(&node).and_then(|r| r.gone_since)
     }
 
+    /// When this member last left the live set and the incarnation it left
+    /// under, read together; `None` if live or unknown.
+    pub(crate) fn departure(&self, node: NodeId) -> Option<Departure> {
+        let state = self.state();
+        let record = state.members.get(&node)?;
+        record.gone_since.map(|since| Departure {
+            since,
+            incarnation: record.flags.incarnation,
+        })
+    }
+
     /// When this member is first observed live; `None` until then, or once
     /// a forgetting pass ([`AbsenceTracker::forget_departed`] or
     /// [`AbsenceTracker::prune_gone_older_than`]) clears it.
@@ -439,8 +459,39 @@ mod tests {
     fn live(peers: &[(u64, bool)]) -> HashMap<NodeId, LiveFlags> {
         peers
             .iter()
-            .map(|&(node, departing)| (NodeId::from(node), LiveFlags { departing }))
+            .map(|&(node, departing)| {
+                let flags = LiveFlags {
+                    departing,
+                    ..LiveFlags::default()
+                };
+                (NodeId::from(node), flags)
+            })
             .collect()
+    }
+
+    /// A departure carries the incarnation the member left under, not the one
+    /// it had when first seen, and ends when the member is back.
+    #[test]
+    fn departure_names_the_run_that_left() {
+        let node = NodeId::from(7);
+        let under = |incarnation: u64| {
+            let flags = LiveFlags {
+                departing: true,
+                incarnation,
+            };
+            HashMap::from([(node, flags)])
+        };
+        let tracker = AbsenceTracker::default();
+        assert_eq!(tracker.departure(node), None, "never seen");
+        tracker.observe(&under(1));
+        tracker.observe(&under(2));
+        assert_eq!(tracker.departure(node), None, "live");
+        tracker.observe(&HashMap::new());
+        let left = tracker.departure(node).expect("the member left");
+        assert_eq!(left.incarnation, 2);
+        assert_eq!(Some(left.since), tracker.gone_since(node));
+        tracker.observe(&under(3));
+        assert_eq!(tracker.departure(node), None, "back");
     }
 
     #[test]

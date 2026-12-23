@@ -33,14 +33,27 @@ fn crdt_writer_is_retirement_eligible(
     w != local && membership::incarnation_is_dead(member, w.incarnation(), now, bound)
 }
 
+/// Whether what membership last saw of `w`'s node, a run under `last_seen`,
+/// says anything about `w`. A higher incarnation is a newer run: the node
+/// restarted, and its writes can arrive before gossip shows the restart, so
+/// neither the run seen live nor the time an earlier run left makes `w`
+/// dead. Every incarnation of this node itself is covered, since the one it
+/// runs under now, `local`, needs no gossip. Incarnations are start times, so
+/// a node restarted with its clock set back past its last start reads as an
+/// earlier run until gossip shows it.
+fn covers_run(local: crdt::WriterId, w: crdt::WriterId, last_seen: u64) -> bool {
+    w.node() == local.node() || w.incarnation() <= last_seen
+}
+
 /// The instant a writer's node counts as absent when no live peer and no
-/// tracked gone time describes it. A tracked gone time is exact. A node
-/// this process never observed counts as absent from the later of two
-/// instants: the cluster's start, because the process cannot have seen the
-/// node live before it started, and the sweep's first sight of the writer,
-/// so a live node that gossip has not yet shown to this process is not
-/// retired on the strength of one tick: it is a peer long before the
-/// retirement bound elapses, and then its live incarnation decides.
+/// tracked gone time describes the writer's run ([`covers_run`]). A tracked
+/// gone time is exact. A run this process never observed counts as absent
+/// from the later of two instants: the cluster's start, because the process
+/// cannot have seen the node live before it started, and the sweep's first
+/// sight of the writer, so a live node that gossip has not yet shown to this
+/// process is not retired on the strength of one tick: it is a peer long
+/// before the retirement bound elapses, and then its live incarnation
+/// decides.
 fn crdt_writer_absent_since(
     gone_since: Option<Instant>,
     first_unseen: Instant,
@@ -55,9 +68,10 @@ fn keyspace_walked(stripes_visited: usize) -> bool {
     stripes_visited >= crate::store::BUCKET_COUNT
 }
 
-/// Where the sweep first met each writer whose node it knows nothing about:
-/// neither a live peer nor a tracked gone member. [`crdt_writer_absent_since`]
-/// reads the instant as the start of the writer's absence.
+/// Where the sweep first met each writer whose run it knows nothing about:
+/// no live peer and no tracked gone member [covers](covers_run) it.
+/// [`crdt_writer_absent_since`] reads the instant as the start of the
+/// writer's absence.
 ///
 /// An entry lives while the sweep keeps meeting the writer. After a sweep
 /// that walks the whole keyspace, [`end_cycle`](Self::end_cycle) drops every
@@ -173,9 +187,9 @@ fn crdt_cache_members(
 /// otherwise builds this tick's retirement predicate and quiet flag from
 /// the membership/absence snapshot and hands both to
 /// [`ShardOps::compact_pass`], counting each retired writer and rewritten
-/// record. A writer of a node that is neither a live peer nor tracked gone is
-/// one this process never observed; `unseen` holds where the sweep first met
-/// it. Returns that same result, so a test observes one pass directly;
+/// record. A writer of a node that is neither a live peer nor tracked gone, or
+/// that is known only from an earlier run, is one this process never observed;
+/// `unseen` holds where the sweep first met it. Returns that same result, so a test observes one pass directly;
 /// split out from [`crdt_compact_task`]'s ticker loop for the same reason.
 async fn crdt_compact_tick(
     shard: &dyn ShardOps,
@@ -226,9 +240,14 @@ async fn crdt_compact_tick(
     // process's start and the sweep's first sight of the writer
     // ([`crdt_writer_absent_since`]), so it retires once this process has
     // run for the bound, and a live node that gossip has not yet shown is
-    // never retired on one tick's say-so.
+    // never retired on one tick's say-so. The same holds for a newer run of
+    // a node this process knows ([`covers_run`]), whether gossip lags the
+    // writes it sent or `live_incarnation` predates its restart.
     let retire = |w: crdt::WriterId| {
-        let member = if let Some(&incarnation) = live_incarnation.get(&w.node()) {
+        let covered = |last_seen: u64| covers_run(local, w, last_seen);
+        let member = if let Some(&incarnation) = live_incarnation.get(&w.node())
+            && covered(incarnation)
+        {
             membership::MemberView {
                 known_since: None,
                 present_since: None,
@@ -236,7 +255,10 @@ async fn crdt_compact_tick(
                 live_incarnation: Some(incarnation),
             }
         } else {
-            let gone_since = absence.gone_since(w.node());
+            let gone_since = absence
+                .departure(w.node())
+                .filter(|left| covered(left.incarnation))
+                .map(|left| left.since);
             let first_unseen = if gone_since.is_some() {
                 now
             } else {
@@ -346,6 +368,7 @@ mod tests {
     use crate::store::crdt::{PnCounter, PnCounterResolver};
     use crate::wire;
 
+    mod newer_run;
     mod stage_two;
     mod unobserved;
 
@@ -362,6 +385,33 @@ mod tests {
 
     fn writer(node: u64, incarnation: u64) -> crdt::WriterId {
         crdt::WriterId::new(NodeId::from(node), incarnation)
+    }
+
+    /// The live set of one member: `writer`'s node, on `writer`'s run.
+    fn live_run(writer: crdt::WriterId) -> HashMap<NodeId, membership::LiveFlags> {
+        HashMap::from([(
+            writer.node(),
+            membership::LiveFlags {
+                departing: false,
+                incarnation: writer.incarnation(),
+            },
+        )])
+    }
+
+    #[test]
+    fn covers_run_is_true_up_to_the_last_run_seen_and_for_every_run_of_this_node() {
+        let local = writer(1, 5);
+        for (incarnation, covered) in [(6, true), (7, true), (8, false)] {
+            assert_eq!(
+                covers_run(local, writer(2, incarnation), 7),
+                covered,
+                "run {incarnation} of a peer last seen under 7"
+            );
+        }
+        // This node knows its own current run, so any other one has ended,
+        // even one a clock set back gave a higher incarnation.
+        assert!(covers_run(local, writer(1, 4), 5));
+        assert!(covers_run(local, writer(1, 6), 5));
     }
 
     #[test]
@@ -672,13 +722,10 @@ mod tests {
         // are the live set: the same tracker that reports presence for the
         // live peers also reports the absentee, exactly as it would from a
         // real membership feed.
-        absence.observe(&HashMap::from([(
-            absentee,
-            membership::LiveFlags { departing: false },
-        )]));
+        absence.observe(&live_run(crdt::WriterId::new(absentee, 1)));
         absence.observe(&HashMap::from([
-            (holder, membership::LiveFlags { departing: false }),
-            (bystander, membership::LiveFlags { departing: false }),
+            (holder, membership::LiveFlags::default()),
+            (bystander, membership::LiveFlags::default()),
         ]));
 
         let members = crdt_cache_members(&peers, &modes, &cache, &absence);
@@ -766,10 +813,7 @@ mod tests {
                 .expect("seed write");
         }
         let absence = absence::AbsenceTracker::default();
-        absence.observe(&HashMap::from([(
-            dead_writer.node(),
-            membership::LiveFlags { departing: false },
-        )]));
+        absence.observe(&live_run(dead_writer));
         absence.observe(&HashMap::new());
         tokio::time::sleep(retire_after + Duration::from_millis(20)).await;
 
@@ -854,10 +898,7 @@ mod tests {
         let shard = registered_shard(&cluster, &name);
         let absence = absence::AbsenceTracker::default();
         let gone = NodeId::from(4242);
-        absence.observe(&HashMap::from([(
-            gone,
-            membership::LiveFlags { departing: false },
-        )]));
+        absence.observe(&live_run(crdt::WriterId::new(gone, 1)));
         absence.observe(&HashMap::new());
         let a_minute = CompactionBounds {
             receipt_ttl_ms: 60_000,
@@ -929,10 +970,7 @@ mod tests {
             .expect("seed write");
 
         let absence = absence::AbsenceTracker::default();
-        absence.observe(&HashMap::from([(
-            dead_writer.node(),
-            membership::LiveFlags { departing: false },
-        )]));
+        absence.observe(&live_run(dead_writer));
         absence.observe(&HashMap::new());
 
         tokio::time::sleep(retire_after + Duration::from_millis(20)).await;
@@ -975,10 +1013,7 @@ mod tests {
         // merging cache's quiet check pending, regardless of which cache
         // `flaky` ever had open.
         let flaky = NodeId::from(998);
-        absence.observe(&HashMap::from([(
-            flaky,
-            membership::LiveFlags { departing: false },
-        )]));
+        absence.observe(&live_run(crdt::WriterId::new(flaky, 1)));
         absence.observe(&HashMap::new());
 
         // The dead writer's retired entry is now old enough for stage two,
@@ -1159,10 +1194,7 @@ mod tests {
             .expect("seed write from this node's own current writer identity");
 
         let absence = absence::AbsenceTracker::default();
-        absence.observe(&HashMap::from([(
-            dead_writer.node(),
-            membership::LiveFlags { departing: false },
-        )]));
+        absence.observe(&live_run(dead_writer));
         absence.observe(&HashMap::new());
         tokio::time::sleep(retire_after + Duration::from_millis(20)).await;
 

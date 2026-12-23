@@ -145,10 +145,7 @@ async fn crdt_compact_tick_uses_the_tracked_gone_time_over_the_cluster_start() {
         .expect("seed write");
     tokio::time::sleep(retire_after + Duration::from_millis(50)).await;
     let absence = absence::AbsenceTracker::default();
-    absence.observe(&HashMap::from([(
-        leaver.node(),
-        membership::LiveFlags { departing: false },
-    )]));
+    absence.observe(&live_run(leaver));
     absence.observe(&HashMap::new());
     let unseen = UnseenWriters::default();
 
@@ -217,10 +214,7 @@ async fn crdt_compact_tick_drops_the_first_sight_of_a_writer_membership_then_tra
     .await;
     assert_eq!(unseen.len(), 1);
 
-    absence.observe(&HashMap::from([(
-        unknown.node(),
-        membership::LiveFlags { departing: false },
-    )]));
+    absence.observe(&live_run(unknown));
     absence.observe(&HashMap::new());
     crdt_compact_tick(
         shard.as_ref(),

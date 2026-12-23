@@ -26,6 +26,14 @@ All notable changes to this project are documented in this file. Format follows
   its lane to it. A write sent to that peer in between went nowhere until
   anti-entropy repaired it, and a `fetch` from it failed. The lane opens
   before the peer is published.
+- **A node that restarts keeps its merged writes.** A sweep that met the
+  restarted node's writer before gossip had shown the restart took it for a
+  dead one and retired it. An `OrSet` then dropped every later add from that
+  node until it restarted again, and a `PnCounter` dropped its increments once
+  the writer had folded, two `crdt_retire_after` later. A node that came back
+  after more than `crdt_retire_after` away hit the same. A writer newer
+  than the last run seen of its node now waits `crdt_retire_after` from the
+  sweep's first sight of it, as the writer of a node never seen does.
 
 ### Added
 

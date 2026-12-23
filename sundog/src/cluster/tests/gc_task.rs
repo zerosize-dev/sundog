@@ -509,7 +509,10 @@ fn live_set(peers: &[(u64, bool)]) -> HashMap<NodeId, crate::membership::LiveFla
         .map(|&(node, departing)| {
             (
                 NodeId::from(node),
-                crate::membership::LiveFlags { departing },
+                crate::membership::LiveFlags {
+                    departing,
+                    ..Default::default()
+                },
             )
         })
         .collect()
