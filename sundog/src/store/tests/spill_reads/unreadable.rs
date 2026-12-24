@@ -550,6 +550,45 @@ async fn a_peer_write_below_a_spilled_record_of_another_value_type_drops_it_and_
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A key that every round of a read finds spilled, with its record rotated
+/// out each time, cannot be read: a fetch is told so, and the entry stays.
+#[tokio::test]
+async fn get_for_fetch_finds_a_key_whose_record_rotates_out_on_every_round_unreadable() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let (shard, key, value, dir) = replicated_with_one_spilled("rotates-every-round").await;
+    let key_bytes = encode_key(&key).expect("key encodes");
+    let tier = Arc::clone(shard.engine.spill().expect("a tier"));
+    let one_look = u64::from(crate::store::shard_spill::SPILL_READ_ROUNDS);
+    tier.rotate_reads(true);
+    let _ = snapshotter.snapshot();
+
+    let before = tier.read_calls();
+    assert_eq!(shard.get_for_fetch(&key).await, CopyRead::Unreadable);
+    assert_eq!(tier.read_calls() - before, 2 * one_look, "two looks");
+    assert_eq!(reads(&snapshotter), counts(&[("stale", 2 * one_look)]));
+    assert!(shard.contains_key(&key).await, "the entry is kept");
+    assert!(matches!(
+        shard.local_record(key_bytes.as_ref()).1,
+        LocalRecord::Live { spilled: true, .. }
+    ));
+
+    let before = tier.read_calls();
+    assert_eq!(shard.get(&key).await, None);
+    assert_eq!(tier.read_calls() - before, one_look, "one look");
+
+    let before = tier.read_calls();
+    let read = shard.read_many([key]).await;
+    assert_eq!(read.unreadable, std::collections::HashSet::from([key]));
+    assert!(read.found.is_empty());
+    assert_eq!(tier.read_calls() - before, 2 * one_look, "two looks");
+
+    tier.rotate_reads(false);
+    assert_eq!(shard.get_for_fetch(&key).await, CopyRead::Value(value));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A fetch's read names the spilled key whose read failed, which
 /// `records_for` leaves out, and names nothing once the read works.
 #[tokio::test]

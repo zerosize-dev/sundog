@@ -255,7 +255,10 @@ async fn a_fetch_of_a_spilled_key_this_owner_cannot_read_is_answered_by_the_othe
 async fn a_fetch_does_not_answer_from_a_damaged_entry_it_dropped_when_the_view_moves() {
     let name = "owner-answer-unreadable";
     let mut config = loopback_config();
-    config.fetch_timeout = Duration::from_millis(300);
+    // Each request to `b` has one `fetch_timeout` to be answered, dial
+    // included, and `b`'s stale answers are retried for one `fetch_timeout`
+    // under the fresh view, so the test lasts about that long.
+    config.fetch_timeout = Duration::from_secs(5);
     let a = Cluster::builder(name)
         .seeds(std::iter::empty())
         .config(config)

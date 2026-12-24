@@ -326,6 +326,29 @@ fn read_record_reports_any_other_io_failure_as_an_error() {
 }
 
 #[test]
+fn read_record_reports_a_current_record_as_rotated_while_a_test_rotates_reads() {
+    let dir = temp_dir("rotate-reads");
+    let cfg = SpillConfig::new(&dir, 1 << 20).region_bytes(4096);
+    let tier = SpillTier::open(&cfg, "cache-a").unwrap();
+    let sink = Arc::new(RecordingSink::default());
+    tier.attach(Arc::downgrade(&(Arc::clone(&sink) as Arc<dyn SpillSink>)));
+
+    assert!(tier.try_spill(job("k", b"original-value", hlc(1, 0))));
+    assert!(poll_until(POLL_TIMEOUT, || sink.install_count() == 1));
+    let loc = sink.installs.lock().unwrap()[0].3;
+
+    tier.rotate_reads(true);
+    assert_eq!(tier.read_record(loc).unwrap(), SpillReadAt::Rotated);
+    tier.rotate_reads(false);
+    assert!(matches!(
+        tier.read_record(loc).unwrap(),
+        SpillReadAt::Found(_)
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn rotation_reclaims_the_oldest_region_and_reports_its_keys() {
     // region_bytes fits two records; five writes force a rotation
     // into region 1, empty, and then back into region 0, which by

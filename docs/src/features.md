@@ -84,10 +84,11 @@ supplies it again through anti-entropy; in a `Local` or `Invalidation` cache
 the drop is a plain miss. A read that fails with any other I/O error keeps the
 entry, and the next read tries again.
 
-`get`, `get_many` and `get_or_load` have no error to return, so an entry
-they cannot read is a miss to them. A `Distributed` node never answers from
-such an entry where another owner can be asked. A `fetch` or `fetch_many` on
-the node looks once more and then asks the key's other owners, and returns
+`get` and `get_many` have no error to return and read an entry they cannot
+read as a miss. `get_or_load` on an owner of the key takes it as a miss as
+well, so the loader runs. A `fetch` or `fetch_many` on a `Distributed` node
+never answers from such an entry: it looks once more and then asks the key's
+other owners, and returns
 `CacheError::FetchUnavailable` when none of them can answer. A peer's fetch of
 an entry kept after an I/O error is declined every time, and one that finds
 the damage is declined, so the peer asks the next owner.

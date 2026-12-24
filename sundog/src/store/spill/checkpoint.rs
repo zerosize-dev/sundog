@@ -39,6 +39,14 @@ impl SpillTier {
         self.inner.fail_reads.store(fail, Ordering::Relaxed);
     }
 
+    /// Test-only: makes every later [`SpillTier::read_record`] report
+    /// [`SpillReadAt::Rotated`](super::SpillReadAt::Rotated) while `rotate`
+    /// holds.
+    #[cfg(test)]
+    pub(crate) fn rotate_reads(&self, rotate: bool) {
+        self.inner.rotate_reads.store(rotate, Ordering::Relaxed);
+    }
+
     /// Test-only: makes the next `count` [`SpillTier::read_record`] calls
     /// fail with an I/O error, and the ones after them work.
     #[cfg(test)]

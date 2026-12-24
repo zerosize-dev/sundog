@@ -457,7 +457,8 @@ While `Distributed` nodes join, leave or crash, `fetch` answers one of
 three things for a key:
 
 - its current value, from an owner that holds it;
-- `Ok(None)`, only when the key is absent or deleted;
+- `Ok(None)`, only when the key is absent or deleted, or an owner dropped
+  its damaged record of the key (below);
 - `CacheError::FetchUnavailable`, when no reachable owner can vouch for the
   key yet, for example while every owner is still pulling its part.
 
@@ -472,16 +473,19 @@ either.
 An entry spilled to a node's disk that the node cannot read never answers a
 fetch. `fetch` and `fetch_many` on that node ask the key's other owners, as
 for a cold part, and end in `CacheError::FetchUnavailable` when none of them
-can answer; the node declines a peer's fetch of it. `get` and `get_many` have
-no error to return and read such an entry as a miss. A damaged record is
-dropped by the read that finds it, after which the node holds nothing for the
-key until anti-entropy brings it back.
+can answer; the node declines a peer's fetch of it. Two reads still answer a
+miss for such a key while another owner holds it. `get` and `get_many` ask no
+other node and have no error to return, so the entry is a miss to them for as
+long as it cannot be read. A damaged record is dropped by the read that finds
+it, and from then until anti-entropy brings the key back the node holds
+nothing for it and answers a miss, to its own `fetch` and to a peer's.
 
-Outside that window a read never returns a miss for a key a live owner holds.
-It can return a stale value, an older one or a key's value from before its
-delete, while the nodes' views of who owns the key disagree: a node that gave the key's
-part up keeps its copy through the disown grace, and a reader whose view
-has not caught up still asks it. Writes and deletes made meanwhile reach
+A change of owners never makes `fetch` or `fetch_many` return a miss for a
+key a live owner holds. It can make them return a stale value, an older one
+or a key's value from before its delete, while the nodes' views of who owns
+the key disagree: a node that gave the key's part up keeps its copy through
+the disown grace, and a reader whose view has not caught up still asks it.
+Writes and deletes made meanwhile reach
 only the new owners, so that copy lacks them. Nothing stale is written
 back, the copy is dropped when the grace ends, and once every view agrees
 the key reads its current value. sundog keeps answering here rather than

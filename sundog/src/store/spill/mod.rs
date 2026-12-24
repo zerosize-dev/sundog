@@ -407,6 +407,10 @@ struct Inner {
     /// I/O error, as a device that returns `EIO` does.
     #[cfg(test)]
     fail_reads: AtomicBool,
+    /// Test-only: whether [`SpillTier::read_record`] reports every record as
+    /// rotated out from under its pointer.
+    #[cfg(test)]
+    rotate_reads: AtomicBool,
     /// Test-only: how many of the next [`SpillTier::read_record`] calls fail
     /// with an I/O error before reads work again. Each read counts it down,
     /// past zero.
@@ -635,6 +639,10 @@ impl SpillTier {
     pub(crate) fn read_record(&self, loc: SpillLoc) -> io::Result<SpillReadAt> {
         #[cfg(test)]
         self.inner.read_calls.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        if self.inner.rotate_reads.load(Ordering::Relaxed) {
+            return Ok(SpillReadAt::Rotated);
+        }
         let Some(region) = self.inner.regions.get(loc.region as usize) else {
             return Ok(SpillReadAt::Rotated);
         };

@@ -894,7 +894,11 @@ where
     ///
     /// [`ReadExplanation::source`] predicts a fetch from these answers: a
     /// fetch also retries an owner with a stale view, and its owners can
-    /// change their state between the probe and the fetch. A
+    /// change their state between the probe and the fetch. An entry spilled
+    /// here that cannot be read shows as a live local copy, since no disk
+    /// read is made: `source` can name this node where a fetch asks the
+    /// other owners, and [`DistributedRead::serves_peers`] can show an
+    /// answer where a peer's fetch is declined. A
     /// [`ProbeAnswer::Declined`](crate::explain::ProbeAnswer::Declined)
     /// covers every reason an owner declines, and an owner's
     /// [`ProbeAnswer::Held`](crate::explain::ProbeAnswer::Held) record does

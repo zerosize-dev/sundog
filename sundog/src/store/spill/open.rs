@@ -150,6 +150,8 @@ impl SpillTier {
             #[cfg(test)]
             fail_reads: AtomicBool::new(false),
             #[cfg(test)]
+            rotate_reads: AtomicBool::new(false),
+            #[cfg(test)]
             fail_next_reads: std::sync::atomic::AtomicI64::new(0),
             flusher_jobs_drained: AtomicU64::new(0),
             flusher_jobs_abandoned: AtomicU64::new(0),
@@ -343,6 +345,8 @@ impl SpillTier {
             read_calls: AtomicU64::new(0),
             #[cfg(test)]
             fail_reads: AtomicBool::new(false),
+            #[cfg(test)]
+            rotate_reads: AtomicBool::new(false),
             #[cfg(test)]
             fail_next_reads: std::sync::atomic::AtomicI64::new(0),
             flusher_jobs_drained: AtomicU64::new(0),
