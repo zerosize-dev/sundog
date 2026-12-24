@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -131,9 +131,9 @@ impl Mesh {
     /// spawns a writer for each newly seen peer, cancels it for any that
     /// departed or changed `data_addr`, and drops the bucket acks of every
     /// requester that is no longer a peer. The frames queued for a peer whose
-    /// handle goes are counted in `sundog_backlog_dropped_total{peer}`, and
-    /// the peer's next handle, if it comes back inside ten minutes, starts
-    /// dirty. The IPs of the peers' data
+    /// handle goes, and those its writer holds for a later connection, are
+    /// counted in `sundog_backlog_dropped_total{peer}`, and the peer's next
+    /// handle, if it comes back inside ten minutes, starts dirty. The IPs of the peers' data
     /// addresses are the sources the cap on connections waiting for their
     /// `Hello` never refuses. Called on every
     /// [`crate::membership::Membership::peers`] change.
@@ -211,12 +211,14 @@ impl Mesh {
             replicate_outbox(self.inner.outbox_capacity, self.inner.outbox_bytes);
         let cancel = CancellationToken::new();
         let dirty = Arc::new(AtomicBool::new(dirty));
+        let held_frames = Arc::new(AtomicUsize::new(0));
         tokio::spawn(conn::run_peer_writer(
             conn::PeerTarget {
                 peer,
                 greeting: self.inner.greeting(),
                 addr: data_addr,
                 dirty: Arc::clone(&dirty),
+                held_frames: Arc::clone(&held_frames),
                 tls: self.inner.tls.clone(),
                 keepalive: self.inner.keepalive,
             },
@@ -229,6 +231,7 @@ impl Mesh {
             invalidate,
             replicate_tx,
             dirty,
+            held_frames,
             stalled: Arc::new(AtomicU64::new(0)),
             pull_limits: Mutex::new(HashMap::new()),
             pull_warned: Mutex::new(HashSet::new()),
@@ -830,12 +833,12 @@ impl Mesh {
                 .expect("invariant: peers lock is never poisoned"),
         );
         for (peer, handle) in table {
-            let discarded = handle.queued_frames();
+            let discarded = handle.discarded_frames();
             if discarded > 0 {
                 tracing::warn!(
                     %peer,
                     frames = discarded,
-                    "shutdown discards the frames still queued for the peer"
+                    "shutdown discards the frames still queued or held for the peer"
                 );
             }
             handle.cancel.cancel();

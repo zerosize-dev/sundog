@@ -69,7 +69,7 @@ use std::collections::{HashMap, HashSet};
 #[cfg(all(feature = "tls", not(feature = "sim")))]
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -311,6 +311,10 @@ struct PeerHandle {
     /// outbox dropped a message for it, or its writer redialed after a
     /// connection that carried frames broke ([`Mesh::take_dirty_peers`]).
     dirty: Arc<AtomicBool>,
+    /// The frames the writer holds for a later connection: a burst whose
+    /// send failed and the tail a closed link may not have delivered. The
+    /// writer keeps the count ([`conn::PeerTarget`]).
+    held_frames: Arc<AtomicUsize>,
     /// The peer's stall latch: nonzero once its replicate outbox took
     /// nothing for a fan-out send's idle budget ([`Mesh::send_frames_within`]),
     /// holding one more than the frames its writer had taken then
@@ -411,12 +415,12 @@ struct MeshInner {
 const DEPARTED_DIRTY_WINDOW: Duration = Duration::from_mins(10);
 
 /// Whether removing a peer's handle leaves the peer owing an anti-entropy
-/// round: `queued_frames` were discarded with it, or it was already marked
+/// round: `discarded_frames` went with it, or it was already marked
 /// (`was_dirty`, on the handle or in a watching cache's set) and the mark
 /// leaves with the handle. Pure; unit tested
 /// directly.
-const fn removal_owes_repair(queued_frames: usize, was_dirty: bool) -> bool {
-    queued_frames > 0 || was_dirty
+const fn removal_owes_repair(discarded_frames: usize, was_dirty: bool) -> bool {
+    discarded_frames > 0 || was_dirty
 }
 
 /// Whether a handle made at `now` for a peer whose last handle left at
@@ -531,6 +535,13 @@ impl PeerHandle {
             self.invalidate.len(),
         )
     }
+
+    /// The frames that cancelling this peer's writer discards: those queued
+    /// in the two outboxes and those the writer holds for a later connection.
+    fn discarded_frames(&self) -> usize {
+        self.queued_frames()
+            .saturating_add(self.held_frames.load(Ordering::Relaxed))
+    }
 }
 
 impl MeshInner {
@@ -544,7 +555,7 @@ impl MeshInner {
         let Some(handle) = table.get(&peer) else {
             return false;
         };
-        let queued = handle.replicate_tx.max_capacity() - handle.replicate_tx.capacity();
+        let queued = handle.replicate_tx.queued();
         if queued > 0 {
             return true;
         }
@@ -565,7 +576,7 @@ impl MeshInner {
         let Some(handle) = table.get(&peer) else {
             return false;
         };
-        let queued = handle.replicate_tx.max_capacity() - handle.replicate_tx.capacity();
+        let queued = handle.replicate_tx.queued();
         let deferred = handle.ae_deferrals.load(Ordering::Relaxed);
         if defer_ae_digest(queued, deferred) {
             handle.ae_deferrals.store(deferred + 1, Ordering::Relaxed);
@@ -621,23 +632,26 @@ impl MeshInner {
     /// Retires `handle`, which [`Mesh::update_peers`] removes from the table
     /// for `peer`: accounts for it ([`MeshInner::note_handle_removed`]) and
     /// then cancels its writer. The order matters: a cancelled writer drops
-    /// its end of the replicate outbox, which empties the outbox, so frames
-    /// counted after the cancel can already be gone.
+    /// its end of the replicate outbox, which empties the outbox, and drops
+    /// the frames it holds, so frames counted after the cancel can already be
+    /// gone.
     fn retire_handle(&self, peer: NodeId, handle: &PeerHandle, now: Instant) {
         self.note_handle_removed(peer, handle, now);
         handle.cancel.cancel();
     }
 
     /// Accounts for `handle`, which [`Mesh::update_peers`] removes from the
-    /// table for `peer`: the frames still queued in its outboxes go with it
-    /// and are added to `sundog_backlog_dropped_total{peer}`, and the peer's
-    /// next handle starts dirty ([`removal_owes_repair`]). Frames the writer
-    /// already took from the outboxes are its own to account for.
+    /// table for `peer`: the frames still queued in its outboxes and those its
+    /// writer holds for a later connection go with it
+    /// ([`PeerHandle::discarded_frames`]). They are added to
+    /// `sundog_backlog_dropped_total{peer}`, and the peer's next handle starts
+    /// dirty ([`removal_owes_repair`]). A burst being written to a live link
+    /// is neither: its delivery is not known.
     fn note_handle_removed(&self, peer: NodeId, handle: &PeerHandle, now: Instant) {
-        let queued = handle.invalidate.len() + handle.replicate_tx.queued();
-        if queued > 0 {
+        let discarded = handle.discarded_frames();
+        if discarded > 0 {
             metrics::counter!("sundog_backlog_dropped_total", "peer" => peer.to_string())
-                .increment(u64::try_from(queued).unwrap_or(u64::MAX));
+                .increment(u64::try_from(discarded).unwrap_or(u64::MAX));
         }
         let mut watching = self
             .cache_dirty
@@ -649,7 +663,7 @@ impl MeshInner {
         });
         drop(watching);
         if removal_owes_repair(
-            queued,
+            discarded,
             handle.dirty.load(Ordering::Relaxed) || owed_to_a_cache,
         ) {
             self.departed_dirty
@@ -774,6 +788,7 @@ impl MeshInner {
             )),
             replicate_tx,
             dirty: Arc::new(AtomicBool::new(false)),
+            held_frames: Arc::new(AtomicUsize::new(0)),
             stalled: Arc::new(AtomicU64::new(0)),
             pull_limits: Mutex::new(HashMap::new()),
             pull_warned: Mutex::new(HashSet::new()),

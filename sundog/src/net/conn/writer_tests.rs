@@ -2,7 +2,7 @@
 //! the read arm, the paced redial and the dirty mark.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -242,6 +242,7 @@ mod scripted {
     struct Rig {
         state: WriterState,
         dirty: Arc<AtomicBool>,
+        held_frames: Arc<AtomicUsize>,
         invalidate: Arc<DropOldestQueue<OutFrame>>,
         replicate_tx: crate::net::OutboxTx,
         replicate_rx: crate::net::OutboxRx,
@@ -252,9 +253,15 @@ mod scripted {
         fn new() -> Self {
             let (replicate_tx, replicate_rx) = crate::net::replicate_outbox(16, 1 << 30);
             let dirty = Arc::new(AtomicBool::new(false));
+            let held_frames = Arc::new(AtomicUsize::new(0));
             Self {
-                state: WriterState::new(NodeId::from(2), Arc::clone(&dirty)),
+                state: WriterState::new(
+                    NodeId::from(2),
+                    Arc::clone(&dirty),
+                    Arc::clone(&held_frames),
+                ),
                 dirty,
+                held_frames,
                 invalidate: Arc::new(DropOldestQueue::new(16, usize::MAX)),
                 replicate_tx,
                 replicate_rx,
@@ -279,6 +286,21 @@ mod scripted {
             tokio::time::timeout(Duration::from_secs(1), self.drive(link))
                 .await
                 .ok()
+        }
+
+        /// The count of held frames the peer's handle reads.
+        fn held_count(&self) -> usize {
+            self.held_frames.load(Ordering::Relaxed)
+        }
+
+        fn queue_invalidations(&self, keys: [u8; 2]) {
+            for n in keys {
+                self.invalidate.push(out_frame(Msg::Invalidate {
+                    cache: SmolStr::new("users"),
+                    key: Bytes::from(vec![n]),
+                    ver: record(n).ver,
+                }));
+            }
         }
 
         async fn queue_replicate(&self, n: u8) {
@@ -674,8 +696,75 @@ mod scripted {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn held_frames_stays_zero_for_an_idle_writer_and_a_burst_in_flight() {
+        let mut rig = Rig::new();
+        let mut idle = ScriptedLink::default();
+        assert_eq!(rig.drive_for_a_second(&mut idle).await, None);
+        assert_eq!(rig.held_count(), 0, "an idle writer holds nothing");
+
+        let mut stalled = ScriptedLink {
+            stall_flush: true,
+            ..ScriptedLink::default()
+        };
+        rig.queue_invalidations([1, 2]);
+        assert_eq!(rig.drive_for_a_second(&mut stalled).await, None);
+        assert_eq!(rig.state.held.len(), 2, "the burst is being written");
+        assert_eq!(rig.held_count(), 0, "its link has not failed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn held_frames_counts_a_failed_burst_until_a_later_link_sends_it() {
+        let mut rig = Rig::new();
+        let mut broken = ScriptedLink {
+            fail_flush_at: Some(1),
+            ..ScriptedLink::default()
+        };
+        rig.queue_invalidations([1, 2]);
+        assert_eq!(rig.drive(&mut broken).await, LinkEnd::Closed);
+        rig.state.requeue_recent(Instant::now());
+        assert_eq!(rig.held_count(), 2);
+
+        let mut stalled = ScriptedLink {
+            stall_flush: true,
+            ..ScriptedLink::default()
+        };
+        assert_eq!(rig.drive_for_a_second(&mut stalled).await, None);
+        assert_eq!(rig.held_count(), 2, "held until a flush succeeds");
+
+        let mut next = ScriptedLink::default();
+        assert_eq!(rig.drive_for_a_second(&mut next).await, None);
+        assert_eq!(next.accepted().len(), 2);
+        assert_eq!(rig.held_count(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn held_frames_counts_the_recent_tail_with_a_failed_burst_behind_it() {
+        let mut rig = Rig::new();
+        let mut link = ScriptedLink {
+            fail_flush_at: Some(2),
+            ..ScriptedLink::default()
+        };
+        rig.queue_replicate(1).await;
+        assert_eq!(rig.drive_for_a_second(&mut link).await, None);
+        assert_eq!(rig.held_count(), 0, "written on a live link");
+        rig.queue_invalidations([2, 3]);
+        assert_eq!(rig.drive(&mut link).await, LinkEnd::Closed);
+
+        rig.state.requeue_recent(Instant::now());
+        assert_eq!(rig.held_count(), 3, "one frame of tail, two of the burst");
+
+        let mut next = ScriptedLink::default();
+        assert_eq!(rig.drive_for_a_second(&mut next).await, None);
+        assert_eq!(rig.held_count(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn requeue_recent_puts_the_older_tail_ahead_of_the_held_burst() {
-        let mut state = WriterState::new(NodeId::from(2), Arc::new(AtomicBool::new(false)));
+        let mut state = WriterState::new(
+            NodeId::from(2),
+            Arc::new(AtomicBool::new(false)),
+            Arc::default(),
+        );
         let now = Instant::now();
         state.recent.record(now, &[frame_of(1), frame_of(2)]);
         state.held = vec![frame_of(3)];
@@ -711,6 +800,7 @@ mod sockets {
         listener: TcpListener,
         replicate_tx: crate::net::OutboxTx,
         dirty: Arc<AtomicBool>,
+        held_frames: Arc<AtomicUsize>,
         cancel: CancellationToken,
         handle: JoinHandle<()>,
     }
@@ -718,14 +808,18 @@ mod sockets {
     /// A loopback listener on a port below every default ephemeral range
     /// (Linux starts at 32768, macOS and Windows at 49152), so no socket
     /// bound to port 0 is handed the port while the listener is closed. The
-    /// port is the first in 20000..30000, from an offset derived from the
-    /// process id, that binds.
+    /// port is the first in 20000..30000 that binds, from a cursor that starts
+    /// at an offset derived from the process id and never hands the same port
+    /// to two callers, so a test that drops its listener keeps its port to
+    /// rebind.
     async fn low_port_listener() -> TcpListener {
         const FIRST: u16 = 20_000;
         const SPAN: u16 = 10_000;
-        let offset = u16::try_from(std::process::id() % u32::from(SPAN)).expect("below SPAN");
-        for step in 0..SPAN {
-            let port = FIRST + (offset + step) % SPAN;
+        static TRIED: AtomicUsize = AtomicUsize::new(0);
+        let offset = usize::try_from(std::process::id()).expect("a process id fits");
+        for _ in 0..SPAN {
+            let step = offset.wrapping_add(TRIED.fetch_add(1, Ordering::Relaxed));
+            let port = FIRST + u16::try_from(step % usize::from(SPAN)).expect("below SPAN");
             if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await {
                 return listener;
             }
@@ -766,6 +860,7 @@ mod sockets {
             let addr = listener.local_addr().expect("listener has a local addr");
             let (replicate_tx, replicate_rx) = crate::net::replicate_outbox(8, 1 << 30);
             let dirty = Arc::new(AtomicBool::new(false));
+            let held_frames = Arc::new(AtomicUsize::new(0));
             let cancel = CancellationToken::new();
             let handle = tokio::spawn(super::super::writer::run_peer_writer(
                 super::super::PeerTarget {
@@ -777,6 +872,7 @@ mod sockets {
                     },
                     addr,
                     dirty: Arc::clone(&dirty),
+                    held_frames: Arc::clone(&held_frames),
                     tls: no_tls(),
                     keepalive: None,
                 },
@@ -788,6 +884,7 @@ mod sockets {
                 listener,
                 replicate_tx,
                 dirty,
+                held_frames,
                 cancel,
                 handle,
             }
@@ -961,6 +1058,21 @@ mod sockets {
     }
 
     #[tokio::test]
+    async fn low_port_listener_does_not_hand_a_freed_port_to_the_next_caller() {
+        let first = low_port_listener().await;
+        let addr = first.local_addr().expect("addr");
+        drop(first);
+
+        let second = low_port_listener().await;
+
+        assert_ne!(
+            second.local_addr().expect("addr"),
+            addr,
+            "a test that drops its listener to rebind it keeps its port"
+        );
+    }
+
+    #[tokio::test]
     async fn rebind_waits_for_a_port_that_frees_within_its_bound() {
         let held = low_port_listener().await;
         let addr = held.local_addr().expect("addr");
@@ -993,6 +1105,7 @@ mod sockets {
             listener,
             replicate_tx,
             dirty,
+            held_frames,
             cancel,
             handle,
         } = writer;
@@ -1010,6 +1123,7 @@ mod sockets {
             listener,
             replicate_tx,
             dirty,
+            held_frames,
             cancel,
             handle,
         };
@@ -1017,6 +1131,58 @@ mod sockets {
         let marked = becomes_dirty(&writer, Duration::from_secs(3)).await;
         writer.stop().await;
         assert!(marked, "the mark follows the successful redial");
+    }
+
+    /// Waits up to 3 s for the writer's count of held frames to reach `want`.
+    async fn holds(held_frames: &AtomicUsize, want: usize) -> bool {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while held_frames.load(Ordering::Relaxed) != want {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    #[tokio::test]
+    async fn run_peer_writer_reports_held_frames_while_the_peer_is_away() {
+        let listener = low_port_listener().await;
+        let addr = listener.local_addr().expect("addr");
+        let writer = Writer::start_on(listener);
+        let mut conn1 = writer.accept().await;
+        writer.queue(1).await;
+        assert!(reads_replicate(&mut conn1, 1).await);
+        assert_eq!(writer.held_frames.load(Ordering::Relaxed), 0);
+        let Writer {
+            listener,
+            replicate_tx,
+            dirty,
+            held_frames,
+            cancel,
+            handle,
+        } = writer;
+        // The listener goes first, so every redial is refused.
+        drop(listener);
+        drop(conn1);
+        assert!(
+            holds(&held_frames, 1).await,
+            "the frame written a moment before the close is held"
+        );
+
+        let listener = rebind(addr).await;
+        let writer = Writer {
+            listener,
+            replicate_tx,
+            dirty,
+            held_frames,
+            cancel,
+            handle,
+        };
+        let mut conn2 = writer.accept().await;
+        assert!(reads_replicate(&mut conn2, 1).await);
+        let emptied = holds(&writer.held_frames, 0).await;
+        writer.stop().await;
+        assert!(emptied, "a sent frame is no longer held");
     }
 
     #[tokio::test]

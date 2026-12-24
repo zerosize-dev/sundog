@@ -1486,6 +1486,7 @@ async fn run_peer_writer_exits_promptly_when_cancelled_while_retrying() {
             greeting,
             addr: unreachable,
             dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            held_frames: Arc::default(),
             tls: no_tls(),
             keepalive: None,
         },

@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -315,14 +315,19 @@ enum SendEnd {
 }
 
 /// What a writer keeps across its connections: the burst whose send failed,
-/// the tail of what it wrote, whether this connection carried a frame, and
-/// the dirty mark it owes.
+/// the tail of what it wrote, the count of the frames it holds, whether this
+/// connection carried a frame, and the dirty mark it owes.
 pub(super) struct WriterState {
     peer: NodeId,
     dirty: Arc<AtomicBool>,
     /// Frames to send before anything else on the next write: a burst whose
     /// send failed, or the recent tail a closed link may not have delivered.
     pub(super) held: Vec<Bytes>,
+    /// How many frames are held for a later connection, shared with the
+    /// peer's `PeerHandle`: the length of `held` from the moment a link ends
+    /// ([`WriterState::requeue_recent`]) until a flush of `held` succeeds. A
+    /// burst in flight on a live link is not counted.
+    held_frames: Arc<AtomicUsize>,
     pub(super) recent: RecentTail,
     /// Whether the current connection carried a frame.
     pub(super) sent_any: bool,
@@ -334,11 +339,12 @@ pub(super) struct WriterState {
 }
 
 impl WriterState {
-    pub(super) fn new(peer: NodeId, dirty: Arc<AtomicBool>) -> Self {
+    pub(super) fn new(peer: NodeId, dirty: Arc<AtomicBool>, held_frames: Arc<AtomicUsize>) -> Self {
         Self {
             peer,
             dirty,
             held: Vec::new(),
+            held_frames,
             recent: RecentTail::default(),
             sent_any: false,
             owes_mark: false,
@@ -384,10 +390,12 @@ impl WriterState {
 
     /// Puts the recent tail ahead of the held frames, for a connection that
     /// closed: the tail is older, and the peer may not have received it.
+    /// Publishes how many frames are held.
     pub(super) fn requeue_recent(&mut self, now: Instant) {
         let mut tail = self.recent.take(now);
         tail.append(&mut self.held);
         self.held = tail;
+        self.held_frames.store(self.held.len(), Ordering::Relaxed);
     }
 
     /// Sends `held`, clearing it and remembering it as recent on success.
@@ -403,6 +411,7 @@ impl WriterState {
             SendEnd::Sent => {
                 self.recent.record(Instant::now(), &self.held);
                 self.held.clear();
+                self.held_frames.store(0, Ordering::Relaxed);
                 self.sent_any = true;
                 Ok(())
             }
@@ -580,6 +589,9 @@ pub(in crate::net) struct PeerTarget {
     pub(in crate::net) addr: SocketAddr,
     /// The peer's dirty flag, shared with its `PeerHandle`.
     pub(in crate::net) dirty: Arc<AtomicBool>,
+    /// The frames the writer holds for a later connection, shared with its
+    /// `PeerHandle`.
+    pub(in crate::net) held_frames: Arc<AtomicUsize>,
     pub(in crate::net) tls: TlsCtx,
     /// `ClusterConfig::mesh_keepalive`, for every connection this writer dials.
     pub(in crate::net) keepalive: Option<Duration>,
@@ -592,10 +604,11 @@ pub(in crate::net) struct PeerTarget {
 /// A burst whose send fails stays with the writer and goes out first on the
 /// next connection, and so does the tail of what the last second wrote (at
 /// most 1 MiB), which a peer that closed the link may not have received (see
-/// [`drive_connection`]). The peer is marked dirty once the redial succeeds,
-/// when a connection that carried frames ended or frames were held, so the
-/// next anti-entropy round targets it. That repairs `Replicated` and
-/// owner-to-owner loss. A mark the spacing defers is set on the connection
+/// [`drive_connection`]). `target.held_frames` says how many frames wait like
+/// that, for the count a departing peer's handle takes. The peer is marked
+/// dirty once the redial succeeds, when a connection that carried frames
+/// ended or frames were held, so the next anti-entropy round targets it. That
+/// repairs `Replicated` and owner-to-owner loss. A mark the spacing defers is set on the connection
 /// itself when the spacing ends, however long that connection lives. A
 /// `Distributed` non-owner's forwarded write has no other copy, and a
 /// partition that never delivers a FIN can still lose it. Dials are at least
@@ -612,10 +625,11 @@ pub(in crate::net) async fn run_peer_writer(
         greeting,
         addr,
         dirty,
+        held_frames,
         tls,
         keepalive,
     } = target;
-    let mut state = WriterState::new(peer, Arc::clone(&dirty));
+    let mut state = WriterState::new(peer, dirty, held_frames);
     loop {
         let mut link = tokio::select! {
             biased;

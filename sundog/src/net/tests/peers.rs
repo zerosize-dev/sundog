@@ -1547,3 +1547,116 @@ async fn frames_queued_for_a_removed_peer_are_counted_however_soon_its_writer_en
         task.abort();
     }
 }
+
+#[tokio::test]
+async fn discarded_frames_adds_the_held_frames_to_the_queued_ones() {
+    let (mesh, _inbound) = spawn_mesh(NodeId::from(1), empty_handler()).await;
+    let dead_peer: SocketAddr = "127.0.0.1:1".parse().expect("valid unroutable addr");
+    mesh.update_peers(vec![peer_at(NodeId::from(2), dead_peer)]);
+    let table = mesh.inner.peers.read().expect("lock");
+    let handle = table.get(&NodeId::from(2)).expect("the peer has a handle");
+    assert_eq!(handle.discarded_frames(), 0);
+
+    handle.held_frames.store(2, Ordering::Relaxed);
+    assert_eq!(handle.discarded_frames(), 2, "held with empty outboxes");
+
+    drop(table);
+    queue_five_frames_for(&mesh, NodeId::from(2));
+    let table = mesh.inner.peers.read().expect("lock");
+    let handle = table.get(&NodeId::from(2)).expect("the peer has a handle");
+    assert_eq!(handle.discarded_frames(), 7);
+}
+
+#[tokio::test]
+async fn a_departed_peers_queued_and_held_frames_are_counted_together() {
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let (mesh, _inbound) = spawn_mesh(NodeId::from(1), empty_handler()).await;
+    let dead_peer: SocketAddr = "127.0.0.1:1".parse().expect("valid unroutable addr");
+    mesh.update_peers(vec![peer_at(NodeId::from(2), dead_peer)]);
+    queue_five_frames_for(&mesh, NodeId::from(2));
+    // This writer never connects, so the count stays as set.
+    mesh.inner
+        .peers
+        .read()
+        .expect("lock")
+        .get(&NodeId::from(2))
+        .expect("the peer has a handle")
+        .held_frames
+        .store(2, Ordering::Relaxed);
+
+    mesh.update_peers(Vec::new());
+
+    assert_eq!(backlog_dropped(&snapshotter, NodeId::from(2)), 7);
+}
+
+/// A real writer holds two frames it wrote a moment before its peer closed,
+/// with both outboxes empty. The peer's departure counts them and owes its
+/// next handle a round.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn frames_a_departed_peers_writer_holds_are_counted_and_its_next_handle_starts_dirty() {
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("listener has a local addr");
+    let (mesh, _inbound) = spawn_mesh(NodeId::from(1), empty_handler()).await;
+    mesh.update_peers(vec![peer_at(NodeId::from(2), addr)]);
+    let mut conn = accept_persistent(&listener).await;
+    // Invalidations do not coalesce: two messages are two frames.
+    let invalidate = |n: u8| Msg::Invalidate {
+        cache: SmolStr::new("users"),
+        key: Bytes::from(vec![n]),
+        ver: sample_record(n).ver,
+    };
+    mesh.send_many(
+        NodeId::from(2),
+        MsgClass::Invalidate,
+        [invalidate(1), invalidate(2)],
+    );
+    for _ in 0..2 {
+        conn.next().await.expect("a frame").expect("no io error");
+    }
+
+    // The listener goes first, so every redial is refused.
+    drop(listener);
+    drop(conn);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let held = mesh
+                .inner
+                .peers
+                .read()
+                .expect("lock")
+                .get(&NodeId::from(2))
+                .expect("the peer has a handle")
+                .held_frames
+                .load(Ordering::Relaxed);
+            if held == 2 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the writer holds the two frames");
+    assert!(mesh.take_dirty_peers().is_empty(), "no redial, no mark");
+    assert_eq!(backlog_dropped(&snapshotter, NodeId::from(2)), 0);
+
+    mesh.update_peers(Vec::new());
+
+    assert_eq!(backlog_dropped(&snapshotter, NodeId::from(2)), 2);
+    assert!(
+        mesh.inner
+            .departed_dirty
+            .lock()
+            .expect("lock")
+            .contains_key(&NodeId::from(2)),
+        "the departure owes a repair"
+    );
+    mesh.update_peers(vec![peer_at(NodeId::from(2), addr)]);
+    assert_eq!(mesh.take_dirty_peers(), vec![NodeId::from(2)]);
+}

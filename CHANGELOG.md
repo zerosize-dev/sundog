@@ -46,7 +46,9 @@ All notable changes to this project are documented in this file. Format follows
   back without the mark that sends the next anti-entropy round to it first,
   so its repair waited for the regular rounds. The node stopped the peer's
   writer before it counted the writer's outbox, and a stopped writer empties
-  it. The count is taken first.
+  it. The count is taken first. The frames the peer's writer holds for a
+  redial, a burst whose send failed and the last second's writes to a closed
+  link, are counted too and mark the peer for repair.
 
 ## [0.6.15] – 2026-12-23
 
