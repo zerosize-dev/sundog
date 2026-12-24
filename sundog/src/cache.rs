@@ -787,9 +787,9 @@ where
     }
 
     /// [`Cache::fetch`] for many keys: the map holds every key that has a
-    /// value, and a key without one is left out. A key this node owns warm is
-    /// read from its own copy, and every other key is asked of the key's
-    /// owners in rendezvous order.
+    /// value, and a key without one is left out. Each key is answered as
+    /// [`Cache::fetch`] answers it: from this node's own copy where that copy
+    /// can answer, and otherwise by the key's owners in rendezvous order.
     ///
     /// The call is all or nothing. On `Ok`, a left-out key is a miss that an
     /// owner vouches for, what [`Cache::fetch`] returning `Ok(None)` means.

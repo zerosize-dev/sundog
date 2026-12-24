@@ -53,6 +53,9 @@ node.
 - `expire`, `touch` and `persist` change a live entry's lifetime and keep
   its value, and `ttl_of` reads what is left.
 - `insert_many` and `remove_many` apply a batch under one lock per stripe.
+- `get_many` reads many keys of this node's copy in one call, taking a
+  stripe lock once per run of up to 64 keys of that stripe. Its map holds the
+  keys that have a value.
 - `contains_key`, `keys` and `for_each_key` inspect this node's copy.
 - `events` streams `Created`, `Updated` and `Removed` changes, tagged with
   whether they came from this node or a peer. It returns a
@@ -62,7 +65,8 @@ node.
 - `get_sync`, `insert_sync`, `remove_sync` and `contains_key_sync` work
   without an async runtime.
 - `fetch` reads a `Distributed` cache from a key's owner when this node does
-  not hold it.
+  not hold it, and `fetch_many` does the same for many keys, with one request
+  to each owner.
 
 `cluster.shutdown().await` leaves the cluster gracefully: peers learn the
 node left on purpose instead of failing.

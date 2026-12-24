@@ -398,7 +398,7 @@ span: an entry that sat unswept for longer is not guaranteed to stay deleted.
 | `Local` | its own writes | nothing to converge |
 | `Invalidation` | its own copy, dropped when any node writes the key, or under a merging resolver folded with that write | copies it missed invalidations for stay until their TTL |
 | `Replicated` | its own copy of every entry, a moment behind a write elsewhere | anti-entropy reconciles every entry by version |
-| `Distributed` | via `fetch`, the owners' copy | owners reconcile by version; each side of the partition accepted writes for its own view |
+| `Distributed` | via `fetch` or `fetch_many`, the owners' copy | owners reconcile by version; each side of the partition accepted writes for its own view |
 
 An `Invalidation` cache runs no anti-entropy and sends a value only when its
 resolver merges, so a TTL is its bound on staleness. Set one on every
@@ -460,6 +460,14 @@ three things for a key:
 - `Ok(None)`, only when the key is absent or deleted;
 - `CacheError::FetchUnavailable`, when no reachable owner can vouch for the
   key yet, for example while every owner is still pulling its part.
+
+`fetch_many` answers each of its keys under the same rules and returns them
+together. `Ok` leaves a key out of the map only when an owner vouches that the
+key has no value, and a single key that no reachable owner can vouch for makes
+the whole call `CacheError::FetchUnavailable`. It is not a snapshot: its keys are read at
+different instants, so a write made during the call shows in some keys and not
+others. `get_many` is `get` for many keys and, on one node, is no snapshot
+either.
 
 A read never returns a miss for a key a live owner holds. It can return a
 stale value, an older one or a key's value from before its delete, while

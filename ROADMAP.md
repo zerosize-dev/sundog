@@ -11,14 +11,6 @@ already justified by the code as it stands.
 
 ## Next
 
-### Batch reads
-
-`insert_many`, `insert_many_with_ttl` and `remove_many` have no plain read
-counterpart; `load_many` reads many keys only through a loader. `get_many`
-takes one stripe lock per distinct bucket instead of one per key, and
-`fetch_many` groups keys by owner into one request per owner instead of one
-round trip per key.
-
 ### Cluster health with ownership, backlog and spill
 
 `Cluster::peers()` and `Cluster::health()` exist. `Health` carries
@@ -37,7 +29,7 @@ binary that opens a cache and answers GET, SET, DEL, EXPIRE and MGET over
 RESP lets `redis-cli`, `memtier` and every client library talk to a cluster,
 and lets `sundog-bench` measure a networked sundog through the same RESP
 client it uses for Redis and Valkey. MGET is
-`get_many` above. EXPIRE, PERSIST and TTL are `Cache::expire`,
+`Cache::fetch_many`, and EXPIRE, PERSIST and TTL are `Cache::expire`,
 `Cache::persist` and `Cache::ttl_of`.
 
 ### An observer
@@ -72,16 +64,16 @@ test node for its own `Cache::explain` over the control port the fleet
 already uses. A production node has no control port, so there `explain`
 stays a library call.
 
-The production surface is a protocol 10 request, built when the trigger
-shows. `PROTOCOL_EXPLAIN` follows `PROTOCOL_AE_LISTING_CHUNKS` and raises
-`PROTOCOL_VERSION` to 10. `Msg::Explain` asks an owner for its marks of a
+The production surface is a protocol 11 request, built when the trigger
+shows. `PROTOCOL_EXPLAIN` follows `PROTOCOL_FETCH_MANY` and raises
+`PROTOCOL_VERSION` to 11. `Msg::Explain` asks an owner for its marks of a
 key's part, and `Msg::ExplainReply` answers with them, the owner's view
 hash, what it makes of a fetch and why it declines; both append to `Msg`.
 The reply tells a cache that is not open, a cache that is not
 `Distributed` and a part tracker not yet attached apart, which `Declined`
 does not. A responder answers the request only to a peer whose hello
-speaks protocol 10, and the observer sends it only to owners whose gossiped
-protocol is 10 or more, so release N interoperates with N-1. The observer
+speaks protocol 11, and the observer sends it only to owners whose gossiped
+protocol is 11 or more, so release N interoperates with N-1. The observer
 then dials data ports, which it does not do today, and the lens's `e`
 asks the owners it computes in place of a control port.
 

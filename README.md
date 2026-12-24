@@ -98,7 +98,7 @@ mode][modes] has the detail.
 | `Local` | its own entries; nothing is sent | local | you want an in-process cache with TTL and a size bound, and no cluster traffic |
 | `Invalidation` (default) | its own working set; a write drops the key on every other node, or under a merging resolver folds into its copy | local | the dataset is too large to hold everywhere and each node mostly reads its own hot keys |
 | `Replicated` | every entry | local, never waits on the network | the dataset fits on one node and reads must never touch the network |
-| `Distributed` | the parts it owns, 2 owners per key by default | `get` is local, `fetch` asks an owner | the dataset is too large for one node and must survive a node loss |
+| `Distributed` | the parts it owns, 2 owners per key by default | `get` and `get_many` are local, `fetch` and `fetch_many` ask an owner | the dataset is too large for one node and must survive a node loss |
 
 ## Benchmark
 

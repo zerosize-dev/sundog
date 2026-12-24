@@ -253,6 +253,11 @@ replication and repair running throughout. A container test runs the
 previous release's node against the current one in both directions on
 every change.
 
+A message kind the older release lacks costs more requests while both run. A
+`fetch_many` asks an owner on 0.6.15, wire protocol 9, for one key per request,
+four requests at a time, so a batch read against it costs one request per key.
+A `fetch` from a 0.6.15 node is answered by owners on either release.
+
 The hello also names the cluster, and a node drops a connection from
 another cluster's node. Addresses move between clusters sharing a network,
 as pod IPs do in Kubernetes: a node still dialing a departed peer's address

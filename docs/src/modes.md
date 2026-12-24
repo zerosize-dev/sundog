@@ -5,7 +5,7 @@
 | `Local` | its own entries | stays on this node | local | you want an in-process cache with TTL and a size bound, and no cluster traffic |
 | `Invalidation` (default) | its own working set | drops the key on every other node, or under a merging resolver folds into each copy | local | the dataset is too large to hold everywhere and each node serves mostly its own hot keys |
 | `Replicated` | every entry | sends the value to every node | local, never waits on the network | the dataset fits on one node and reads must never touch the network |
-| `Distributed` | the parts it owns | goes to the key's owners | `get` is local; `fetch` asks an owner | the dataset is too large for one node and must survive a node loss |
+| `Distributed` | the parts it owns | goes to the key's owners | `get` and `get_many` are local; `fetch` and `fetch_many` ask an owner | the dataset is too large for one node and must survive a node loss |
 
 Every node gossips the mode of each cache it has open. Opening a name
 under a mode that conflicts with a peer's fails with
@@ -130,8 +130,24 @@ A part is cold on its new owner until the owner has pulled it, a few seconds
 after a membership change. `owners_of` reports a key's owners, and `explain`
 shows how a read of a key decides on this node and what each owner answers.
 
+`fetch_many` is `fetch` for many keys. The keys this node can answer from its
+own copy stay local, and the rest go to their owners, one request per owner,
+split at 4096 keys and 256 KiB of key bytes. An owner whose reply fills up is
+asked again for the keys the reply leaves out. The call is all or nothing: on
+`Ok`, a key left out of the map is a miss an owner vouches for, and a key that
+no owner can answer fails the whole call with `CacheError::FetchUnavailable`
+once every other key is read. Nothing fetched is stored on this node. On a
+cache that is not `Distributed`, `fetch_many` is `get_many` wrapped in `Ok`.
+`get_many` reads only this node's copy, as `get` does.
+
 ```rust
 {{#include ../cookbook/src/deploy.rs:distributed}}
+```
+
+A page that needs many keys reads them in one call:
+
+```rust
+{{#include ../cookbook/src/deploy.rs:batch_reads}}
 ```
 
 A `Distributed` cache opened with no known peer waits up to 5 seconds, or

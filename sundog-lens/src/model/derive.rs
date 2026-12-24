@@ -122,7 +122,8 @@ pub fn hit_ratio(hit_rate: f64, miss_rate: f64) -> Option<f64> {
     (total > 0.0).then(|| hit_rate / total)
 }
 
-/// The share of `fetch` calls by outcome, each in `0.0..=1.0`, summing to 1.
+/// The share of fetched keys by outcome, each in `0.0..=1.0`, summing to 1. A
+/// `fetch` counts its one key and a `fetch_many` each distinct key.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FetchMix {
     /// Served from the local copy.
@@ -135,7 +136,7 @@ pub struct FetchMix {
     pub error: f64,
 }
 
-/// The mix of `fetch` outcomes from four rates; `None` at zero traffic.
+/// The mix of fetched-key outcomes from four rates; `None` at zero traffic.
 #[must_use]
 pub fn fetch_mix(local: f64, remote: f64, miss: f64, error: f64) -> Option<FetchMix> {
     let total = local + remote + miss + error;

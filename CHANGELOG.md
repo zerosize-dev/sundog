@@ -3,6 +3,37 @@
 All notable changes to this project are documented in this file. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- **`get_many` reads many keys of this node in one call.** `Cache::get_many`
+  and `Shard::get_many` return a map of the keys that have a value, reading a
+  duplicate key once, taking a stripe lock once per run of up to 64 keys of
+  that stripe and yielding to the runtime in a large batch. It is not a snapshot.
+  Hits and misses count once per distinct key, and a batch read is not sampled
+  into `sundog_read_duration_seconds`.
+- **`Cache::fetch_many` reads many keys of a `Distributed` cache with one
+  request per owner.** Keys this node can answer from its own copy stay local.
+  `Ok` means every left-out key is a miss an owner vouches for, and a key no
+  owner can answer fails the call with `CacheError::FetchUnavailable` once the
+  others are read. Nothing fetched is stored locally, and each request is
+  bounded by `fetch_timeout`. `sundog_fetch_total` counts keys, not calls,
+  `sundog_fetch_duration_seconds` takes one sample per key queued for an owner,
+  and each call runs in a `sundog.fetch_many` span. On other modes it is
+  `get_many` wrapped in `Ok`.
+- **Wire protocol 10.** `Msg::FetchMany` and `Msg::FetchManyReply` carry a
+  batch read, gated on `wire::PROTOCOL_FETCH_MANY`. A release on protocol 10
+  interoperates with 0.6.15: a `fetch_many` asks a 0.6.15 owner for one key per
+  request, four at a time, and owners on this release answer a 0.6.15 node's
+  `fetch`.
+
+### Fixed
+
+- **A peer's fetch of a spilled key the owner cannot read is not a miss.** An
+  owner that holds a key on disk and fails to read it answered `fetch` with a
+  miss. It declines the key, and the next owner is asked.
+
 ## [0.6.15] – 2026-12-23
 
 ### Fixed

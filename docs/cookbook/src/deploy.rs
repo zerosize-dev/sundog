@@ -1,6 +1,7 @@
 //! Getting started and deployment: the first cluster, fixed ports for a VPC
 //! or Kubernetes, the readiness hook and a graceful shutdown.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -206,6 +207,39 @@ pub async fn price_lookup(cluster: &Cluster) -> Result<Option<u64>, CacheError> 
 }
 // ANCHOR_END: distributed
 
+/// Reads many prices at once, and returns what `get_many` holds on this node
+/// beside what `fetch_many` reads from the owners.
+///
+/// # Errors
+///
+/// Returns an error if the cache cannot open, a write fails, or some key has
+/// no owner that can answer.
+// ANCHOR: batch_reads
+pub async fn price_lists(
+    cluster: &Cluster,
+) -> Result<(HashMap<String, u64>, HashMap<String, u64>), CacheError> {
+    let prices = cluster
+        .cache::<String, u64>("prices")
+        .mode(Mode::distributed())
+        .open()
+        .await?;
+    prices
+        .insert_many([("sku-1".to_string(), 10), ("sku-2".to_string(), 20)])
+        .await?;
+
+    let wanted = ["sku-1", "sku-2", "sku-3"].map(String::from);
+
+    // This node's copy only: a key it does not hold is left out.
+    let held = prices.get_many(wanted.clone()).await;
+
+    // The keys this node cannot answer go out in one request to each owner.
+    // A key left out of `all` is a miss an owner vouches for, and a key no
+    // owner can answer fails the call.
+    let all = prices.fetch_many(wanted).await?;
+    Ok((held, all))
+}
+// ANCHOR_END: batch_reads
+
 #[cfg(test)]
 mod tests {
     use axum::body::Body;
@@ -267,6 +301,17 @@ mod tests {
             price_lookup(&cluster).await.expect("fetch answers"),
             Some(999)
         );
+        cluster.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_batch_read_returns_every_key_that_has_a_value() {
+        let cluster = solo_distributed_cluster("cookbook-batch-reads").await;
+        let (held, all) = price_lists(&cluster).await.expect("every key is answered");
+        let priced = HashMap::from([("sku-1".to_string(), 10), ("sku-2".to_string(), 20)]);
+        // One node owns every key, so both reads see the same two.
+        assert_eq!(held, priced);
+        assert_eq!(all, priced);
         cluster.shutdown().await;
     }
 

@@ -62,7 +62,7 @@ Cache-level settings, `mode`, `max_capacity`, `max_resident_bytes`, `ttl`,
 
 | Field | Default | Change it when |
 |---|---|---|
-| `fetch_timeout` | 750 ms | owners sit across a slower link; a read tries owners in turn, each for this long |
+| `fetch_timeout` | 750 ms | owners sit across a slower link; a read tries owners in turn, each for this long. It bounds each request of a `fetch_many`, and how long a `fetch` or `fetch_many` retries an owner whose ownership view differs |
 | `distributed_disown_grace_rounds` | 3 | a new owner's pull needs more anti-entropy intervals before the old owner releases |
 | `rebalance_concurrency` | 4 | many nodes join at once and transfers should run wider or narrower |
 | `rebalance_chunk_bytes` | 1 MiB | transfer chunks should be smaller on a constrained link |
