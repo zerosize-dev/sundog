@@ -44,7 +44,7 @@ pub(super) fn other_owners(view: &OwnershipView, part: PartId, self_node: NodeId
 /// not itself changed: uniformly in `[10, 50)` ms. The retries against one
 /// owner span at most `ClusterConfig::fetch_timeout`, the same bound one
 /// request gets, before the next owner is tried.
-fn fetch_retry_backoff() -> Duration {
+pub(super) fn fetch_retry_backoff() -> Duration {
     Duration::from_millis(rand::rng().random_range(10..50))
 }
 

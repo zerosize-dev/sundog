@@ -8,7 +8,7 @@ type ClosedSpan = (&'static str, HashMap<&'static str, String>);
 
 /// Every closed span, in close order.
 #[derive(Clone, Default)]
-struct FetchSpans(Arc<std::sync::Mutex<Vec<ClosedSpan>>>);
+pub(super) struct FetchSpans(Arc<std::sync::Mutex<Vec<ClosedSpan>>>);
 
 /// One span's recorded fields.
 #[derive(Default)]
@@ -69,7 +69,7 @@ where
 impl FetchSpans {
     /// The fields of the last closed span named `name`, as sorted
     /// `(field, value)` pairs; `None` when no such span closed.
-    fn last_named(&self, name: &str) -> Option<Vec<(&'static str, String)>> {
+    pub(super) fn last_named(&self, name: &str) -> Option<Vec<(&'static str, String)>> {
         let spans = self.0.lock().expect("spans lock");
         let (_, fields) = spans.iter().rev().find(|(span, _)| *span == name)?;
         let mut fields: Vec<_> = fields

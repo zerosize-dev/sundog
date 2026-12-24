@@ -13,6 +13,8 @@
 
 // The owner read path: asking the owners of a key and decoding their answers.
 mod fetch;
+// The owner read path for many keys: batched requests to each owner.
+mod fetch_many;
 // Load routing: choosing the node a miss loads on, and the refresh-ahead task.
 mod load;
 // The checks and setup `CacheBuilder::open` runs before it spawns the loops.
@@ -781,6 +783,58 @@ where
             attempts = 0u32,
         );
         let fetch = self.fetch_in(key, &span);
+        tracing::Instrument::instrument(fetch, span.clone()).await
+    }
+
+    /// [`Cache::fetch`] for many keys: the map holds every key that has a
+    /// value, and a key without one is left out. A key this node owns warm is
+    /// read from its own copy, and every other key is asked of the key's
+    /// owners in rendezvous order.
+    ///
+    /// The call is all or nothing. On `Ok`, a left-out key is a miss that an
+    /// owner vouches for, what [`Cache::fetch`] returning `Ok(None)` means.
+    /// When any key has no owner that can answer, the call still reads every
+    /// other key and then fails, so split a very large batch. The result is
+    /// not a snapshot: keys are read at different instants. Duplicate keys
+    /// are read once. Nothing fetched is stored in the local store. No read
+    /// takes a TTL.
+    ///
+    /// Each owner gets its keys in one request, split at
+    /// [`crate::wire::FETCH_MANY_KEYS`] keys and
+    /// [`crate::wire::FETCH_MANY_KEY_BYTES`] of key bytes, and asked again
+    /// for the keys a full reply leaves out. An owner that speaks a protocol
+    /// older than [`crate::wire::PROTOCOL_FETCH_MANY`] gets one request per
+    /// key, a few at a time. Each request is bounded by
+    /// `ClusterConfig::fetch_timeout`. On a cache that isn't
+    /// [`Mode::Distributed`] this is [`Cache::get_many`] wrapped in `Ok`.
+    ///
+    /// Each distinct key counts in `sundog_fetch_total{cache,outcome}` as a
+    /// [`Cache::fetch`] of it does: `local`, `remote`, `miss` or `error`. A
+    /// key queued for an owner records one sample of
+    /// `sundog_fetch_duration_seconds{cache,outcome}`, the time from the start
+    /// of the call to the reply that ended it. Each call runs in a
+    /// debug-level `sundog.fetch_many` span carrying the cache, the distinct
+    /// key count and the owner requests sent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CacheError::Codec`] on a [`Mode::Distributed`] cache if a
+    /// key fails to encode, before any read; on any other cache such a key is
+    /// a miss. Returns [`CacheError::FetchUnavailable`] if any key has no
+    /// owner that can answer: every owner unreachable, timed out, declining,
+    /// or stale for a whole `fetch_timeout`, or a key too large to fit a
+    /// request frame.
+    pub async fn fetch_many(
+        &self,
+        keys: impl IntoIterator<Item = K>,
+    ) -> Result<HashMap<K, V>, CacheError> {
+        let span = tracing::debug_span!(
+            "sundog.fetch_many",
+            cache = %self.shard.name(),
+            keys = tracing::field::Empty,
+            requests = 0u64,
+        );
+        let fetch = self.fetch_many_in(keys, &span);
         tracing::Instrument::instrument(fetch, span.clone()).await
     }
 

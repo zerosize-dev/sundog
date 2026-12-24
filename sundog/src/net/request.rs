@@ -378,10 +378,6 @@ impl Mesh {
     /// Returns [`CodecError`] if `owner` is unknown, speaks a protocol
     /// older than [`wire::PROTOCOL_FETCH_MANY`], the request does not fit a
     /// frame, or the exchange fails.
-    #[cfg_attr(
-        any(not(test), feature = "sim"),
-        expect(dead_code, reason = "the batch requester of the cache layer calls it")
-    )]
     pub(crate) async fn fetch_many(
         &self,
         owner: NodeId,
@@ -405,10 +401,6 @@ impl Mesh {
 
     /// `peer`'s last-known gossiped protocol, or `0` for a peer this mesh
     /// does not know.
-    #[cfg_attr(
-        any(not(test), feature = "sim"),
-        expect(dead_code, reason = "the batch requester of the cache layer calls it")
-    )]
     pub(crate) fn peer_protocol(&self, peer: NodeId) -> u16 {
         self.inner.peer_protocol(peer)
     }

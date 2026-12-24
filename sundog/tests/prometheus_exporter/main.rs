@@ -11,6 +11,7 @@
 #![cfg(all(feature = "prometheus", not(feature = "sim")))]
 
 mod ae_repaired;
+mod batch;
 mod closed;
 #[path = "../common/mod.rs"]
 mod common;
@@ -21,6 +22,7 @@ mod spill;
 mod support;
 
 use crate::ae_repaired::ae_repaired_pin_metrics;
+use crate::batch::batch_read_pin_metrics;
 use crate::closed::{
     closed_cache_gauge_pins, closed_skew_hold_gauge_pins, shut_down_cluster_gauge_pins,
 };
@@ -123,6 +125,8 @@ async fn metrics_endpoint_serves_sundog_metrics_after_cache_ops() {
     seed_sketch_mismatch(&cluster, &peer).await;
     seed_part_mismatch(&cluster, &peer).await;
     count_hits_and_misses(&cluster).await;
+    // Independent of `peer`: its distributed nodes are its own.
+    batch_read_pin_metrics(&cluster, metrics_addr).await;
     read_durations_pin_metrics(&cluster).await;
     fan_out_wait_timeout_pin_metrics().await;
     clock_skew_pin_metrics().await;
