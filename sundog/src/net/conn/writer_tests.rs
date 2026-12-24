@@ -792,6 +792,7 @@ mod sockets {
     use super::*;
     use crate::net::Greeting;
     use crate::net::outbox::DropOldestQueue;
+    use crate::net::test_support::{FrozenClock, within_wall};
     use crate::wire::{self, MAX_FRAME};
 
     type Conn = Framed<TcpStream, LengthDelimitedCodec>;
@@ -980,10 +981,23 @@ mod sockets {
     #[tokio::test]
     async fn run_peer_writer_sends_the_recent_tail_again_after_the_peer_closes() {
         let writer = Writer::start().await;
-        let mut conn1 = writer.accept().await;
+        // Frozen before the writer connects, so the frame stays recent and
+        // the backoff after the close does not end.
+        let clock = FrozenClock::freeze();
+        let mut conn1 = within_wall(FROZEN_WAIT, writer.accept())
+            .await
+            .expect("the writer dials");
         writer.queue(1).await;
-        assert!(reads_replicate(&mut conn1, 1).await, "conn 1 carries F1");
+        assert_eq!(
+            within_wall(FROZEN_WAIT, reads_replicate(&mut conn1, 1)).await,
+            Some(true),
+            "conn 1 carries F1"
+        );
         drop(conn1);
+        within_wall(FROZEN_WAIT, yields_until_held(&writer.held_frames, 1))
+            .await
+            .expect("the writer holds the frame it wrote to the closed link");
+        clock.thaw().await;
 
         let mut conn2 = writer.accept().await;
         let delivered = reads_replicate(&mut conn2, 1).await;
@@ -1144,14 +1158,31 @@ mod sockets {
         .is_ok()
     }
 
+    /// The wall-clock bound of a wait under a [`FrozenClock`].
+    const FROZEN_WAIT: Duration = Duration::from_secs(10);
+
+    /// Waits without a timer for the writer's count of held frames to reach
+    /// `want`.
+    async fn yields_until_held(held_frames: &AtomicUsize, want: usize) {
+        while held_frames.load(Ordering::Relaxed) != want {
+            tokio::task::yield_now().await;
+        }
+    }
+
     #[tokio::test]
     async fn run_peer_writer_reports_held_frames_while_the_peer_is_away() {
         let listener = low_port_listener().await;
         let addr = listener.local_addr().expect("addr");
         let writer = Writer::start_on(listener);
-        let mut conn1 = writer.accept().await;
+        let clock = FrozenClock::freeze();
+        let mut conn1 = within_wall(FROZEN_WAIT, writer.accept())
+            .await
+            .expect("the writer dials");
         writer.queue(1).await;
-        assert!(reads_replicate(&mut conn1, 1).await);
+        assert_eq!(
+            within_wall(FROZEN_WAIT, reads_replicate(&mut conn1, 1)).await,
+            Some(true)
+        );
         assert_eq!(writer.held_frames.load(Ordering::Relaxed), 0);
         let Writer {
             listener,
@@ -1161,13 +1192,12 @@ mod sockets {
             cancel,
             handle,
         } = writer;
-        // The listener goes first, so every redial is refused.
         drop(listener);
         drop(conn1);
-        assert!(
-            holds(&held_frames, 1).await,
-            "the frame written a moment before the close is held"
-        );
+        within_wall(FROZEN_WAIT, yields_until_held(&held_frames, 1))
+            .await
+            .expect("the frame written a moment before the close is held");
+        clock.thaw().await;
 
         let listener = rebind(addr).await;
         let writer = Writer {

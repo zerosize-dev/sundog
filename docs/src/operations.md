@@ -73,7 +73,7 @@ addresses once it forms, under `cluster formed`.
 | `sundog_accept_dropped_total{reason}` | data-plane connections this node closed: before a hello, `hello_timeout` (no complete hello within 10 seconds of the connection's handler first running, TLS handshake included) or `over_cap` (512 connections from addresses that are not a peer's already waited for their hello); at accept, `open_cap` (2048 connections from such addresses were already open); after a hello, `first_frame_timeout` (a connection from such an address sent no frame for 60 seconds) or `frame_stall` (a frame's length prefix arrived and the rest did not for 30 seconds) |
 | `sundog_fan_out_wait_seconds_total{peer}` | whole seconds writers spent waiting for a live peer's full outbox |
 | `sundog_fan_out_stalls_total` | live peers whose outbox took no fan-out frame for `fan_out_stall_timeout`: the rest of their frames were dropped, and fan-out sends to each took only free room until the peer read a frame again |
-| `sundog_backlog_dropped_total{peer}` | frames dropped before reaching the peer's connection: an outbox that stayed full, in frames (`outbox_capacity`) or in bytes (`outbox_bytes`), the oldest invalidations displaced by a newer one, in frames or bytes alike, a message that failed to encode, a re-forward lane that already held 64 MiB, encoded and decoded, for a live peer, or the peer leaving the mesh with frames still queued for it or held by its writer for the next connection. Each drop marks the peer for the next anti-entropy round, which repairs a record the dropping node owns but not one it only passed on. A broken connection drops a frame only if the writer cannot send it again: the writer resends the burst whose send failed and the frames it wrote in the last second, up to 1 MiB. Frames it still holds for that resend when the peer leaves are counted here |
+| `sundog_backlog_dropped_total{peer}` | frames dropped before reaching the peer's connection: an outbox that stayed full, in frames (`outbox_capacity`) or in bytes (`outbox_bytes`), the oldest invalidations displaced by a newer one, in frames or bytes alike, a message that failed to encode, a re-forward lane that already held 64 MiB, encoded and decoded, for a live peer, or the peer leaving the mesh with frames still queued for it or held by its writer for the next connection. Each drop marks the peer for the next anti-entropy round, which repairs a record the dropping node owns but not one it only passed on. A broken connection drops a frame only if the writer cannot send it again: the writer resends the burst whose send failed and the frames it wrote in the last second, up to 1 MiB. Frames it still holds for that resend when the peer leaves are counted here as it holds them: writes it merged into one batch frame count once, and the last second's frames count whether or not the peer received them, so a peer that leaves under write load can move the counter with nothing lost |
 
 The `peer` label is the peer's node id. A node that starts without a
 configured id draws a random one, so every restart adds a series to each
@@ -518,12 +518,13 @@ cause.
 The shutdown also sends the writes and invalidations still queued for each
 peer before the node leaves, waiting up to 500 ms for the queues to reach the
 peer's connection. A peer whose link is down for that whole time does not
-hold the shutdown longer: the frames still queued then are discarded, and a
-`warn` per peer logs how many. The wait and the count cover the frames
-queued for the peer; a burst its writer has already taken, in flight or held
-for a redial, is outside both. The discarded frames are not counted in
-`sundog_backlog_dropped_total`. Roll a cluster one node at a time;
-[Deployment](deployment.md#rolling-upgrades) has the order.
+hold the shutdown longer: the frames still queued then are discarded with
+the frames its writer holds for a redial, and a `warn` per peer logs how many
+of both. The wait covers the queued frames only, and a burst a writer is
+sending for the first time is outside both the wait and the count. The
+discarded frames are not counted in `sundog_backlog_dropped_total`. Roll a
+cluster one node at a time; [Deployment](deployment.md#rolling-upgrades) has
+the order.
 
 ## Watching a cluster: sundog-lens
 

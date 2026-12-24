@@ -1,6 +1,7 @@
 //! Peer table, outbox, listener and send-side tests.
 
 use super::*;
+use crate::net::test_support::{FrozenClock, within_wall};
 
 #[tokio::test]
 async fn a_bound_listener_holds_its_port_and_spawn_on_accepts_on_it() {
@@ -1568,6 +1569,27 @@ async fn discarded_frames_adds_the_held_frames_to_the_queued_ones() {
 }
 
 #[tokio::test]
+async fn take_peers_and_cancel_writers_returns_the_frames_that_go_with_each_handle() {
+    let (mesh, _inbound) = spawn_mesh(NodeId::from(1), empty_handler()).await;
+    let dead_peer: SocketAddr = "127.0.0.1:1".parse().expect("valid unroutable addr");
+    mesh.update_peers(vec![peer_at(NodeId::from(2), dead_peer)]);
+    queue_five_frames_for(&mesh, NodeId::from(2));
+    let cancel = {
+        let table = mesh.inner.peers.read().expect("lock");
+        let handle = table.get(&NodeId::from(2)).expect("the peer has a handle");
+        // This writer never connects, so the count stays as set.
+        handle.held_frames.store(2, Ordering::Relaxed);
+        handle.cancel.clone()
+    };
+
+    let discarded = mesh.inner.take_peers_and_cancel_writers();
+
+    assert_eq!(discarded, vec![(NodeId::from(2), 7)]);
+    assert!(mesh.inner.peers.read().expect("lock").is_empty());
+    assert!(cancel.is_cancelled(), "the peer's writer is told to stop");
+}
+
+#[tokio::test]
 async fn a_departed_peers_queued_and_held_frames_are_counted_together() {
     let recorder = metrics_util::debugging::DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
@@ -1594,7 +1616,7 @@ async fn a_departed_peers_queued_and_held_frames_are_counted_together() {
 /// A real writer holds two frames it wrote a moment before its peer closed,
 /// with both outboxes empty. The peer's departure counts them and owes its
 /// next handle a round.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn frames_a_departed_peers_writer_holds_are_counted_and_its_next_handle_starts_dirty() {
     let recorder = metrics_util::debugging::DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
@@ -1604,8 +1626,14 @@ async fn frames_a_departed_peers_writer_holds_are_counted_and_its_next_handle_st
         .expect("bind loopback");
     let addr = listener.local_addr().expect("listener has a local addr");
     let (mesh, _inbound) = spawn_mesh(NodeId::from(1), empty_handler()).await;
+    // Frozen before the writer connects, so the frames stay recent and the
+    // backoff after the close does not end.
+    let clock = FrozenClock::freeze();
+    let limit = Duration::from_secs(10);
     mesh.update_peers(vec![peer_at(NodeId::from(2), addr)]);
-    let mut conn = accept_persistent(&listener).await;
+    let mut conn = within_wall(limit, accept_persistent(&listener))
+        .await
+        .expect("the writer dials");
     // Invalidations do not coalesce: two messages are two frames.
     let invalidate = |n: u8| Msg::Invalidate {
         cache: SmolStr::new("users"),
@@ -1618,13 +1646,18 @@ async fn frames_a_departed_peers_writer_holds_are_counted_and_its_next_handle_st
         [invalidate(1), invalidate(2)],
     );
     for _ in 0..2 {
-        conn.next().await.expect("a frame").expect("no io error");
+        within_wall(limit, conn.next())
+            .await
+            .expect("within the limit")
+            .expect("a frame")
+            .expect("no io error");
     }
 
-    // The listener goes first, so every redial is refused.
+    // The writer's backoff never ends under the frozen clock, so it does not
+    // redial.
     drop(listener);
     drop(conn);
-    tokio::time::timeout(Duration::from_secs(3), async {
+    within_wall(limit, async {
         loop {
             let held = mesh
                 .inner
@@ -1638,7 +1671,7 @@ async fn frames_a_departed_peers_writer_holds_are_counted_and_its_next_handle_st
             if held == 2 {
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::task::yield_now().await;
         }
     })
     .await
@@ -1659,4 +1692,5 @@ async fn frames_a_departed_peers_writer_holds_are_counted_and_its_next_handle_st
     );
     mesh.update_peers(vec![peer_at(NodeId::from(2), addr)]);
     assert_eq!(mesh.take_dirty_peers(), vec![NodeId::from(2)]);
+    clock.thaw().await;
 }

@@ -133,9 +133,9 @@ impl Mesh {
     /// requester that is no longer a peer. The frames queued for a peer whose
     /// handle goes, and those its writer holds for a later connection, are
     /// counted in `sundog_backlog_dropped_total{peer}`, and the peer's next
-    /// handle, if it comes back inside ten minutes, starts dirty. The IPs of the peers' data
-    /// addresses are the sources the cap on connections waiting for their
-    /// `Hello` never refuses. Called on every
+    /// handle, if it comes back inside ten minutes, starts dirty. The IPs of
+    /// the peers' data addresses are the sources the cap on connections
+    /// waiting for their `Hello` never refuses. Called on every
     /// [`crate::membership::Membership::peers`] change.
     ///
     /// # Panics
@@ -813,10 +813,11 @@ impl Mesh {
     /// Shuts down the mesh: stops accepting, waits up to half a second for
     /// the replicate and invalidate frames queued for each peer to reach its
     /// writer, then cancels every per-peer writer. A frame still queued then
-    /// is discarded, and a `warn` per peer logs how many. A burst a writer
-    /// has already taken, in flight or held for a redial, is outside both the
-    /// wait and the count. Signals the spawned background work to stop
-    /// without waiting on sockets.
+    /// is discarded, as is one a writer holds for a redial, and a `warn` per
+    /// peer logs how many of both. Held frames are not waited for. A fresh
+    /// burst in flight on a live link is outside both the wait and the count.
+    /// Signals the spawned background work to stop without waiting on
+    /// sockets.
     ///
     /// # Panics
     ///
@@ -825,15 +826,7 @@ impl Mesh {
         self.inner.accept_cancel.cancel();
         self.flush_outboxes(tokio::time::Instant::now() + OUTBOX_FLUSH_DEADLINE)
             .await;
-        let table = std::mem::take(
-            &mut *self
-                .inner
-                .peers
-                .write()
-                .expect("invariant: peers lock is never poisoned"),
-        );
-        for (peer, handle) in table {
-            let discarded = handle.discarded_frames();
+        for (peer, discarded) in self.inner.take_peers_and_cancel_writers() {
             if discarded > 0 {
                 tracing::warn!(
                     %peer,
@@ -841,7 +834,6 @@ impl Mesh {
                     "shutdown discards the frames still queued or held for the peer"
                 );
             }
-            handle.cancel.cancel();
         }
         // Yield once so cancelled tasks observe the token before this handle
         // drops.

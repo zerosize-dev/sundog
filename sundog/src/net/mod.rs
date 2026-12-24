@@ -632,12 +632,31 @@ impl MeshInner {
     /// Retires `handle`, which [`Mesh::update_peers`] removes from the table
     /// for `peer`: accounts for it ([`MeshInner::note_handle_removed`]) and
     /// then cancels its writer. The order matters: a cancelled writer drops
-    /// its end of the replicate outbox, which empties the outbox, and drops
-    /// the frames it holds, so frames counted after the cancel can already be
-    /// gone.
+    /// its end of the replicate outbox, which empties the outbox, so replicate
+    /// frames counted after the cancel can already be gone.
     fn retire_handle(&self, peer: NodeId, handle: &PeerHandle, now: Instant) {
         self.note_handle_removed(peer, handle, now);
         handle.cancel.cancel();
+    }
+
+    /// Empties the peer table and cancels every writer, for
+    /// [`Mesh::shutdown`]. Returns, for each peer, the frames that go with its
+    /// handle ([`PeerHandle::discarded_frames`]), counted before the cancel.
+    fn take_peers_and_cancel_writers(&self) -> Vec<(NodeId, usize)> {
+        let table = std::mem::take(
+            &mut *self
+                .peers
+                .write()
+                .expect("invariant: peers lock is never poisoned"),
+        );
+        table
+            .into_iter()
+            .map(|(peer, handle)| {
+                let discarded = handle.discarded_frames();
+                handle.cancel.cancel();
+                (peer, discarded)
+            })
+            .collect()
     }
 
     /// Accounts for `handle`, which [`Mesh::update_peers`] removes from the
@@ -645,8 +664,9 @@ impl MeshInner {
     /// writer holds for a later connection go with it
     /// ([`PeerHandle::discarded_frames`]). They are added to
     /// `sundog_backlog_dropped_total{peer}`, and the peer's next handle starts
-    /// dirty ([`removal_owes_repair`]). A burst being written to a live link
-    /// is neither: its delivery is not known.
+    /// dirty ([`removal_owes_repair`]). A fresh burst being written to a live
+    /// link is neither: its delivery is not known. Held frames count until
+    /// their resend is flushed.
     fn note_handle_removed(&self, peer: NodeId, handle: &PeerHandle, now: Instant) {
         let discarded = handle.discarded_frames();
         if discarded > 0 {

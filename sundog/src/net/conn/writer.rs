@@ -326,7 +326,8 @@ pub(super) struct WriterState {
     /// How many frames are held for a later connection, shared with the
     /// peer's `PeerHandle`: the length of `held` from the moment a link ends
     /// ([`WriterState::requeue_recent`]) until a flush of `held` succeeds. A
-    /// burst in flight on a live link is not counted.
+    /// fresh burst being written to a live link is not counted; held frames
+    /// count until their resend is flushed.
     held_frames: Arc<AtomicUsize>,
     pub(super) recent: RecentTail,
     /// Whether the current connection carried a frame.
@@ -608,11 +609,11 @@ pub(in crate::net) struct PeerTarget {
 /// that, for the count a departing peer's handle takes. The peer is marked
 /// dirty once the redial succeeds, when a connection that carried frames
 /// ended or frames were held, so the next anti-entropy round targets it. That
-/// repairs `Replicated` and owner-to-owner loss. A mark the spacing defers is set on the connection
-/// itself when the spacing ends, however long that connection lives. A
-/// `Distributed` non-owner's forwarded write has no other copy, and a
-/// partition that never delivers a FIN can still lose it. Dials are at least
-/// [`RECONNECT_BACKOFF`] apart, and the dirty marks at least
+/// repairs `Replicated` and owner-to-owner loss. A mark the spacing defers is
+/// set on the connection itself when the spacing ends, however long that
+/// connection lives. A `Distributed` non-owner's forwarded write has no other
+/// copy, and a partition that never delivers a FIN can still lose it. Dials are
+/// at least [`RECONNECT_BACKOFF`] apart, and the dirty marks at least
 /// `DIRTY_MARK_SPACING`. Two connections per pair of peers is normal.
 pub(in crate::net) async fn run_peer_writer(
     target: PeerTarget,

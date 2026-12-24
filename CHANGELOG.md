@@ -48,7 +48,9 @@ All notable changes to this project are documented in this file. Format follows
   writer before it counted the writer's outbox, and a stopped writer empties
   it. The count is taken first. The frames the peer's writer holds for a
   redial, a burst whose send failed and the last second's writes to a closed
-  link, are counted too and mark the peer for repair.
+  link, are counted too and mark the peer for repair. The peer may have
+  received those last writes, so a departure under write load can move the
+  counter with nothing lost.
 
 ## [0.6.15] – 2026-12-23
 

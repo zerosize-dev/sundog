@@ -4,8 +4,11 @@
 //! module is private to `net`, so a cross-module test gets its
 //! own minimal fixture here instead of duplicating `net`'s.
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::mpsc::{Sender, channel};
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures::StreamExt as _;
@@ -47,6 +50,54 @@ pub(crate) fn peer_at(node: NodeId, addr: SocketAddr) -> Peer {
         incarnation: 1,
         protocol: wire::PROTOCOL_VERSION,
     }
+}
+
+/// Stops tokio's clock until [`FrozenClock::thaw`], for a step over real
+/// sockets whose outcome depends on how long it takes by
+/// [`tokio::time::Instant`]. No tokio timer fires until the thaw, so every
+/// wait under it is bounded with [`within_wall`]. It needs the current-thread
+/// runtime.
+pub(crate) struct FrozenClock {
+    release: Sender<()>,
+    held: tokio::task::JoinHandle<()>,
+}
+
+impl FrozenClock {
+    /// Pauses the clock and keeps a blocking task running, which stops the
+    /// paused clock from advancing to the next timer.
+    pub(crate) fn freeze() -> Self {
+        tokio::time::pause();
+        let (release, released) = channel::<()>();
+        // Ends once `release` drops, with the guard or in `thaw`.
+        let held = tokio::task::spawn_blocking(move || {
+            let _ = released.recv();
+        });
+        Self { release, held }
+    }
+
+    /// Ends the blocking task and resumes the clock.
+    pub(crate) async fn thaw(self) {
+        drop(self.release);
+        self.held.await.expect("the blocking task does not panic");
+        tokio::time::resume();
+    }
+}
+
+/// `fut`'s output, or `None` once `limit` of wall-clock time has passed. It
+/// uses no tokio timer, so it bounds a wait while the clock is frozen.
+pub(crate) async fn within_wall<T>(limit: Duration, fut: impl Future<Output = T>) -> Option<T> {
+    let (done, waiting) = channel::<()>();
+    // Returns at `limit`, or as soon as `done` drops with this call.
+    let expired = tokio::task::spawn_blocking(move || {
+        let _ = waiting.recv_timeout(limit);
+    });
+    let out = tokio::select! {
+        biased;
+        out = fut => Some(out),
+        _ = expired => None,
+    };
+    drop(done);
+    out
 }
 
 /// A [`RequestHandler`] that serves an `StBuckets` pull deterministically:
@@ -198,6 +249,52 @@ impl RequestHandler for BucketPullHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn frozen_clock_holds_time_still_until_the_thaw() {
+        let clock = FrozenClock::freeze();
+        let started = tokio::time::Instant::now();
+        let sleeper = tokio::spawn(tokio::time::sleep(Duration::from_millis(10)));
+        let wall = std::time::Instant::now();
+
+        // A wait that starts no blocking task of its own, so only the guard
+        // keeps the paused clock from jumping to the sleeper's timer.
+        let (wake, woken) = tokio::sync::oneshot::channel::<()>();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            let _ = wake.send(());
+        });
+        woken.await.expect("the thread wakes the test");
+
+        assert!(wall.elapsed() >= Duration::from_millis(50));
+        assert_eq!(tokio::time::Instant::now(), started);
+        assert!(!sleeper.is_finished(), "no timer fires under the freeze");
+        clock.thaw().await;
+        within_wall(Duration::from_secs(10), sleeper)
+            .await
+            .expect("the sleep fires after the thaw")
+            .expect("the sleeper does not panic");
+    }
+
+    #[tokio::test]
+    async fn within_wall_answers_the_output_or_none_at_the_limit_under_a_frozen_clock() {
+        let clock = FrozenClock::freeze();
+
+        let done = within_wall(Duration::from_secs(10), async {
+            tokio::task::yield_now().await;
+            7
+        })
+        .await;
+        assert_eq!(done, Some(7));
+
+        let wall = std::time::Instant::now();
+        let never = within_wall(Duration::from_millis(100), std::future::pending::<()>()).await;
+        let waited = wall.elapsed();
+        assert_eq!(never, None);
+        assert!(waited >= Duration::from_millis(100), "{waited:?}");
+        assert!(waited < Duration::from_secs(5), "{waited:?}");
+        clock.thaw().await;
+    }
 
     #[tokio::test]
     async fn bucket_pull_handler_replays_its_chunks_then_stalls_when_asked() {
