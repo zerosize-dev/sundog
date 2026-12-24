@@ -8,6 +8,7 @@ use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
 use tracing_subscriber::layer::SubscriberExt as _;
 
 use super::*;
+use crate::verdict::CopyRead;
 
 /// A `Mode::Replicated` shard over a fresh tier, holding `1 => "one"` and
 /// `2 => "two"` with exactly one of them spilled, and the spilled one.
@@ -598,5 +599,235 @@ async fn records_for_fetch_takes_a_second_look_at_a_key_its_first_read_failed() 
     let (records, unreadable) = ShardOps::records_for_fetch(&shard, vec![key_bytes.clone()]).await;
     assert_eq!(records, Vec::<WireRecord>::new());
     assert_eq!(unreadable, [key_bytes]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Cache hits and misses counted since the last call: a snapshot drains
+/// them.
+fn hits_and_misses(snapshotter: &Snapshotter) -> (u64, u64) {
+    let (mut hits, mut misses) = (0, 0);
+    for (key, _, _, value) in snapshotter.snapshot().into_vec() {
+        match (key.key().name(), value) {
+            ("sundog_cache_hits_total", DebugValue::Counter(n)) => hits += n,
+            ("sundog_cache_misses_total", DebugValue::Counter(n)) => misses += n,
+            _ => {}
+        }
+    }
+    (hits, misses)
+}
+
+#[tokio::test]
+async fn get_for_fetch_reads_resident_absent_and_spilled_keys_as_get_does() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let (shard, key, value, dir) = replicated_with_one_spilled("fetch-states").await;
+    let resident = if key == 1 { 2 } else { 1 };
+    let resident_value = shard.get_sync(&resident).expect("resident");
+    hits_and_misses(&snapshotter);
+
+    assert_eq!(
+        shard.get_for_fetch(&resident).await,
+        CopyRead::Value(resident_value)
+    );
+    assert_eq!(hits_and_misses(&snapshotter), (1, 0));
+    assert_eq!(shard.get_for_fetch(&9).await, CopyRead::Nothing);
+    assert_eq!(hits_and_misses(&snapshotter), (0, 1));
+    assert_eq!(
+        shard.get_for_fetch(&key).await,
+        CopyRead::Value(value.clone())
+    );
+    assert_eq!(hits_and_misses(&snapshotter), (1, 0));
+    assert_eq!(
+        shard.get_sync(&key),
+        Some(value),
+        "promoted, as a get promotes"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn get_for_fetch_takes_a_second_look_where_get_takes_one() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let (shard, key, value, dir) = replicated_with_one_spilled("fetch-twice").await;
+    let tier = Arc::clone(shard.engine.spill().expect("a tier"));
+    let _ = snapshotter.snapshot();
+
+    tier.fail_next_reads(1);
+    assert_eq!(shard.get(&key).await, None);
+    assert_eq!(reads(&snapshotter), counts(&[("io_error", 1)]));
+
+    tier.fail_next_reads(1);
+    assert_eq!(shard.get_for_fetch(&key).await, CopyRead::Value(value));
+    assert_eq!(reads(&snapshotter), counts(&[("io_error", 1), ("hit", 1)]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn get_for_fetch_reports_a_key_it_keeps_failing_to_read_and_keeps_the_entry() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let (shard, key, value, dir) = replicated_with_one_spilled("fetch-failing").await;
+    let tier = Arc::clone(shard.engine.spill().expect("a tier"));
+    tier.fail_reads(true);
+    let _ = snapshotter.snapshot();
+
+    assert_eq!(shard.get_for_fetch(&key).await, CopyRead::Unreadable);
+    assert_eq!(hits_and_misses(&snapshotter), (0, 1), "one miss, two looks");
+    assert_eq!(shard.get_for_fetch(&key).await, CopyRead::Unreadable);
+    let _ = snapshotter.snapshot();
+    assert_eq!(shard.get_for_fetch(&key).await, CopyRead::Unreadable);
+    assert_eq!(reads(&snapshotter), counts(&[("io_error", 2)]));
+    assert_eq!(shard.get(&key).await, None, "a get reads it as a miss");
+    assert!(shard.contains_key(&key).await, "the entry is kept");
+
+    tier.fail_reads(false);
+    assert_eq!(shard.get_for_fetch(&key).await, CopyRead::Value(value));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn get_for_fetch_reports_a_damaged_record_to_the_read_that_finds_it() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let (shard, key, value, dir) = replicated_with_one_spilled("fetch-damaged").await;
+    corrupt_on_disk(&dir, &value);
+    let _ = snapshotter.snapshot();
+
+    assert_eq!(shard.get_for_fetch(&key).await, CopyRead::Unreadable);
+    assert_eq!(reads(&snapshotter), counts(&[("corrupt", 1)]));
+    assert!(
+        !shard.contains_key(&key).await,
+        "the first look drops the entry"
+    );
+    assert_eq!(shard.get_for_fetch(&key).await, CopyRead::Nothing);
+    assert_eq!(shard.get(&key).await, None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn get_for_fetch_reads_nothing_for_deleted_expired_and_unwritten_keys_on_a_failing_disk() {
+    let clock = Arc::new(std::sync::atomic::AtomicU64::new(1_000_000));
+    let reader = Arc::clone(&clock);
+    let (shard, dir) = spill_shard_in("fetch-gone", "unreadable", Mode::Replicated, 1);
+    let shard = shard.with_clock(Arc::new(move || {
+        reader.load(std::sync::atomic::Ordering::SeqCst)
+    }));
+    for key in [1, 2] {
+        shard
+            .insert_with_ttl(key, format!("v{key}"), Duration::from_secs(1))
+            .await
+            .expect("insert");
+    }
+    shard.insert(3, "v3".to_string()).await.expect("insert");
+    assert!(
+        poll_until(POLL_TIMEOUT, || {
+            shard.engine.debug_spill_entries_count() == 2
+        })
+        .await,
+        "two keys spill"
+    );
+    shard.engine.spill().expect("a tier").fail_reads(true);
+    clock.store(1_001_000, std::sync::atomic::Ordering::SeqCst);
+    shard.remove(&3).await.expect("remove");
+
+    for key in [1, 2, 3, 4] {
+        assert_eq!(
+            shard.get_for_fetch(&key).await,
+            CopyRead::Nothing,
+            "key {key}"
+        );
+    }
+    assert!(shard.read_many([1, 2, 3, 4]).await.unreadable.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A shard holding three keys under a cap of one, with the two spilled ones.
+async fn with_two_spilled(label: &str) -> (Shard<u32, String>, [u32; 2], u32, PathBuf) {
+    let (shard, dir) = spill_shard_in(label, "unreadable", Mode::Replicated, 1);
+    for key in [1, 2, 3] {
+        shard
+            .insert(key, format!("the value of {key}"))
+            .await
+            .expect("insert");
+    }
+    assert!(
+        poll_until(POLL_TIMEOUT, || {
+            shard.engine.debug_pending_spill_weight() == 0
+                && [1, 2, 3]
+                    .iter()
+                    .filter(|key| shard.get_sync(key).is_none())
+                    .count()
+                    == 2
+        })
+        .await,
+        "two keys spill"
+    );
+    let spilled: Vec<u32> = [1, 2, 3]
+        .into_iter()
+        .filter(|key| shard.get_sync(key).is_none())
+        .collect();
+    let resident = 6 - spilled[0] - spilled[1];
+    (shard, [spilled[0], spilled[1]], resident, dir)
+}
+
+#[tokio::test]
+async fn read_many_reports_the_damaged_key_among_readable_and_absent_ones() {
+    let (shard, [good, bad], resident, dir) = with_two_spilled("many-damaged").await;
+    corrupt_on_disk(&dir, &format!("the value of {bad}"));
+
+    let read = shard.read_many([resident, good, bad, 9]).await;
+    assert_eq!(read.asked, 4);
+    assert_eq!(read.unreadable, std::collections::HashSet::from([bad]));
+    assert_eq!(
+        read.found,
+        HashMap::from([
+            (resident, format!("the value of {resident}")),
+            (good, format!("the value of {good}")),
+        ])
+    );
+    let again = shard.read_many([resident, good, bad, 9]).await;
+    assert!(again.unreadable.is_empty(), "the damaged entry is dropped");
+    assert_eq!(again.found, read.found);
+    assert_eq!(shard.get_many([resident, good, bad, 9]).await, read.found);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn read_many_takes_a_second_look_where_get_many_takes_one() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let (shard, key, value, dir) = replicated_with_one_spilled("many-twice").await;
+    let resident = if key == 1 { 2 } else { 1 };
+    let resident_value = shard.get_sync(&resident).expect("resident");
+    let tier = Arc::clone(shard.engine.spill().expect("a tier"));
+    let only_resident = HashMap::from([(resident, resident_value.clone())]);
+    let _ = snapshotter.snapshot();
+
+    tier.fail_next_reads(1);
+    assert_eq!(shard.get_many([key, resident]).await, only_resident);
+    assert_eq!(reads(&snapshotter), counts(&[("io_error", 1)]));
+
+    tier.fail_reads(true);
+    let read = shard.read_many([key, resident]).await;
+    assert_eq!(read.found, only_resident);
+    assert_eq!(read.unreadable, std::collections::HashSet::from([key]));
+    assert_eq!(reads(&snapshotter), counts(&[("io_error", 2)]));
+    assert_eq!(shard.get_many([key, resident]).await, only_resident);
+    assert!(shard.contains_key(&key).await, "the entry is kept");
+
+    tier.fail_reads(false);
+    tier.fail_next_reads(1);
+    let read = shard.read_many([key, resident]).await;
+    assert!(read.unreadable.is_empty());
+    assert_eq!(
+        read.found,
+        HashMap::from([(key, value), (resident, resident_value)])
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

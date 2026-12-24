@@ -749,8 +749,18 @@ where
     /// the key. While ownership moves, a hit can be stale:
     /// a node this node's view still lists as an owner may already have
     /// given the part up, and its copy lacks the writes and deletes made
-    /// since. Once the views agree the key reads its current value. On a
-    /// cache that isn't [`Mode::Distributed`] this
+    /// since. Once the views agree the key reads its current value.
+    ///
+    /// An entry spilled to this node's disk that cannot be read, because the
+    /// read fails or the record is damaged or does not decode, never answers
+    /// a fetch: after one more look at it the key's other owners are asked,
+    /// as for a cold miss, and the fetch returns their record or their miss,
+    /// or [`CacheError::FetchUnavailable`] when none of them can answer. A
+    /// damaged or undecodable entry is dropped by the read that finds it, so
+    /// later reads find a key this node does not hold. [`Cache::get`] reads
+    /// an entry it cannot read as a miss.
+    ///
+    /// On a cache that isn't [`Mode::Distributed`] this
     /// is [`Cache::get`] wrapped in `Ok`, counted `outcome="local"`
     /// unconditionally, so callers don't need to branch on mode.
     ///
@@ -768,8 +778,9 @@ where
     /// Returns [`CacheError::Codec`] if `key` fails to encode, and
     /// [`CacheError::FetchUnavailable`] if every owner is unreachable,
     /// times out (`crate::config::ClusterConfig::fetch_timeout` per
-    /// attempt) or declines while this node's own copy is cold, distinct
-    /// from a genuine miss, which returns `Ok(None)`.
+    /// attempt) or declines while this node's own copy cannot answer (cold,
+    /// distrusted or unreadable), distinct from a genuine miss, which
+    /// returns `Ok(None)`.
     /// An owner whose ownership view differs from this node's is retried
     /// with a short jittered backoff before the next owner is tried.
     /// [`Cache::explain`] shows how a fetch of a key decides, without
@@ -797,9 +808,9 @@ where
     /// other key and then fails, so split a very large batch. The result is
     /// not a snapshot: keys are read at different instants. Duplicate keys
     /// are read once. Nothing fetched is stored in the local store. No read
-    /// takes a TTL. A spilled entry this node owns and cannot read from disk
-    /// reads as a miss on this node, as it does for [`Cache::get`]; declining
-    /// such a key applies to what a node answers its peers.
+    /// takes a TTL. A spilled entry this node cannot read from disk is asked
+    /// of the key's other owners, as [`Cache::fetch`] asks them, while
+    /// [`Cache::get_many`] leaves its key out.
     ///
     /// Each owner gets its keys in one request, split at
     /// [`crate::wire::FETCH_MANY_KEYS`] keys and

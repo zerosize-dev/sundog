@@ -17,6 +17,7 @@ use crate::net::FetchOutcome;
 use crate::node::NodeId;
 use crate::ownership::OwnershipView;
 use crate::store::{PartId, ReadThroughRoute, ShardOps, encode_key, now_ms};
+use crate::verdict::CopyRead;
 use crate::wire::WireRecord;
 use crate::{explain, verdict};
 
@@ -216,7 +217,13 @@ where
     ) -> Result<OwnerAnswer<V>, CacheError> {
         let part = PartId::of_key(key_bytes);
         let self_node = self.cluster.node_id();
-        if let Some(value) = self.local_answer(key, &view, part).await {
+        // Set by a read of this node's copy that cannot read the key, and
+        // kept for this fetch's later reads of it.
+        let mut unreadable = false;
+        if let Some(value) = self
+            .local_answer(key, key_bytes, &view, part, &mut unreadable)
+            .await
+        {
             span.record("owner", tracing::field::display(self_node));
             return Ok(OwnerAnswer::Local(value));
         }
@@ -254,7 +261,10 @@ where
                         && fresh.view_hash() != view.view_hash()
                     {
                         view = fresh;
-                        if let Some(value) = self.local_answer(key, &view, part).await {
+                        if let Some(value) = self
+                            .local_answer(key, key_bytes, &view, part, &mut unreadable)
+                            .await
+                        {
                             span.record("owner", tracing::field::display(self_node));
                             return Ok(OwnerAnswer::Local(value));
                         }
@@ -284,23 +294,34 @@ where
 
     /// This node's own answer to a fetch of `key` in `part` under `view`:
     /// `Some` with the value, or with `None` for a warm miss, when this
-    /// node's copy answers, by [`verdict::local_verdict`]; `None` when only
+    /// node's copy answers, by [`verdict::copy_answers`]; `None` when only
     /// another owner's copy does. A distrusted part (warm-reloaded or
     /// regained, not yet checked against a live co-owner) can hold a record
     /// a co-owner deleted while this node was down or not an owner, and a
     /// cold part's miss says nothing while its previous owner can still
     /// hold the record through the disown grace. The part's marks are read
     /// before the record, so a pull landing during the read cannot clear a
-    /// cold mark the decision then trusts.
-    async fn local_answer(&self, key: &K, view: &OwnershipView, part: PartId) -> Option<Option<V>> {
+    /// cold mark the decision then trusts. An entry spilled here that cannot
+    /// be read never answers: it sets `unreadable`, and a later read of the
+    /// fetch that finds nothing is judged by [`verdict::after_unreadable`].
+    async fn local_answer(
+        &self,
+        key: &K,
+        key_bytes: &bytes::Bytes,
+        view: &OwnershipView,
+        part: PartId,
+        unreadable: &mut bool,
+    ) -> Option<Option<V>> {
         let residency = self.shard.residency_of(view, part);
         if !verdict::reads_local(&residency) {
             return None;
         }
-        let value = self.shard.get(key).await;
-        verdict::local_verdict(&residency, value.is_some())
-            .answers()
-            .then_some(value)
+        let mut read = self.shard.get_for_fetch(key).await;
+        if *unreadable {
+            read = verdict::after_unreadable(read, &self.shard.local_record(key_bytes).1);
+        }
+        *unreadable |= matches!(read, CopyRead::Unreadable);
+        verdict::copy_answers(&residency, &read).then(|| read.into_value())
     }
 
     /// `owner`'s answer to the fetch [`Cache::fetch`] sends it for

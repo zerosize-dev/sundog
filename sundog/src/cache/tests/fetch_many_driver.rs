@@ -17,7 +17,7 @@ const NAME: &str = "fetch-many-driver";
 
 /// What a scripted owner says of one key.
 #[derive(Clone, Copy)]
-enum Say {
+pub(super) enum Say {
     Value(&'static str),
     Tombstone,
     Miss,
@@ -25,7 +25,7 @@ enum Say {
     Decline,
 }
 
-fn node(n: u64) -> NodeId {
+pub(super) fn node(n: u64) -> NodeId {
     NodeId::from(n)
 }
 
@@ -67,7 +67,7 @@ fn reply(owner: NodeId, keys: &[u32], answered: usize, say: impl Fn(u32) -> Say)
 }
 
 /// A batch reply covering all of `keys`.
-fn all(owner: NodeId, keys: &[u32], say: impl Fn(u32) -> Say) -> OwnerReply {
+pub(super) fn all(owner: NodeId, keys: &[u32], say: impl Fn(u32) -> Say) -> OwnerReply {
     reply(owner, keys, keys.len(), say)
 }
 
@@ -79,7 +79,7 @@ fn silent() -> OwnerReply {
 }
 
 /// A view over this node and the nodes of `ids`, `owners` per part.
-fn view_of(me: NodeId, ids: &[u64], owners: u8) -> Arc<OwnershipView> {
+pub(super) fn view_of(me: NodeId, ids: &[u64], owners: u8) -> Arc<OwnershipView> {
     let mut members = vec![me];
     members.extend(ids.iter().copied().map(node));
     Arc::new(OwnershipView::compute(
@@ -100,11 +100,11 @@ fn keys_owned(view: &OwnershipView, owners: &[NodeId], n: usize) -> Vec<u32> {
     keys
 }
 
-struct Rig {
-    cluster: Cluster,
-    cache: Cache<u32, String>,
-    residency: Arc<crate::ownership::ResidencySet>,
-    views: watch::Sender<Arc<OwnershipView>>,
+pub(super) struct Rig {
+    pub(super) cluster: Cluster,
+    pub(super) cache: Cache<u32, String>,
+    pub(super) residency: Arc<crate::ownership::ResidencySet>,
+    pub(super) views: watch::Sender<Arc<OwnershipView>>,
 }
 
 /// A solo node whose cache decides under a view over itself and `others`.
@@ -131,12 +131,12 @@ async fn rig(others: &[u64], owners: u8) -> (Rig, Arc<OwnershipView>) {
 }
 
 /// Every request made, in order: the owner and the keys.
-type Calls = Vec<(NodeId, Vec<u32>)>;
+pub(super) type Calls = Vec<(NodeId, Vec<u32>)>;
 
 impl Rig {
     /// Runs the batch read of `keys` with each request answered by `script`,
     /// given the owner, the keys and the number of requests before it.
-    async fn run(
+    pub(super) async fn run(
         &self,
         keys: impl IntoIterator<Item = u32>,
         script: impl Fn(NodeId, &[u32], usize) -> OwnerReply + Send + Sync,
@@ -162,25 +162,25 @@ impl Rig {
         (got, calls.into_inner().expect("lock"))
     }
 
-    async fn down(self) {
+    pub(super) async fn down(self) {
         tokio::time::resume();
         self.cluster.shutdown().await;
     }
 }
 
-fn values(pairs: &[(u32, &str)]) -> HashMap<u32, String> {
+pub(super) fn values(pairs: &[(u32, &str)]) -> HashMap<u32, String> {
     pairs
         .iter()
         .map(|&(key, value)| (key, value.to_string()))
         .collect()
 }
 
-fn unavailable(got: &Result<HashMap<u32, String>, CacheError>) -> bool {
+pub(super) fn unavailable(got: &Result<HashMap<u32, String>, CacheError>) -> bool {
     matches!(got, Err(CacheError::FetchUnavailable { cache }) if cache == NAME)
 }
 
 /// The keys of `calls` asked of `owner`, one list per request.
-fn asked_of(calls: &Calls, owner: NodeId) -> Vec<Vec<u32>> {
+pub(super) fn asked_of(calls: &Calls, owner: NodeId) -> Vec<Vec<u32>> {
     calls
         .iter()
         .filter(|(to, _)| *to == owner)
@@ -192,7 +192,7 @@ fn asked_of(calls: &Calls, owner: NodeId) -> Vec<Vec<u32>> {
         .collect()
 }
 
-fn sorted(mut keys: Vec<u32>) -> Vec<u32> {
+pub(super) fn sorted(mut keys: Vec<u32>) -> Vec<u32> {
     keys.sort_unstable();
     keys
 }

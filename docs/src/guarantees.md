@@ -467,13 +467,19 @@ key has no value, and a single key that no reachable owner can vouch for makes
 the whole call `CacheError::FetchUnavailable`. It is not a snapshot: its keys are read at
 different instants, so a write made during the call shows in some keys and not
 others. `get_many` is `get` for many keys and, on one node, is no snapshot
-either. A spilled entry this node owns and cannot read from disk reads as a
-miss on this node, for `fetch_many` as for `get`; declining such a key applies
-to what a node answers its peers.
+either.
 
-A read never returns a miss for a key a live owner holds. It can return a
-stale value, an older one or a key's value from before its delete, while
-the nodes' views of who owns the key disagree: a node that gave the key's
+An entry spilled to a node's disk that the node cannot read never answers a
+fetch. `fetch` and `fetch_many` on that node ask the key's other owners, as
+for a cold part, and end in `CacheError::FetchUnavailable` when none of them
+can answer; the node declines a peer's fetch of it. `get` and `get_many` have
+no error to return and read such an entry as a miss. A damaged record is
+dropped by the read that finds it, after which the node holds nothing for the
+key until anti-entropy brings it back.
+
+Outside that window a read never returns a miss for a key a live owner holds.
+It can return a stale value, an older one or a key's value from before its
+delete, while the nodes' views of who owns the key disagree: a node that gave the key's
 part up keeps its copy through the disown grace, and a reader whose view
 has not caught up still asks it. Writes and deletes made meanwhile reach
 only the new owners, so that copy lacks them. Nothing stale is written

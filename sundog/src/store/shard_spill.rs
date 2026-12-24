@@ -24,6 +24,8 @@ use super::{Mode, PartId, SmolStr, SpillRead, encode_key, engine, now_ms, spill}
 use crate::hlc::Hlc;
 #[cfg(feature = "spill")]
 use crate::ownership::OwnershipTracker;
+#[cfg(feature = "spill")]
+use crate::verdict::{self, CopyRead};
 
 #[cfg(doc)]
 use super::ShardOps;
@@ -58,8 +60,11 @@ pub(super) enum SpilledRead<V> {
     Read(Hlc, V, Bytes),
     /// The key is resident in RAM, so a RAM read answers it.
     Resident,
-    /// No live entry, or one the read could not serve.
+    /// No live entry.
     Absent,
+    /// A live spilled entry whose read yields no value: the read failed, the
+    /// record is unusable, or it rotated out on every round.
+    Unreadable,
 }
 
 /// Why [`Shard::get_spilled_or_resident`] found nothing to read off disk.
@@ -295,24 +300,55 @@ where
         self.inbound_held.load(Ordering::Acquire)
     }
 
+    /// [`Shard::look_spilled`] as a read with no third outcome: `None` for
+    /// a resident or absent entry and for one that cannot be read.
+    #[cfg(feature = "spill")]
+    pub(super) async fn get_spilled(&self, key: &K) -> Option<V> {
+        let key_bytes = encode_key(key).ok()?;
+        let hash = engine::hash_key_bytes(key_bytes.as_ref());
+        self.look_spilled(key, key_bytes.as_ref(), hash)
+            .await
+            .into_value()
+    }
+
+    /// [`Shard::look_spilled`] for a fetch: a key the first look cannot read
+    /// gets one more, and stays [`CopyRead::Unreadable`] unless that look
+    /// reads it or finds it deleted or lapsed since, by
+    /// [`verdict::after_unreadable`].
+    #[cfg(feature = "spill")]
+    pub(super) async fn fetch_spilled(&self, key: &K) -> CopyRead<V> {
+        let Ok(key_bytes) = encode_key(key) else {
+            return CopyRead::Nothing;
+        };
+        let key_bytes = key_bytes.as_ref();
+        let hash = engine::hash_key_bytes(key_bytes);
+        match self.look_spilled(key, key_bytes, hash).await {
+            CopyRead::Unreadable => {
+                let again = self.look_spilled(key, key_bytes, hash).await;
+                verdict::after_unreadable(again, &self.local_record(key_bytes).1)
+            }
+            read => read,
+        }
+    }
+
     /// After a RAM miss, checks whether `key` is currently spilled and, if
     /// so, reads its bytes back off disk and promotes it to residency.
-    /// Returns `None` for a resident or absent entry, a stale generation
-    /// where the region rotated out from under the pointer, a checksum
-    /// mismatch, or a postcard decode failure. Each of the latter three
-    /// counts `sundog_spill_reads_total{cache,outcome}` accordingly. A hit
-    /// counts `outcome = "hit"` and, iff it flips the entry back to
-    /// residency, `sundog_spill_promotions_total{cache}`. The promotion
-    /// evicts colder entries to make room within `max_capacity` first, and
-    /// never deletes one the spill tier refuses, in any mode: a refused
-    /// victim stays resident, so a full flush queue leaves the promotion
-    /// without room. The promotion does not happen without room: a
-    /// tombstone or a newer write racing the disk read, a tier that refuses
-    /// every victim, or an entry heavier than the whole cap leaves the
-    /// entry on disk, and the read still answers its value (see
-    /// [`engine::Engine::promote_locked`]). No lock or permit is ever held
-    /// across more than one `.await` point at a time, and no stripe lock is
-    /// ever held across the disk read.
+    /// Returns [`CopyRead::Nothing`] for a resident or absent entry, and
+    /// [`CopyRead::Unreadable`] for a stale generation where the region
+    /// rotated out from under the pointer on every round, a checksum
+    /// mismatch, a postcard decode failure or an I/O error. Each read counts
+    /// `sundog_spill_reads_total{cache,outcome}` accordingly. A hit counts
+    /// `outcome = "hit"` and, iff it flips the entry back to residency,
+    /// `sundog_spill_promotions_total{cache}`. The promotion evicts colder
+    /// entries to make room within `max_capacity` first, and never deletes
+    /// one the spill tier refuses, in any mode: a refused victim stays
+    /// resident, so a full flush queue leaves the promotion without room.
+    /// The promotion does not happen without room: a tombstone or a newer
+    /// write racing the disk read, a tier that refuses every victim, or an
+    /// entry heavier than the whole cap leaves the entry on disk, and the
+    /// read still answers its value (see [`engine::Engine::promote_locked`]).
+    /// No lock or permit is ever held across more than one `.await` point at
+    /// a time, and no stripe lock is ever held across the disk read.
     ///
     /// A key that was promoted or overwritten since the RAM miss is resident
     /// by the time this looks, and a read that finds its record rotated out
@@ -321,24 +357,23 @@ where
     /// most [`SPILL_READ_ROUNDS`] rounds, so a key present throughout never
     /// reads as a miss.
     #[cfg(feature = "spill")]
-    pub(super) async fn get_spilled(&self, key: &K) -> Option<V> {
-        let key_bytes = encode_key(key).ok()?;
-        let hash = engine::hash_key_bytes(key_bytes.as_ref());
+    async fn look_spilled(&self, key: &K, key_bytes: &[u8], hash: u64) -> CopyRead<V> {
         for _ in 0..SPILL_READ_ROUNDS {
-            match self.read_spilled_outcome(key_bytes.as_ref(), hash).await {
+            match self.read_spilled_outcome(key_bytes, hash).await {
                 SpilledRead::Read(ver, value, encoded) => {
-                    self.promote_read(key_bytes.as_ref(), hash, ver, &value, &encoded);
-                    return Some(value);
+                    self.promote_read(key_bytes, hash, ver, &value, &encoded);
+                    return CopyRead::Value(value);
                 }
                 SpilledRead::Resident => {
                     if let Some(value) = self.read_resident_key(key, self.now_ms()) {
-                        return Some(value);
+                        return CopyRead::Value(value);
                     }
                 }
-                SpilledRead::Absent => return None,
+                SpilledRead::Absent => return CopyRead::Nothing,
+                SpilledRead::Unreadable => return CopyRead::Unreadable,
             }
         }
-        None
+        CopyRead::Nothing
     }
 
     /// Reads a spilled key for a caller that already has `key_bytes` and its
@@ -362,7 +397,7 @@ where
                 Ok((ver, value))
             }
             SpilledRead::Resident => Err(SpilledMiss::Resident),
-            SpilledRead::Absent => Err(SpilledMiss::Absent),
+            SpilledRead::Absent | SpilledRead::Unreadable => Err(SpilledMiss::Absent),
         }
     }
 
@@ -396,14 +431,15 @@ where
     ) -> Option<(Hlc, V, Bytes)> {
         match self.read_spilled_outcome(key_bytes, hash).await {
             SpilledRead::Read(ver, value, encoded) => Some((ver, value, encoded)),
-            SpilledRead::Resident | SpilledRead::Absent => None,
+            SpilledRead::Resident | SpilledRead::Absent | SpilledRead::Unreadable => None,
         }
     }
 
     /// [`Shard::read_spilled_by_bytes`] naming why a key was not read:
     /// [`SpilledRead::Resident`] when the key is now in RAM, so the caller
-    /// reads RAM, and [`SpilledRead::Absent`] otherwise. A read that finds
-    /// its record rotated out looks the key up again, for at most
+    /// reads RAM, [`SpilledRead::Unreadable`] for a live spilled entry whose
+    /// read yields no value, and [`SpilledRead::Absent`] otherwise. A read
+    /// that finds its record rotated out looks the key up again, for at most
     /// [`SPILL_READ_ROUNDS`] rounds, since a rotated record's entry is gone,
     /// resident or spilled somewhere else by then.
     #[cfg(feature = "spill")]
@@ -424,11 +460,11 @@ where
                 LocRead::Read(ver, value, encoded) => {
                     return SpilledRead::Read(ver, value, encoded);
                 }
-                LocRead::Failed => return SpilledRead::Absent,
+                LocRead::Failed => return SpilledRead::Unreadable,
                 LocRead::Rotated => {}
             }
         }
-        SpilledRead::Absent
+        SpilledRead::Unreadable
     }
 
     /// Reads the record at `loc`, the pointer [`Engine::spilled_loc`] gave
@@ -588,6 +624,36 @@ where
         tier.reserve(tier.whole_queue_permits(), Duration::from_secs(5))
             .await
             .expect("the flusher drains its queue")
+    }
+
+    /// Test-only: makes every later disk read of this shard's spill tier
+    /// fail with an I/O error while `fail` holds.
+    ///
+    /// # Panics
+    ///
+    /// Panics without a spill tier.
+    #[cfg(all(feature = "spill", test, not(feature = "sim")))]
+    pub(crate) fn debug_fail_spill_reads(&self, fail: bool) {
+        self.engine
+            .spill()
+            .expect("a spill tier is attached")
+            .fail_reads(fail);
+    }
+
+    /// Test-only: takes every one of this shard's spill read permits, so no
+    /// disk read starts until the returned permit drops.
+    ///
+    /// # Panics
+    ///
+    /// Panics without a spill tier.
+    #[cfg(all(feature = "spill", test, not(feature = "sim")))]
+    pub(crate) async fn debug_hold_spill_reads(&self) -> tokio::sync::OwnedSemaphorePermit {
+        let semaphore = Arc::clone(&self.spill_read.get().expect("a spill tier").semaphore);
+        let permits = u32::try_from(semaphore.available_permits()).expect("a small count");
+        semaphore
+            .acquire_many_owned(permits)
+            .await
+            .expect("the read semaphore is open")
     }
 
     /// Test-only: parks the spill tier's flusher at the top of its loop, so a

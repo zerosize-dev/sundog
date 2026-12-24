@@ -11,6 +11,7 @@ use proptest::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use super::*;
+use crate::verdict::CopyRead;
 
 const T0: u64 = 1_000_000;
 
@@ -120,10 +121,35 @@ async fn read_many_returns_get_manys_map_and_counts_nothing() {
     s.insert(2, "two".into()).await.expect("insert");
     reads(&snapshotter);
 
-    let (found, asked) = s.read_many([1, 1, 2, 9, 9]).await;
-    assert_eq!(asked, 3, "distinct keys");
+    let read = s.read_many([1, 1, 2, 9, 9]).await;
+    assert_eq!(read.asked, 3, "distinct keys");
+    assert!(read.unreadable.is_empty(), "nothing in RAM is unreadable");
     assert_eq!(reads(&snapshotter), (0, 0, 0));
-    assert_eq!(found, s.get_many([1, 1, 2, 9, 9]).await);
+    assert_eq!(read.found, s.get_many([1, 1, 2, 9, 9]).await);
+}
+
+#[tokio::test]
+async fn get_for_fetch_reads_a_value_or_nothing_and_counts_one_of_them() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let s = shard::<u32, String>(1);
+    s.insert(1, "one".into()).await.expect("insert");
+    s.insert(2, "two".into()).await.expect("insert");
+    s.remove(&2).await.expect("remove");
+    reads(&snapshotter);
+
+    assert_eq!(
+        s.get_for_fetch(&1).await,
+        CopyRead::Value("one".to_string())
+    );
+    let (hits, misses, _) = reads(&snapshotter);
+    assert_eq!((hits, misses), (1, 0));
+    for absent in [2, 9] {
+        assert_eq!(s.get_for_fetch(&absent).await, CopyRead::Nothing);
+        let (hits, misses, _) = reads(&snapshotter);
+        assert_eq!((hits, misses), (0, 1), "key {absent}");
+    }
 }
 
 #[test]

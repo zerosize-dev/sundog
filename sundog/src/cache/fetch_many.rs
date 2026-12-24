@@ -24,7 +24,7 @@ use crate::net::{FetchManyAnswer, FetchManyOutcome, FetchOutcome};
 use crate::node::NodeId;
 use crate::ownership::OwnershipView;
 use crate::store::{GET_MANY_YIELD_KEYS, PartId, ShardOps, encode_key, hash_key_bytes, now_ms};
-use crate::verdict;
+use crate::verdict::{self, CopyRead};
 use crate::wire::{self, Msg, WireRecord};
 
 /// How many keys the local step reads between two readings of their parts'
@@ -512,6 +512,9 @@ struct Entry<K, V> {
     /// Whether the key was queued for an owner in any round: what its
     /// duration sample hangs on.
     queued: bool,
+    /// Whether a read of this node's copy could not read the key, kept for
+    /// the batch's later reads of it.
+    unreadable: bool,
     /// How the key ended, and when.
     end: Option<(Outcome, Instant)>,
     value: Option<V>,
@@ -602,6 +605,7 @@ where
                 key,
                 route: Route::default(),
                 queued: false,
+                unreadable: false,
                 end: None,
                 value: None,
             });
@@ -739,8 +743,11 @@ where
     }
 
     /// Reads from this node's copy what it can answer of `pending`, in chunks
-    /// of [`LOCAL_CHUNK`] keys, by [`verdict::local_verdict`] with each
-    /// chunk's residency read before its records. A chunk during whose read
+    /// of [`LOCAL_CHUNK`] keys, by [`verdict::copy_answers`] with each
+    /// chunk's residency read before its records. An entry spilled here that
+    /// cannot be read never answers: it is marked, and what the read that
+    /// reports it and every later read of the batch find for it is judged by
+    /// [`verdict::after_unreadable`]. A chunk during whose read
     /// the view moved is planned again under the fresh view, left in `view`,
     /// and only the read that stands counts its keys' hits and misses. The
     /// call yields to the runtime before a chunk once the keys read since
@@ -749,7 +756,7 @@ where
     async fn local_step(
         &self,
         view: &mut Arc<OwnershipView>,
-        entries: &[Entry<K, V>],
+        entries: &mut [Entry<K, V>],
         pending: Vec<usize>,
     ) -> (Vec<LocalAnswer<V>>, Vec<usize>) {
         let mut answers = Vec::new();
@@ -781,7 +788,14 @@ where
                 let (mut hits, asked) = if local.is_empty() {
                     (HashMap::new(), 0)
                 } else {
-                    self.shard.read_many(local).await
+                    let read = self.shard.read_many(local).await;
+                    // Marked before the view check: a read that drops a
+                    // damaged entry leaves a repeat of it nothing to find.
+                    for &index in chunk {
+                        let entry = &mut entries[index];
+                        entry.unreadable |= read.unreadable.contains(&entry.key);
+                    }
+                    (read.found, read.asked)
                 };
                 if let Some(fresh) = self.shard.ownership_view()
                     && fresh.view_hash() != view.view_hash()
@@ -793,11 +807,22 @@ where
                     .count_batch_reads(hits.len() as u64, (asked - hits.len()) as u64);
                 let read_at = Instant::now();
                 for (&index, residency) in chunk.iter().zip(&residencies) {
-                    let value = hits.remove(&entries[index].key);
-                    if verdict::reads_local(residency)
-                        && verdict::local_verdict(residency, value.is_some()).answers()
-                    {
-                        answers.push((index, value, read_at));
+                    if !verdict::reads_local(residency) {
+                        remote.push(index);
+                        continue;
+                    }
+                    let entry = &entries[index];
+                    let mut read = hits
+                        .remove(&entry.key)
+                        .map_or(CopyRead::Nothing, CopyRead::Value);
+                    if entry.unreadable {
+                        read = verdict::after_unreadable(
+                            read,
+                            &self.shard.local_record(&entry.bytes).1,
+                        );
+                    }
+                    if verdict::copy_answers(residency, &read) {
+                        answers.push((index, read.into_value(), read_at));
                     } else {
                         remote.push(index);
                     }

@@ -287,8 +287,14 @@ connection then live.
 `CacheError::FetchUnavailable`: no owner of a key answered within
 `fetch_timeout`, or every owner that answered still had the key's part
 cold. A `fetch_many` counts one error for each key no owner could answer, and
-the one call fails. A short burst right after a join or a leave is the second case. Check whether owners are overloaded or unreachable, and
-whether a node's `sundog_owned_parts` dropped to 0 after a restart.
+the one call fails. A short burst right after a join or a leave is the second
+case. An owner that holds a key on disk and cannot read it is a third: it asks
+the key's other owners and declines its peers, so the error reaches callers
+when no other owner can answer. `sundog_spill_reads_total{outcome="io_error"}`
+or `{outcome="corrupt"}` rising names that node, whose disk is the thing to
+check; `Cache::explain` reads no value off disk and does not show it. Check
+whether owners are overloaded or unreachable, and whether a node's
+`sundog_owned_parts` dropped to 0 after a restart.
 `sundog_stale_view_total` rising briefly during a membership change is
 normal; rising steadily means gossip is not converging. An owner whose cache
 is closed or not yet open answers a part-scoped round the same way a node with

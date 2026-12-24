@@ -12,6 +12,8 @@ mod fan_out_stall;
 mod fetch_many_cluster;
 mod fetch_many_driver;
 mod fetch_many_pure;
+#[cfg(feature = "spill")]
+mod fetch_unreadable;
 mod forwarding;
 mod forwarding_skew;
 mod get_many;
@@ -252,16 +254,6 @@ fn cache_publishing_views(
     Arc<crate::ownership::ResidencySet>,
     watch::Sender<Arc<crate::ownership::OwnershipView>>,
 ) {
-    let owners = std::num::NonZeroU8::MIN;
-    let (tracker, tx) = crate::ownership::OwnershipTracker::seed(
-        cluster.node_id(),
-        &[],
-        &std::collections::HashMap::new(),
-        &SmolStr::new(name),
-        owners,
-    );
-    tx.send(Arc::clone(view)).expect("receiver alive");
-    let residency = Arc::new(crate::ownership::ResidencySet::new());
     let shard = Shard::<u32, String>::new(
         SmolStr::new(name),
         Mode::distributed(),
@@ -269,8 +261,31 @@ fn cache_publishing_views(
         u64::MAX,
         None,
         None,
-    )
-    .with_ownership(tracker, Arc::clone(&residency));
+    );
+    cache_over(cluster, shard, view)
+}
+
+/// [`cache_publishing_views`] over `shard`, a `Mode::Distributed` shard of
+/// `cluster`'s node.
+fn cache_over(
+    cluster: &Cluster,
+    shard: Shard<u32, String>,
+    view: &Arc<crate::ownership::OwnershipView>,
+) -> (
+    Cache<u32, String>,
+    Arc<crate::ownership::ResidencySet>,
+    watch::Sender<Arc<crate::ownership::OwnershipView>>,
+) {
+    let (tracker, tx) = crate::ownership::OwnershipTracker::seed(
+        cluster.node_id(),
+        &[],
+        &std::collections::HashMap::new(),
+        &SmolStr::new(shard.name()),
+        std::num::NonZeroU8::MIN,
+    );
+    tx.send(Arc::clone(view)).expect("receiver alive");
+    let residency = Arc::new(crate::ownership::ResidencySet::new());
+    let shard = shard.with_ownership(tracker, Arc::clone(&residency));
     let cache = Cache {
         shard: Arc::new(shard),
         cluster: cluster.clone(),

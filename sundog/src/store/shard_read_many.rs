@@ -9,6 +9,7 @@ use serde::de::DeserializeOwned;
 
 use super::engine::{self, BatchRead};
 use super::{Shard, encode_key};
+use crate::verdict::CopyRead;
 
 /// How many keys a batch read reads from RAM between two yields to the
 /// runtime.
@@ -23,6 +24,17 @@ const GET_MANY_LOCK_RUN: usize = 64;
 /// How many of a batch's spilled keys [`Shard::get_many`] reads at once.
 #[cfg(feature = "spill")]
 const GET_MANY_SPILL_READS: usize = 8;
+
+/// What [`Shard::read_many`] found.
+pub(crate) struct ManyRead<K, V> {
+    /// Every key that has a value here.
+    pub(crate) found: HashMap<K, V>,
+    /// How many distinct keys were asked for.
+    pub(crate) asked: usize,
+    /// The keys spilled here whose values cannot be read: none of them is in
+    /// `found`.
+    pub(crate) unreadable: HashSet<K>,
+}
 
 /// One `(stripe, position)` pair for each of `hashes`, sorted, so the keys of
 /// one stripe are adjacent, stripes ascend and positions ascend within a
@@ -75,7 +87,7 @@ where
     /// `sundog_read_duration_seconds` and does not move the sample stride of
     /// single reads.
     pub async fn get_many(&self, keys: impl IntoIterator<Item = K>) -> HashMap<K, V> {
-        let (found, asked) = self.read_many(keys).await;
+        let ManyRead { found, asked, .. } = self.read_batch(keys, false).await;
         self.count_batch_reads(found.len() as u64, (asked - found.len()) as u64);
         found
     }
@@ -88,12 +100,25 @@ where
         self.misses.increment(misses);
     }
 
-    /// [`Shard::get_many`] without its hit and miss counts: the map, and how
-    /// many distinct keys were asked for.
-    pub(crate) async fn read_many(
+    /// [`Shard::get_many`] for a fetch, without its hit and miss counts: a
+    /// spilled entry that cannot be read is read once more, as
+    /// [`Shard::get_for_fetch`] reads it, and reported in
+    /// [`ManyRead::unreadable`].
+    pub(crate) async fn read_many(&self, keys: impl IntoIterator<Item = K>) -> ManyRead<K, V> {
+        self.read_batch(keys, true).await
+    }
+
+    /// The body of [`Shard::get_many`] and [`Shard::read_many`]. `for_fetch`
+    /// takes the second look at a spilled entry the first cannot read.
+    #[cfg_attr(
+        not(feature = "spill"),
+        allow(unused_variables, reason = "only a spilled entry takes a second look")
+    )]
+    async fn read_batch(
         &self,
         keys: impl IntoIterator<Item = K>,
-    ) -> (HashMap<K, V>, usize) {
+        for_fetch: bool,
+    ) -> ManyRead<K, V> {
         let distinct: HashSet<K> = keys.into_iter().collect();
         let asked = distinct.len();
         let items: Vec<(K, Bytes, u64)> = distinct
@@ -105,7 +130,7 @@ where
             })
             .collect();
         let order = group_by_stripe(items.iter().map(|&(_, _, hash)| hash));
-        let mut values: Vec<Option<V>> = items.iter().map(|_| None).collect();
+        let mut values: Vec<CopyRead<V>> = items.iter().map(|_| CopyRead::Nothing).collect();
         let mut reads = Vec::new();
         #[cfg(feature = "spill")]
         let mut spilled = Vec::new();
@@ -114,7 +139,7 @@ where
             self.read_group(&items, group, &mut reads);
             for (&(_, position), read) in group.iter().zip(reads.drain(..)) {
                 match read {
-                    BatchRead::Resident(value, _) => values[position] = Some(value),
+                    BatchRead::Resident(value, _) => values[position] = CopyRead::Value(value),
                     #[cfg(feature = "spill")]
                     BatchRead::Spilled => spilled.push(position),
                     #[cfg(not(feature = "spill"))]
@@ -134,19 +159,40 @@ where
 
             let mut disk = futures::stream::iter(spilled.into_iter().map(|position| {
                 let key = &items[position].0;
-                async move { (position, self.get_spilled(key).await) }
+                async move {
+                    let read = if for_fetch {
+                        self.fetch_spilled(key).await
+                    } else {
+                        self.get_spilled(key)
+                            .await
+                            .map_or(CopyRead::Nothing, CopyRead::Value)
+                    };
+                    (position, read)
+                }
             }))
             .buffer_unordered(GET_MANY_SPILL_READS);
             while let Some((position, value)) = disk.next().await {
                 values[position] = value;
             }
         }
-        let found: HashMap<K, V> = items
-            .into_iter()
-            .zip(values)
-            .filter_map(|((key, ..), value)| Some((key, value?)))
-            .collect();
-        (found, asked)
+        let mut found = HashMap::new();
+        let mut unreadable = HashSet::new();
+        for ((key, ..), read) in items.into_iter().zip(values) {
+            match read {
+                CopyRead::Value(value) => {
+                    found.insert(key, value);
+                }
+                CopyRead::Unreadable => {
+                    unreadable.insert(key);
+                }
+                CopyRead::Nothing => {}
+            }
+        }
+        ManyRead {
+            found,
+            asked,
+            unreadable,
+        }
     }
 
     /// Reads the keys of `group`, one run of [`lock_runs`], into `reads`

@@ -21,6 +21,7 @@ use crate::error::CacheError;
 use crate::explain::{LocalRecord, Residency};
 use crate::hlc::Hlc;
 use crate::ownership::OwnershipView;
+use crate::verdict::CopyRead;
 
 // Every method here is fully synchronous, with no `.await`, except
 // `Shard::get`/`Shard::get_or_load`'s spilled-key path under `feature =
@@ -278,21 +279,49 @@ where
     /// `sundog_read_duration_seconds{cache,outcome}`, at a stride drawn
     /// uniformly from 128 to 384 reads.
     pub async fn get(&self, key: &K) -> Option<V> {
+        self.read_counted(key, false).await.into_value()
+    }
+
+    /// [`Shard::get`] for a fetch, which can ask another owner: it tells an
+    /// entry that cannot be read ([`CopyRead::Unreadable`]) from a key with
+    /// no live entry, after one more look at it. An unreadable entry counts
+    /// as a miss. Without the `spill` feature nothing is unreadable.
+    pub(crate) async fn get_for_fetch(&self, key: &K) -> CopyRead<V> {
+        self.read_counted(key, true).await
+    }
+
+    /// The body of [`Shard::get`] and [`Shard::get_for_fetch`]: RAM, then
+    /// disk, counted and sampled once. `for_fetch` takes the second look at
+    /// a spilled entry the first cannot read.
+    #[cfg_attr(
+        not(feature = "spill"),
+        allow(unused_variables, reason = "only a spilled entry takes a second look")
+    )]
+    async fn read_counted(&self, key: &K, for_fetch: bool) -> CopyRead<V> {
         let started = read_timing::start_read();
         if let Some(value) = self.read_resident_key(key, self.now_ms()) {
             self.hits.increment(1);
             self.read_durations.record(started, true);
-            return Some(value);
+            return CopyRead::Value(value);
         }
         #[cfg(feature = "spill")]
-        if let Some(value) = self.get_spilled(key).await {
+        let read = if for_fetch {
+            self.fetch_spilled(key).await
+        } else {
+            self.get_spilled(key)
+                .await
+                .map_or(CopyRead::Nothing, CopyRead::Value)
+        };
+        #[cfg(not(feature = "spill"))]
+        let read = CopyRead::Nothing;
+        let hit = matches!(read, CopyRead::Value(_));
+        if hit {
             self.hits.increment(1);
-            self.read_durations.record(started, true);
-            return Some(value);
+        } else {
+            self.misses.increment(1);
         }
-        self.misses.increment(1);
-        self.read_durations.record(started, false);
-        None
+        self.read_durations.record(started, hit);
+        read
     }
 
     /// [`Shard::get`] without an async runtime: same hit and miss counting,

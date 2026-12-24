@@ -30,13 +30,16 @@ All notable changes to this project are documented in this file. Format follows
 
 ### Fixed
 
-- **A peer's fetch of a spilled key the owner cannot read is not a miss.** An
-  owner that holds a key on disk and fails to read it answered `fetch` with a
-  miss. It declines the key, and the next owner is asked. An entry kept after
-  an I/O error is declined on every fetch a peer makes. A damaged or
-  undecodable entry is declined by the fetch that finds it; once it is
+- **A fetch of a spilled key an owner cannot read is not a miss.** An owner
+  that holds a key on disk and fails to read it answered its peers and its own
+  caller with a miss. It declines a peer's fetch, and the next owner is asked;
+  its own `fetch` and `fetch_many` ask the key's other owners and return
+  `CacheError::FetchUnavailable` when none of them can answer. An entry kept
+  after an I/O error is treated this way by every fetch. A damaged or
+  undecodable entry is treated this way by the fetch that finds it; once it is
   dropped, the node answers as for a key it does not hold until a peer
-  supplies it again.
+  supplies it again. `get` and `get_many` have no error to return and read
+  such an entry as a miss.
 - **Frames queued for a peer that leaves are always counted.** When the
   failure detector dropped a peer, `sundog_backlog_dropped_total{peer}`
   sometimes missed the frames still queued for it, and the peer then came

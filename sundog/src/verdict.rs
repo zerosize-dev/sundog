@@ -5,7 +5,9 @@
 //! decide through [`local_verdict`] from one [`Residency`] read before the
 //! record, the cluster's fetch responder decides through
 //! [`fetch_serve_verdict`] from the part's marks read before the record,
-//! and `Cache::explain` reports both.
+//! and `Cache::explain` reports both. `Cache`'s reads for a fetch decide
+//! through [`copy_answers`], which is [`local_verdict`] with the one more
+//! outcome a read of a value has: an entry that cannot be read.
 
 use crate::explain::{
     LocalRead, LocalRecord, OwnerProbe, ProbeAnswer, ReadSource, Reads, Residency, ServeVerdict,
@@ -33,6 +35,55 @@ pub(crate) const fn local_verdict(residency: &Residency, live: bool) -> LocalRea
         LocalRead::ColdMiss
     } else {
         LocalRead::Miss
+    }
+}
+
+/// What a fetch's read of this node's copy of a key found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CopyRead<V> {
+    /// A live value.
+    Value(V),
+    /// No live entry.
+    Nothing,
+    /// A live entry spilled here whose value cannot be read.
+    Unreadable,
+}
+
+impl<V> CopyRead<V> {
+    /// The value, for a read that has no third outcome to report.
+    pub(crate) fn into_value(self) -> Option<V> {
+        match self {
+            Self::Value(value) => Some(value),
+            Self::Nothing | Self::Unreadable => None,
+        }
+    }
+}
+
+/// Whether this node's copy answers a fetch of a key in a part with
+/// `residency` whose read came to `read`: by [`local_verdict`] for a value
+/// and for nothing, and never for an unreadable entry, which only another
+/// owner's copy answers. Pure; unit tested directly.
+pub(crate) const fn copy_answers<V>(residency: &Residency, read: &CopyRead<V>) -> bool {
+    match read {
+        CopyRead::Value(_) => local_verdict(residency, true).answers(),
+        CopyRead::Nothing => local_verdict(residency, false).answers(),
+        CopyRead::Unreadable => false,
+    }
+}
+
+/// What a read of a key makes, after an earlier read of it in the same call
+/// found it unreadable, of `again` and of the `record` the node holds for
+/// the key after that. A value stands. Nothing is a miss only for a key
+/// deleted or lapsed since, and is otherwise still unreadable: a damaged
+/// entry the earlier read dropped leaves no record. Pure; unit tested
+/// directly.
+pub(crate) fn after_unreadable<V>(again: CopyRead<V>, record: &LocalRecord) -> CopyRead<V> {
+    match (again, record) {
+        (CopyRead::Nothing, LocalRecord::Tombstone { .. } | LocalRecord::Lapsed { .. }) => {
+            CopyRead::Nothing
+        }
+        (CopyRead::Nothing, LocalRecord::Absent | LocalRecord::Live { .. }) => CopyRead::Unreadable,
+        (again @ (CopyRead::Value(_) | CopyRead::Unreadable), _) => again,
     }
 }
 
@@ -297,6 +348,77 @@ mod tests {
                     "a part the gate skips never answers locally: {r:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn copy_answers_is_the_local_verdict_and_never_for_an_unreadable_entry() {
+        for r in every_residency() {
+            assert_eq!(
+                copy_answers(&r, &CopyRead::Value(1u8)),
+                local_verdict(&r, true).answers(),
+                "{r:?}"
+            );
+            assert_eq!(
+                copy_answers::<u8>(&r, &CopyRead::Nothing),
+                local_verdict(&r, false).answers(),
+                "{r:?}"
+            );
+            assert!(!copy_answers::<u8>(&r, &CopyRead::Unreadable), "{r:?}");
+        }
+    }
+
+    #[test]
+    fn copy_read_into_value_holds_only_a_value() {
+        assert_eq!(CopyRead::Value(1u8).into_value(), Some(1));
+        assert_eq!(CopyRead::<u8>::Nothing.into_value(), None);
+        assert_eq!(CopyRead::<u8>::Unreadable.into_value(), None);
+    }
+
+    #[test]
+    fn after_unreadable_takes_nothing_as_a_miss_only_for_a_deleted_or_lapsed_key() {
+        use crate::explain::Lapse;
+        let version = crate::hlc::Hlc {
+            wall_ms: 1,
+            logical: 0,
+            node: crate::node::NodeId::from(9u64),
+        };
+        let cases = [
+            (LocalRecord::Absent, CopyRead::Unreadable),
+            (LocalRecord::Tombstone { version }, CopyRead::Nothing),
+            (
+                LocalRecord::Live {
+                    version,
+                    expires_at_ms: None,
+                    spilled: true,
+                },
+                CopyRead::Unreadable,
+            ),
+            (
+                LocalRecord::Lapsed {
+                    version,
+                    expires_at_ms: Some(1),
+                    cause: Lapse::Expired,
+                },
+                CopyRead::Nothing,
+            ),
+        ];
+        for (record, of_nothing) in cases {
+            assert_eq!(
+                after_unreadable::<u8>(CopyRead::Nothing, &record),
+                of_nothing,
+                "{record:?}"
+            );
+            assert_eq!(
+                after_unreadable(CopyRead::Value(1u8), &record),
+                CopyRead::Value(1),
+                "{record:?}"
+            );
+            assert_eq!(
+                after_unreadable::<u8>(CopyRead::Unreadable, &record),
+                CopyRead::Unreadable,
+                "{record:?}"
+            );
         }
     }
 
