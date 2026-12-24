@@ -1325,26 +1325,22 @@ async fn req_done_and_ae_bucket_after_hello_are_not_served_or_forwarded() {
 
 #[cfg(all(unix, not(feature = "sim")))]
 #[tokio::test]
-async fn tune_socket_logs_and_does_not_panic_when_the_socket_is_gone() {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+async fn tune_socket_logs_and_does_not_panic_when_the_socket_refuses_its_options() {
+    use std::os::fd::{FromRawFd, IntoRawFd};
 
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind loopback");
-    let addr = listener.local_addr().expect("listener has a local addr");
-    let stream = TcpStream::connect(addr).await.expect("connect");
+    // A UDP socket takes no TCP option, so `set_nodelay` and the keepalive
+    // timing fail with a real OS error. The fd stays the stream's own: one
+    // closed under a stream is free for another test's socket, which the
+    // call then tunes.
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind loopback");
+    udp.set_nonblocking(true).expect("nonblocking");
+    // SAFETY: `into_raw_fd` gives up the open fd, so the stream is its only
+    // owner and closes it exactly once.
+    let stream = unsafe { std::net::TcpStream::from_raw_fd(udp.into_raw_fd()) };
+    let stream = TcpStream::from_std(stream).expect("registers with the runtime");
 
-    // Close the stream's underlying fd out from under it, so the
-    // subsequent `set_nodelay` fails with a real OS error (EBADF)
-    // instead of the happy path.
-    let fd = stream.as_raw_fd();
-    // SAFETY: `fd` is a valid, open fd owned by `stream`; wrapping and
-    // immediately dropping it closes that fd number exactly once. The
-    // stream is forgotten below so its own `Drop` never double-closes it.
-    drop(unsafe { OwnedFd::from_raw_fd(fd) });
-
+    assert!(stream.set_nodelay(true).is_err(), "the option is refused");
     super::framing::tune_socket(&stream, Some(Duration::from_secs(30))); // must log, not panic
-    std::mem::forget(stream);
 }
 
 #[cfg(not(feature = "sim"))]
