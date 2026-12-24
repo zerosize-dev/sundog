@@ -467,7 +467,9 @@ key has no value, and a single key that no reachable owner can vouch for makes
 the whole call `CacheError::FetchUnavailable`. It is not a snapshot: its keys are read at
 different instants, so a write made during the call shows in some keys and not
 others. `get_many` is `get` for many keys and, on one node, is no snapshot
-either.
+either. A spilled entry this node owns and cannot read from disk reads as a
+miss on this node, for `fetch_many` as for `get`; declining such a key applies
+to what a node answers its peers.
 
 A read never returns a miss for a key a live owner holds. It can return a
 stale value, an older one or a key's value from before its delete, while

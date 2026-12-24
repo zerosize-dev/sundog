@@ -1,14 +1,17 @@
 //! Tests of the batch read's rounds over a scripted transport: no peers, no requests.
 
+use std::future::Future as _;
 use std::sync::Mutex;
+use std::task::{Context, Poll};
 
 use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
 use tokio::time::Instant;
 
 use super::*;
-use crate::cache::fetch_many::{OwnerReply, ReplyBody};
+use crate::cache::fetch_many::{LOCAL_CHUNK, OwnerReply, ReplyBody};
 use crate::net::FetchManyAnswer;
 use crate::ownership::OwnershipView;
+use crate::store::GET_MANY_YIELD_KEYS;
 
 const NAME: &str = "fetch-many-driver";
 
@@ -654,6 +657,9 @@ impl<'de> serde::Deserialize<'de> for MovesView {
 
 #[tokio::test]
 async fn a_view_that_moves_during_the_local_read_plans_the_chunk_again() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
     let cluster = Cluster::builder(NAME)
         .seeds(std::iter::empty())
         .config(loopback_config())
@@ -666,6 +672,9 @@ async fn a_view_that_moves_during_the_local_read_plans_the_chunk_again() {
     let key = (0..10_000u32)
         .find(|&key| !fresh.owns(part_of(key)))
         .expect("b takes a part");
+    // Two keys this node owns under both views, one held and one not.
+    let mut stays = (0..10_000u32).filter(|&key| fresh.owns(part_of(key)));
+    let [kept, absent] = [0; 2].map(|_| stays.next().expect("a keeps a part"));
     let (tracker, views) = crate::ownership::OwnershipTracker::seed(
         me,
         &[],
@@ -684,6 +693,7 @@ async fn a_view_that_moves_during_the_local_read_plans_the_chunk_again() {
     )
     .with_ownership(tracker, Arc::new(crate::ownership::ResidencySet::new()));
     shard.insert(key, MovesView(1)).await.expect("insert");
+    shard.insert(kept, MovesView(2)).await.expect("insert");
     let cache = Cache {
         shard: Arc::new(shard),
         cluster: cluster.clone(),
@@ -706,13 +716,207 @@ async fn a_view_that_moves_during_the_local_read_plans_the_chunk_again() {
         }) as futures::future::BoxFuture<'_, _>
     };
     let got = cache
-        .fetch_many_via([key], &tracing::Span::none(), &ask)
+        .fetch_many_via([key, kept, absent], &tracing::Span::none(), &ask)
         .await
         .expect("b answers");
-    assert!(
-        got.is_empty(),
+    assert_eq!(
+        got,
+        HashMap::from([(kept, MovesView(2))]),
         "the copy read under the old view is dropped"
     );
+    let mut counts = (0, 0);
+    for (metric, _, _, value) in snapshotter.snapshot().into_vec() {
+        match (metric.key().name(), value) {
+            ("sundog_cache_hits_total", DebugValue::Counter(n)) => counts.0 += n,
+            ("sundog_cache_misses_total", DebugValue::Counter(n)) => counts.1 += n,
+            _ => {}
+        }
+    }
+    assert_eq!(
+        counts,
+        (1, 1),
+        "one hit and one miss, from the read that stands"
+    );
+    cluster.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_view_that_hands_a_stale_key_back_answers_it_from_the_local_copy() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let (rig, view) = rig(&[0xb], 1).await;
+    let b = node(0xb);
+    let key = keys_owned(&view, &[b], 1)[0];
+    let alone = view_of(rig.cluster.node_id(), &[], 1);
+    // A write lands here only while this node owns the key's part.
+    rig.views.send(Arc::clone(&alone)).expect("receiver alive");
+    rig.cache
+        .shard
+        .insert(key, "mine".to_string())
+        .await
+        .expect("insert");
+    rig.views.send(Arc::clone(&view)).expect("receiver alive");
+    series(&snapshotter);
+    let (got, calls) = rig
+        .run([key], |owner, asked, _| {
+            rig.views.send(Arc::clone(&alone)).expect("receiver alive");
+            all(owner, asked, |_| Say::Stale)
+        })
+        .await;
+    assert_eq!(got.expect("answered here"), values(&[(key, "mine")]));
+    assert_eq!(calls, vec![(b, vec![key])], "asked once");
+    assert_eq!(
+        series(&snapshotter),
+        HashMap::from([total("local", 1), timed("local", 1)])
+    );
+    rig.down().await;
+}
+
+#[tokio::test]
+async fn a_key_cold_here_with_no_other_owner_is_unavailable_with_no_request() {
+    let (rig, _) = rig(&[], 1).await;
+    rig.residency.mark_cold(&[part_of(1)]);
+    let (got, calls) = rig
+        .run([1], |owner, asked, _| all(owner, asked, |_| Say::Miss))
+        .await;
+    assert!(unavailable(&got), "{got:?}");
+    assert!(calls.is_empty(), "{calls:?}");
+    rig.down().await;
+}
+
+#[tokio::test]
+async fn local_keys_past_one_chunk_are_all_returned() {
+    let (rig, _) = rig(&[], 1).await;
+    let n = u32::try_from(LOCAL_CHUNK * 2 + 1).expect("small");
+    for key in 0..n {
+        rig.cache
+            .shard
+            .insert(key, key.to_string())
+            .await
+            .expect("insert");
+    }
+    let (got, calls) = rig
+        .run(0..n, |owner, asked, _| all(owner, asked, |_| Say::Miss))
+        .await;
+    let expected: HashMap<u32, String> = (0..n).map(|key| (key, key.to_string())).collect();
+    assert_eq!(got.expect("local"), expected);
+    assert!(calls.is_empty(), "{calls:?}");
+    rig.down().await;
+}
+
+#[tokio::test]
+async fn a_distributed_fetch_many_of_local_keys_yields_past_the_batch_threshold() {
+    let (rig, _) = rig(&[], 1).await;
+    let threshold = u32::try_from(GET_MANY_YIELD_KEYS).expect("small");
+    let n = threshold * 3;
+    for key in 0..n {
+        rig.cache
+            .shard
+            .insert(key, key.to_string())
+            .await
+            .expect("insert");
+    }
+    let ask =
+        |_: NodeId, _: Vec<bytes::Bytes>, _: u64| -> futures::future::BoxFuture<'_, OwnerReply> {
+            unreachable!("every key is local")
+        };
+    let span = tracing::Span::none();
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    let mut yields = 0;
+    let got = {
+        let mut small = std::pin::pin!(rig.cache.fetch_many_via(0..threshold, &span, &ask));
+        assert!(
+            matches!(small.as_mut().poll(&mut cx), Poll::Ready(Ok(got)) if got.len() == GET_MANY_YIELD_KEYS),
+            "up to the threshold the batch completes on its first poll"
+        );
+
+        let mut large = std::pin::pin!(rig.cache.fetch_many_via(0..n, &span, &ask));
+        loop {
+            match large.as_mut().poll(&mut cx) {
+                Poll::Ready(got) => break got.expect("local"),
+                Poll::Pending => yields += 1,
+            }
+            assert!(yields < 10, "the batch makes progress between yields");
+        }
+    };
+    assert_eq!(yields, 2);
+    let expected: HashMap<u32, String> = (0..n).map(|key| (key, key.to_string())).collect();
+    assert_eq!(got, expected);
+    rig.down().await;
+}
+
+#[tokio::test]
+async fn a_fetched_live_record_due_for_refresh_asks_for_one_reload_and_a_tombstone_for_none() {
+    let cluster = Cluster::builder(NAME)
+        .seeds(std::iter::empty())
+        .config(loopback_config())
+        .build()
+        .await
+        .expect("node builds");
+    let view = view_of(cluster.node_id(), &[0xb], 1);
+    let (tracker, views) = crate::ownership::OwnershipTracker::seed(
+        cluster.node_id(),
+        &[],
+        &std::collections::HashMap::new(),
+        &SmolStr::new(NAME),
+        NonZeroU8::MIN,
+    );
+    views.send(Arc::clone(&view)).expect("receiver alive");
+    let shard = Shard::<u32, String>::new(
+        SmolStr::new(NAME),
+        Mode::distributed(),
+        cluster.node_id(),
+        u64::MAX,
+        Some(Duration::from_secs(60)),
+        None,
+    )
+    .with_ownership(tracker, Arc::new(crate::ownership::ResidencySet::new()))
+    .with_refresh_ahead(800);
+    let mut requests = shard.take_refresh_requests().expect("refresh-ahead is on");
+    let cache = Cache {
+        shard: Arc::new(shard),
+        cluster: cluster.clone(),
+        cancel: CancellationToken::new(),
+        tasks: TaskTracker::new(),
+    };
+    let keys = keys_owned(&view, &[node(0xb)], 2);
+    let (live, deleted) = (keys[0], keys[1]);
+    // Ten seconds of a minute's lifetime are left: past the refresh point.
+    let expires_at_ms = Some(crate::store::now_ms() + 10_000);
+    let ask = |owner: NodeId, asked: Vec<bytes::Bytes>, _: u64| {
+        let found = asked
+            .iter()
+            .map(|bytes| {
+                let key: u32 = postcard::from_bytes(bytes).expect("u32 decodes");
+                let value = (key == live).then_some("v");
+                WireRecord {
+                    expires_at_ms,
+                    ..record(key, value, owner)
+                }
+            })
+            .collect();
+        let answer = FetchManyAnswer {
+            found,
+            answered: u32::try_from(asked.len()).expect("small"),
+            ..FetchManyAnswer::default()
+        };
+        Box::pin(async move {
+            OwnerReply {
+                sent: 1,
+                body: ReplyBody::Batch(answer),
+            }
+        }) as futures::future::BoxFuture<'_, _>
+    };
+    let got = cache
+        .fetch_many_via([live, deleted], &tracing::Span::none(), &ask)
+        .await
+        .expect("b answers");
+    assert_eq!(got, values(&[(live, "v")]));
+    let asked: Vec<u32> = std::iter::from_fn(|| requests.try_recv().ok())
+        .map(|request| request.key)
+        .collect();
+    assert_eq!(asked, vec![live]);
     cluster.shutdown().await;
 }
 

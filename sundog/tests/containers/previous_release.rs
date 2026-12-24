@@ -309,7 +309,8 @@ async fn batch_reads_interoperate_with_the_previous_release_in_both_directions()
     );
 
     // The keys n2 does not own are owned by the previous release's node and
-    // n3. With n3 gone, only the previous release's node can answer them, in
+    // n3. The read follows the crash directly, while n2's view still names n3
+    // as an owner, so only the previous release's node can answer them, in
     // whichever order n2's view ranks the two.
     let remote: Vec<&str> = keys
         .iter()

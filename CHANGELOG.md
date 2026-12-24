@@ -32,7 +32,11 @@ All notable changes to this project are documented in this file. Format follows
 
 - **A peer's fetch of a spilled key the owner cannot read is not a miss.** An
   owner that holds a key on disk and fails to read it answered `fetch` with a
-  miss. It declines the key, and the next owner is asked.
+  miss. It declines the key, and the next owner is asked. An entry kept after
+  an I/O error is declined on every fetch a peer makes. A damaged or
+  undecodable entry is declined by the fetch that finds it; once it is
+  dropped, the node answers as for a key it does not hold until a peer
+  supplies it again.
 
 ## [0.6.15] – 2026-12-23
 

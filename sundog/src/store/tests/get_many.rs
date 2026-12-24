@@ -110,6 +110,35 @@ async fn get_many_counts_one_hit_or_miss_per_distinct_key_and_times_nothing() {
     assert!(reads(&snapshotter).2 > 0, "single reads are sampled");
 }
 
+#[tokio::test]
+async fn read_many_returns_get_manys_map_and_counts_nothing() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let s = shard::<u32, String>(1);
+    s.insert(1, "one".into()).await.expect("insert");
+    s.insert(2, "two".into()).await.expect("insert");
+    reads(&snapshotter);
+
+    let (found, asked) = s.read_many([1, 1, 2, 9, 9]).await;
+    assert_eq!(asked, 3, "distinct keys");
+    assert_eq!(reads(&snapshotter), (0, 0, 0));
+    assert_eq!(found, s.get_many([1, 1, 2, 9, 9]).await);
+}
+
+#[test]
+fn count_batch_reads_adds_the_given_hits_and_misses() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let s = shard::<u32, String>(1);
+    reads(&snapshotter);
+
+    s.count_batch_reads(5, 2);
+    s.count_batch_reads(1, 0);
+    assert_eq!(reads(&snapshotter), (6, 2, 0));
+}
+
 /// A key whose encoding fails for `0`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
 struct Refuses(u32);

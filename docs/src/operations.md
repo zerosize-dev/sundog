@@ -40,8 +40,8 @@ addresses once it forms, under `cluster formed`.
 
 | Metric | Meaning |
 |---|---|
-| `sundog_cache_hits_total{cache}` | reads answered from this node's copy; a `get_many` counts each distinct key it returns |
-| `sundog_cache_misses_total{cache}` | reads that found no entry on this node, one per `get_or_load` fill, whether its loader or, on a `Distributed` non-owner, an owner supplies the value; a loader run that fails counts one miss per key it was asked for; a `get_many` counts each distinct key it leaves out |
+| `sundog_cache_hits_total{cache}` | reads answered from this node's copy; a `get_many` counts each distinct key it returns; a `fetch_many` counts each key it reads from this node's copy and finds |
+| `sundog_cache_misses_total{cache}` | reads that found no entry on this node, one per `get_or_load` fill, whether its loader or, on a `Distributed` non-owner, an owner supplies the value; a loader run that fails counts one miss per key it was asked for; a `get_many` counts each distinct key it leaves out; a `fetch_many` counts each key it reads from this node's copy and does not find |
 | `sundog_read_duration_seconds{cache, outcome}` | histogram of `get` and `get_sync` durations, `hit` or `miss`, about one read in 256 per thread; batch reads, `get_many` and the local reads of a `fetch_many`, are not sampled |
 | `sundog_cache_entries{cache}` | live entries on this node; a cache's per-cache gauges (this one, `sundog_tombstones`, `sundog_cache_bytes`, `sundog_owned_parts`, `sundog_owned_buckets`) read 0 once the cache closes |
 | `sundog_tombstones{cache}` | tombstones this node holds: its deletes and, in a `Replicated` or `Distributed` cache whose resolver does not merge, its swept expired entries, until they are collected: an expired entry's for `tombstone_ttl` after its expiry, a delete's for `tombstone_ttl` after its stamp and up to `tombstone_max_ttl` while the node defers |
@@ -93,7 +93,7 @@ are per node; see [Two nodes share a node id](#two-nodes-share-a-node-id).
 | `sundog_rebalance_parts_total{cache, direction}` | parts pulled `in`, released `out`, or `served` to another node's pull |
 | `sundog_rebalance_pull_timeouts_total{cache}` | part pulls that ran out `state_transfer_budget`: each view-change pull or retry that times out, and an open-time warm-up that gives up after repeated timeouts and leaves the rest to anti-entropy |
 | `sundog_fetch_total{cache, outcome}` | keys read by `fetch` and `fetch_many`, by outcome: `local`, `remote`, `miss` or `error`. A `fetch_many` counts each distinct key, not the call |
-| `sundog_fetch_duration_seconds{cache, outcome}` | histogram of every `fetch` that asked an owner, under its outcome: `remote`, `miss`, `error`, or `local` after a view change. A `fetch_many` records one sample for each key it queues for an owner, the time from the start of the call to the answer that ends the key |
+| `sundog_fetch_duration_seconds{cache, outcome}` | histogram of every `fetch` that asked an owner, under its outcome: `remote`, `miss`, `error`, or `local` after a view change. A `fetch_many` records one sample for each key it queues for an owner, the time from the start of the call to the moment the key ended: an owner's reply, or this node's own read or decision |
 | `sundog_forwarded_writes_total{cache}` | writes sent on to a part's owners, or passed on because they arrived under another node's view |
 | `sundog_fan_out_lost_writes_total{cache}` | writes whose only copy was a fan-out frame that missed: a forwarded write no owner's outbox took, and a departed write's invalidation an owner missed, because the owners stalled past `fan_out_stall_timeout` or left the mesh |
 | `sundog_stale_view_total{cache}` | anti-entropy rounds a peer declined over a different ownership view, or because it holds no open cache of that name |

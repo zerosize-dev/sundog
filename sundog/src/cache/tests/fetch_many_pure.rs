@@ -10,7 +10,7 @@ use super::*;
 use crate::cache::fetch_many::{
     KeyAnswer, LOCAL_CHUNK, Outcome, ReplyBody, Route, SINGLE_IN_FLIGHT, Transition, ask_batch,
     ask_each, classify_reply, follow_up_cap, group_by_owner, lone_key_frames, next_chunk,
-    record_batch_outcomes, restarts, retries_after, single_answer, transition,
+    record_batch_outcomes, request_budget, restarts, retries_after, single_answer, transition,
 };
 use crate::error::CodecError;
 use crate::net::{FetchManyAnswer, FetchManyOutcome, FetchOutcome};
@@ -491,4 +491,15 @@ fn record_batch_outcomes_counts_every_key_and_times_only_the_timed() {
         ],
         "no series for an outcome no key had"
     );
+}
+
+#[test]
+fn request_budget_is_half_the_fetch_timeout() {
+    use std::time::Duration;
+    assert_eq!(
+        request_budget(Duration::from_millis(750)),
+        Duration::from_millis(375)
+    );
+    assert_eq!(request_budget(Duration::ZERO), Duration::ZERO);
+    assert_eq!(request_budget(Duration::MAX), Duration::MAX / 2);
 }

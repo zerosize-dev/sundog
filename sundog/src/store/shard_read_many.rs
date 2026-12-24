@@ -10,9 +10,9 @@ use serde::de::DeserializeOwned;
 use super::engine::{self, BatchRead};
 use super::{Shard, encode_key};
 
-/// How many keys [`Shard::get_many`] reads from RAM between two yields to the
+/// How many keys a batch read reads from RAM between two yields to the
 /// runtime.
-const GET_MANY_YIELD_KEYS: usize = 1024;
+pub(crate) const GET_MANY_YIELD_KEYS: usize = 1024;
 
 /// How many keys [`Shard::get_many`] reads under one hold of a stripe's lock.
 /// Each value is decoded under the lock and a waiting writer holds off the
@@ -75,6 +75,25 @@ where
     /// `sundog_read_duration_seconds` and does not move the sample stride of
     /// single reads.
     pub async fn get_many(&self, keys: impl IntoIterator<Item = K>) -> HashMap<K, V> {
+        let (found, asked) = self.read_many(keys).await;
+        self.count_batch_reads(found.len() as u64, (asked - found.len()) as u64);
+        found
+    }
+
+    /// Adds `hits` to `sundog_cache_hits_total{cache}` and `misses` to
+    /// `sundog_cache_misses_total{cache}`: the counts of a batch read's
+    /// keys.
+    pub(crate) fn count_batch_reads(&self, hits: u64, misses: u64) {
+        self.hits.increment(hits);
+        self.misses.increment(misses);
+    }
+
+    /// [`Shard::get_many`] without its hit and miss counts: the map, and how
+    /// many distinct keys were asked for.
+    pub(crate) async fn read_many(
+        &self,
+        keys: impl IntoIterator<Item = K>,
+    ) -> (HashMap<K, V>, usize) {
         let distinct: HashSet<K> = keys.into_iter().collect();
         let asked = distinct.len();
         let items: Vec<(K, Bytes, u64)> = distinct
@@ -127,9 +146,7 @@ where
             .zip(values)
             .filter_map(|((key, ..), value)| Some((key, value?)))
             .collect();
-        self.hits.increment(found.len() as u64);
-        self.misses.increment((asked - found.len()) as u64);
-        found
+        (found, asked)
     }
 
     /// Reads the keys of `group`, one run of [`lock_runs`], into `reads`

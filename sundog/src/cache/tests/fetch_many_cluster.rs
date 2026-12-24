@@ -407,6 +407,61 @@ async fn fetch_many_retries_a_stale_owner_for_one_fetch_timeout_before_giving_up
     b.shutdown().await;
 }
 
+/// A batch read whose only other owner accepts connections and never
+/// answers, speaking `protocol`, ends at `fetch_timeout`.
+async fn a_silent_owner_bounds_the_batch(name: &'static str, protocol: u16) {
+    use crate::net::test_support::peer_at;
+    let fetch_timeout = Duration::from_millis(300);
+    let mut config = loopback_config();
+    config.fetch_timeout = fetch_timeout;
+    let a = Cluster::builder(name)
+        .seeds(std::iter::empty())
+        .config(config)
+        .build()
+        .await
+        .expect("node builds");
+    let silent = NodeId::from(u64::MAX);
+    let mut peer = peer_at(silent, silent_peer_addr().await);
+    peer.protocol = protocol;
+    feed_mesh_by_hand(&a, vec![peer]).await;
+    assert_eq!(a.mesh().peer_protocol(silent), protocol);
+    let view = Arc::new(crate::ownership::OwnershipView::compute(
+        a.node_id(),
+        vec![a.node_id(), silent],
+        NonZeroU8::MIN,
+    ));
+    let (cache_a, _residency) = cache_under_view(&a, name, &view);
+    let key = (0..10_000u32)
+        .find(|&key| !view.owns(part_of(key)))
+        .expect("the silent peer owns some part");
+
+    let started = tokio::time::Instant::now();
+    let got = cache_a.fetch_many([key]).await;
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(got, Err(CacheError::FetchUnavailable { .. })),
+        "{got:?}"
+    );
+    assert!(elapsed >= fetch_timeout, "{elapsed:?}");
+    // The mesh's own request timeout is 10s.
+    assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+    a.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_batch_request_to_a_silent_owner_ends_at_the_fetch_timeout() {
+    a_silent_owner_bounds_the_batch(
+        "cache-it-fetch-many-silent",
+        crate::wire::PROTOCOL_FETCH_MANY,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_single_key_request_to_a_silent_older_owner_ends_at_the_fetch_timeout() {
+    a_silent_owner_bounds_the_batch("cache-it-fetch-many-silent-old", 9).await;
+}
+
 /// A key type whose encoding fails for `0`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Deserialize)]
 struct Refuses(u32);

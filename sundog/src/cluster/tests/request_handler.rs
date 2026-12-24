@@ -765,3 +765,44 @@ async fn records_for_fetch_defaults_to_records_for() {
     assert_eq!(records[0].key, built.key_bytes);
     assert_eq!(unreadable, Vec::<Bytes>::new());
 }
+
+#[tokio::test]
+async fn the_handler_passes_a_batch_requests_budget_to_the_read() {
+    let cluster = solo_cluster("cluster-it-fetch-many-budget").await;
+    let cache = cluster
+        .cache::<u32, String>("users")
+        .mode(Mode::distributed())
+        .open()
+        .await
+        .expect("open succeeds");
+    cache
+        .insert_many((0..20).map(|key| (key, key.to_string())))
+        .await
+        .expect("insert");
+    let handler = ClusterRequestHandler {
+        shards: cluster.shards(),
+        warmth: Arc::clone(&cluster.inner.warmth),
+        ae_part_min_bucket: cluster.config().ae_part_min_bucket,
+        ae_sketch_min_bucket: cluster.config().ae_sketch_min_bucket,
+        ae_sketch_cells: cluster.config().ae_sketch_cells,
+        rebalance_chunk_bytes: cluster.config().rebalance_chunk_bytes_value(),
+    };
+    let name = SmolStr::new("users");
+    let view_hash = handler
+        .ownership_view_hash(name.clone())
+        .expect("a distributed cache has a view");
+    let keys: Vec<Bytes> = (0..20u32)
+        .map(|key| Bytes::from(postcard::to_stdvec(&key).expect("test key encodes")))
+        .collect();
+
+    let served = handler
+        .fetch_many(name, keys, view_hash, std::time::Duration::ZERO)
+        .await;
+    let crate::net::FetchManyServe::Answered(reply) = served else {
+        panic!("the cache is open: {served:?}");
+    };
+    assert_eq!(reply.answered, 8, "no time past the first run");
+    assert_eq!(reply.found.len(), 8);
+
+    cluster.shutdown().await;
+}

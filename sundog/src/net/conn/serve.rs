@@ -210,9 +210,11 @@ pub(super) async fn serve_fetch(
 }
 
 /// Serves a `FetchMany`: the handler's answer goes back as one
-/// `FetchManyReply`, or `FetchDeclined` when it answers none of the keys or
-/// the dialer's `Hello` names a protocol older than
-/// [`wire::PROTOCOL_FETCH_MANY`], then `ReqDone`.
+/// `FetchManyReply`, or `FetchDeclined` when the whole request is refused:
+/// the cache is not open here as `Mode::Distributed`, or the dialer's
+/// `Hello` names a protocol older than [`wire::PROTOCOL_FETCH_MANY`]. A
+/// reply that declines every key is a `FetchManyReply` with empty lists.
+/// `ReqDone` follows either.
 #[allow(
     clippy::too_many_arguments,
     reason = "the request's four fields and the connection's four"

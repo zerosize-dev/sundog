@@ -363,20 +363,31 @@ async fn a_batch_reads_in_doubling_runs() {
 }
 
 #[test]
-fn a_run_starts_first_and_then_only_within_the_budget() {
-    let budget = Duration::from_millis(10);
-    assert!(starts_run(0, budget * 2, budget));
-    assert!(starts_run(0, Duration::ZERO, Duration::ZERO));
-    assert!(starts_run(8, Duration::from_millis(9), budget));
-    assert!(!starts_run(8, budget, budget));
-    assert!(!starts_run(8, budget * 2, budget));
+fn a_run_starts_first_and_then_only_when_it_ends_within_the_budget() {
+    let ms = Duration::from_millis;
+    let budget = ms(10);
+    // The first run is read whatever the time.
+    assert!(starts_run(0, 8, budget * 2, budget));
+    assert!(starts_run(0, 8, Duration::ZERO, Duration::ZERO));
+    // 8 keys in 2 ms: 32 more end at 10 ms, the bound.
+    assert!(starts_run(8, 32, ms(2), budget));
+    assert!(!starts_run(8, 33, ms(2), budget));
+    assert!(!starts_run(8, 32, ms(2) + Duration::from_nanos(1), budget));
+    // A small answered count against a large next run.
+    assert!(!starts_run(1, 256, ms(1), budget));
+    assert!(starts_run(1, 256, Duration::from_micros(38), budget));
+    // No time is left for any run.
+    assert!(!starts_run(8, 0, budget, budget));
+    assert!(!starts_run(8, 1, budget * 2, budget));
+    assert!(!starts_run(1, usize::MAX, Duration::MAX / 2, Duration::MAX));
+    assert!(starts_run(u32::MAX, 1, ms(1), Duration::MAX));
 }
 
 /// The clock advances one millisecond per reading, one reading per run.
 #[tokio::test]
 async fn a_batch_past_its_time_budget_stops_between_runs() {
     let keys = keys(600);
-    for (budget_ms, answered) in [(0, 8), (1, 8), (2, 24), (3, 56)] {
+    for (budget_ms, answered) in [(0, 8), (1, 8), (2, 8), (3, 24), (5, 56)] {
         let clock = AtomicU64::new(0);
         let reply = serve_many(
             &ScriptedShard::default(),
@@ -388,6 +399,15 @@ async fn a_batch_past_its_time_budget_stops_between_runs() {
         .await;
         assert_eq!(reply.answered, answered, "budget {budget_ms} ms");
     }
+}
+
+#[tokio::test]
+async fn a_request_past_the_key_cap_is_covered_only_up_to_it() {
+    let keys = keys(wire::FETCH_MANY_KEYS + 1);
+    let shard = ScriptedShard::default();
+    let reply = answer(&shard, &keys, VIEW).await;
+    assert_eq!(reply.answered as usize, wire::FETCH_MANY_KEYS);
+    assert_eq!(shard.reads().concat(), keys[..wire::FETCH_MANY_KEYS]);
 }
 
 #[tokio::test]

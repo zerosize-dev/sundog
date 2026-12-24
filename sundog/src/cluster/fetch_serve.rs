@@ -27,11 +27,25 @@ pub(super) fn run_sizes() -> impl Iterator<Item = usize> {
     std::iter::successors(Some(FIRST_RUN), |len| Some((len * 2).min(LARGEST_RUN)))
 }
 
-/// Whether a batch that has covered `answered` keys in `elapsed` reads
-/// another run within `budget`. The first run is always read. Pure; unit
+/// Whether a batch that has covered `answered` keys in `elapsed` reads a
+/// run of `next_len` more within `budget`. The first run is always read. A
+/// later run is read only while `elapsed` is under `budget` and the run, at
+/// the pace of the keys so far, ends at `budget` or before. Pure; unit
 /// tested directly.
-pub(super) fn starts_run(answered: u32, elapsed: Duration, budget: Duration) -> bool {
-    answered == 0 || elapsed < budget
+pub(super) fn starts_run(
+    answered: u32,
+    next_len: usize,
+    elapsed: Duration,
+    budget: Duration,
+) -> bool {
+    if answered == 0 {
+        return true;
+    }
+    let (elapsed, budget) = (elapsed.as_nanos(), budget.as_nanos());
+    // `elapsed * next_len / answered <= budget - elapsed`, without the
+    // division. A product past `u128` is past any budget.
+    elapsed < budget
+        && elapsed.saturating_mul(next_len as u128) <= (budget - elapsed) * u128::from(answered)
 }
 
 /// What a run makes of one key: the serve verdict and the record read for
@@ -232,9 +246,11 @@ impl ReplyAssembly {
 }
 
 /// Answers a batch of `keys` for a requester at `view_hash`, run by run,
-/// until the keys end, the reply is full or `elapsed`, the time since the
-/// request arrived on a monotonic clock, has passed `budget`. A run whose
-/// view hash cannot be read leaves its keys unlisted.
+/// until the keys end, the reply is full or [`starts_run`] refuses the next
+/// run on `elapsed`, the time since the request arrived on a monotonic
+/// clock, and `budget`. Only the first [`wire::FETCH_MANY_KEYS`] keys are
+/// served: the reply does not cover the rest. A run whose view hash cannot
+/// be read leaves its keys unlisted.
 pub(super) async fn serve_many(
     shard: &dyn ShardOps,
     keys: &[Bytes],
@@ -243,12 +259,13 @@ pub(super) async fn serve_many(
     elapsed: impl Fn() -> Duration + Send,
 ) -> FetchManyAnswer {
     let mut reply = ReplyAssembly::new(wire::FETCH_MANY_REPLY_BUDGET);
-    let mut rest = keys;
+    let mut rest = &keys[..keys.len().min(wire::FETCH_MANY_KEYS)];
     for len in run_sizes() {
-        if rest.is_empty() || reply.is_full() || !starts_run(reply.answered(), elapsed(), budget) {
+        let len = len.min(rest.len());
+        if len == 0 || reply.is_full() || !starts_run(reply.answered(), len, elapsed(), budget) {
             break;
         }
-        let (run, tail) = rest.split_at(len.min(rest.len()));
+        let (run, tail) = rest.split_at(len);
         rest = tail;
         match serve_run(shard, run, view_hash).await {
             Some(served) => {

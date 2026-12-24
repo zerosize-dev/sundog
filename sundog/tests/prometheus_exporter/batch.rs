@@ -76,6 +76,20 @@ async fn fetch_totals(metrics_addr: SocketAddr) -> [f64; 4] {
     totals
 }
 
+/// The hit and miss counters of `batch-fetch`, in that order.
+async fn hits_and_misses(metrics_addr: SocketAddr) -> [f64; 2] {
+    let labels = [("cache", "batch-fetch")];
+    [
+        value(metrics_addr, "sundog_cache_hits_total", &labels).await,
+        value(metrics_addr, "sundog_cache_misses_total", &labels).await,
+    ]
+}
+
+/// How far each of `now` has moved from `was`.
+fn moved<const N: usize>(now: [f64; N], was: [f64; N]) -> [f64; N] {
+    std::array::from_fn(|i| now[i] - was[i])
+}
+
 /// The first `n` keys from `from` whose owners `node` is among, or is not.
 fn keys_where(
     cache: &Cache<u32, String>,
@@ -166,26 +180,24 @@ async fn distributed_batch_pin_metrics(metrics_addr: SocketAddr) {
     .await;
 
     let before = fetch_totals(metrics_addr).await;
+    let read_before = hits_and_misses(metrics_addr).await;
     let got = cache_a
         .fetch_many(asked.iter().chain(&asked).copied())
         .await
         .expect("every key answered");
     assert_eq!(got.len(), 5);
+    let read = hits_and_misses(metrics_addr).await;
     let warm = fetch_totals(metrics_addr).await;
-    let moved: Vec<f64> = warm
-        .iter()
-        .zip(before)
-        .map(|(now, was)| now - was)
-        .collect();
-    assert_eq!(moved, [2.0, 3.0, 2.0, 0.0], "{OUTCOMES:?}");
+    assert_eq!(moved(warm, before), [2.0, 3.0, 2.0, 0.0], "{OUTCOMES:?}");
+    // Only the keys this node reads from its copy are hits or misses.
+    assert_eq!(moved(read, read_before), [2.0, 0.0]);
 
     for node in others {
         node.crash().await;
     }
     assert!(cache_a.fetch_many(lost.iter().copied()).await.is_err());
     let after = fetch_totals(metrics_addr).await;
-    let moved: Vec<f64> = after.iter().zip(warm).map(|(now, was)| now - was).collect();
-    assert_eq!(moved, [0.0, 0.0, 0.0, 4.0], "{OUTCOMES:?}");
+    assert_eq!(moved(after, warm), [0.0, 0.0, 0.0, 4.0], "{OUTCOMES:?}");
 
     for outcome in ["remote", "miss", "error"] {
         let labels = [("cache", "batch-fetch"), ("outcome", outcome)];

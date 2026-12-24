@@ -23,7 +23,7 @@ use crate::explain::Residency;
 use crate::net::{FetchManyAnswer, FetchManyOutcome, FetchOutcome};
 use crate::node::NodeId;
 use crate::ownership::OwnershipView;
-use crate::store::{PartId, ShardOps, encode_key, hash_key_bytes, now_ms};
+use crate::store::{GET_MANY_YIELD_KEYS, PartId, ShardOps, encode_key, hash_key_bytes, now_ms};
 use crate::verdict;
 use crate::wire::{self, Msg, WireRecord};
 
@@ -46,7 +46,7 @@ pub(super) enum KeyAnswer {
     Stale,
     /// The owner cannot vouch for the key.
     Declined,
-    /// The owner did not read the key: it is asked again.
+    /// The reply does not cover the key: it is asked again.
     Deferred,
     /// The owner did not answer for the key, or was not sent it.
     Unanswered,
@@ -128,6 +128,13 @@ pub(super) fn classify_reply(keys: &[Bytes], answer: FetchManyAnswer) -> Option<
             })
             .collect(),
     )
+}
+
+/// How long an owner may spend reading for one batch request: half of
+/// `fetch_timeout`, which leaves the other half for the reply to travel.
+/// Pure; unit tested directly.
+pub(super) fn request_budget(fetch_timeout: Duration) -> Duration {
+    fetch_timeout / 2
 }
 
 /// Whether a [`Msg::FetchMany`] of `cache` holding `key` alone encodes
@@ -548,8 +555,13 @@ where
         let protocol = mesh.peer_protocol(owner);
         if wire::peer_supports(protocol, wire::PROTOCOL_FETCH_MANY) {
             ask_batch(|| {
-                let request =
-                    mesh.fetch_many(owner, cache.clone(), keys.clone(), view_hash, timeout / 2);
+                let request = mesh.fetch_many(
+                    owner,
+                    cache.clone(),
+                    keys.clone(),
+                    view_hash,
+                    request_budget(timeout),
+                );
                 async move { tokio::time::timeout(timeout, request).await.ok() }
             })
             .await
@@ -626,7 +638,7 @@ where
         ask: &AskFetch<'_>,
     ) -> u64 {
         let window = self.cluster.config().fetch_timeout;
-        let budget_ms = u32::try_from((window / 2).as_millis()).unwrap_or(u32::MAX);
+        let budget_ms = u32::try_from(request_budget(window).as_millis()).unwrap_or(u32::MAX);
         let cache_name = SmolStr::new(self.shard.name());
         let self_node = self.cluster.node_id();
         let mut requests = 0u64;
@@ -729,7 +741,10 @@ where
     /// Reads from this node's copy what it can answer of `pending`, in chunks
     /// of [`LOCAL_CHUNK`] keys, by [`verdict::local_verdict`] with each
     /// chunk's residency read before its records. A chunk during whose read
-    /// the view moved is planned again under the fresh view, left in `view`.
+    /// the view moved is planned again under the fresh view, left in `view`,
+    /// and only the read that stands counts its keys' hits and misses. The
+    /// call yields to the runtime before a chunk once the keys read since
+    /// the last yield reach [`GET_MANY_YIELD_KEYS`].
     /// Returns the answers and the keys only other owners can answer.
     async fn local_step(
         &self,
@@ -739,7 +754,13 @@ where
     ) -> (Vec<LocalAnswer<V>>, Vec<usize>) {
         let mut answers = Vec::new();
         let mut remote = Vec::new();
+        let mut since_yield = 0;
         for chunk in pending.chunks(LOCAL_CHUNK) {
+            if since_yield >= GET_MANY_YIELD_KEYS {
+                since_yield = 0;
+                tokio::task::yield_now().await;
+            }
+            since_yield += chunk.len();
             loop {
                 let mut marks: HashMap<PartId, Residency> = HashMap::new();
                 let residencies: Vec<Residency> = chunk
@@ -757,10 +778,10 @@ where
                     .filter(|(_, residency)| verdict::reads_local(residency))
                     .map(|(&index, _)| entries[index].key.clone())
                     .collect();
-                let mut hits = if local.is_empty() {
-                    HashMap::new()
+                let (mut hits, asked) = if local.is_empty() {
+                    (HashMap::new(), 0)
                 } else {
-                    self.shard.get_many(local).await
+                    self.shard.read_many(local).await
                 };
                 if let Some(fresh) = self.shard.ownership_view()
                     && fresh.view_hash() != view.view_hash()
@@ -768,6 +789,8 @@ where
                     *view = fresh;
                     continue;
                 }
+                self.shard
+                    .count_batch_reads(hits.len() as u64, (asked - hits.len()) as u64);
                 let read_at = Instant::now();
                 for (&index, residency) in chunk.iter().zip(&residencies) {
                     let value = hits.remove(&entries[index].key);

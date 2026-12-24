@@ -73,16 +73,18 @@ A read that finds a spilled record unreadable drops the entry: its bytes
 fail their checksum, lie past the end of a region file cut short, or no
 longer decode as the cache's value type, as after a value type change across
 a warm reopen. A `get` drops it, and so do the reads anti-entropy, state
-transfer and a fetch answer make. The read is a miss, except that the node
-declines a peer's fetch of the key, so the peer asks the next owner, and the
-node stops counting and advertising the key. A conflict resolution whose resolver reads
+transfer and a fetch answer make. The read is a miss, except that a peer's
+fetch that finds the damage is declined, so the peer asks the next owner. The
+node stops counting and advertising the key, and once it has dropped the entry
+it answers as for a key it does not hold until a peer supplies it again. A
+conflict resolution whose resolver reads
 values drops it too, and the incoming write meets no stored side; an entry
 that has expired or gone idle keeps its version instead, as a readable one
 does. No tombstone is written, so a `Replicated` or `Distributed` peer that
 holds the key supplies it again through anti-entropy; in a `Local` or
 `Invalidation` cache the drop is a plain miss. A read that fails with any other I/O error
-keeps the entry, and the next read tries again. The node declines a peer's
-fetch of a spilled entry it cannot read and never answers it as a miss.
+keeps the entry, and the next read tries again. The node declines every fetch
+a peer makes of an entry kept that way and never answers it as a miss.
 `sundog_spill_reads_total`
 counts the first as `corrupt` and the second as `io_error`, a conflict
 resolution's reads aside, and the first drop in a cache logs a warning.

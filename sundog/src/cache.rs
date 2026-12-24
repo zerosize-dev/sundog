@@ -797,14 +797,18 @@ where
     /// other key and then fails, so split a very large batch. The result is
     /// not a snapshot: keys are read at different instants. Duplicate keys
     /// are read once. Nothing fetched is stored in the local store. No read
-    /// takes a TTL.
+    /// takes a TTL. A spilled entry this node owns and cannot read from disk
+    /// reads as a miss on this node, as it does for [`Cache::get`]; declining
+    /// such a key applies to what a node answers its peers.
     ///
     /// Each owner gets its keys in one request, split at
     /// [`crate::wire::FETCH_MANY_KEYS`] keys and
     /// [`crate::wire::FETCH_MANY_KEY_BYTES`] of key bytes, and asked again
-    /// for the keys a full reply leaves out. An owner that speaks a protocol
-    /// older than [`crate::wire::PROTOCOL_FETCH_MANY`] gets one request per
-    /// key, a few at a time. Each request is bounded by
+    /// for the keys a reply leaves out, because the reply is full or the
+    /// owner has used its reading time, half of `fetch_timeout`. An owner
+    /// that speaks a protocol older than
+    /// [`crate::wire::PROTOCOL_FETCH_MANY`] gets one request per key, a few
+    /// at a time. Each request is bounded by
     /// `ClusterConfig::fetch_timeout`. On a cache that isn't
     /// [`Mode::Distributed`] this is [`Cache::get_many`] wrapped in `Ok`.
     ///
@@ -812,9 +816,12 @@ where
     /// [`Cache::fetch`] of it does: `local`, `remote`, `miss` or `error`. A
     /// key queued for an owner records one sample of
     /// `sundog_fetch_duration_seconds{cache,outcome}`, the time from the start
-    /// of the call to the reply that ended it. Each call runs in a
-    /// debug-level `sundog.fetch_many` span carrying the cache, the distinct
-    /// key count and the owner requests sent.
+    /// of the call to the moment the key ended: an owner's reply, or this
+    /// node's own read or decision. Each key read from this node's copy also
+    /// counts in `sundog_cache_hits_total{cache}` or
+    /// `sundog_cache_misses_total{cache}`. Each call runs in a debug-level
+    /// `sundog.fetch_many` span carrying the cache, the distinct key count
+    /// and the owner requests sent.
     ///
     /// # Errors
     ///

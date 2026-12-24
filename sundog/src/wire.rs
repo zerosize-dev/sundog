@@ -474,13 +474,16 @@ pub enum Msg {
         /// The record held for the key, or `None` for a definitive miss.
         rec: Option<WireRecord>,
     },
-    /// Declines a [`Msg::Fetch`] without answering it: the responder cannot
+    /// Declines a [`Msg::Fetch`] or a whole [`Msg::FetchMany`] without
+    /// answering it. For a [`Msg::Fetch`], the responder cannot
     /// vouch for the key, because it does not have `cache` open as a
     /// distribution-mode cache, its copy of the key's part is unverified or
     /// stale whatever the views say, or the part is cold and it holds no
     /// record on an equal view hash. Distinct from a [`Msg::FetchReply`]
     /// carrying `None`, which is a definitive miss; the requester moves on
-    /// to its next candidate owner. Introduced in protocol 3.
+    /// to its next candidate owner. A [`Msg::FetchMany`] is declined only as
+    /// [`Msg::FetchMany`] says; a batch whose keys are all declined is a
+    /// [`Msg::FetchManyReply`] with empty lists. Introduced in protocol 3.
     FetchDeclined {
         /// The cache's name.
         cache: SmolStr,
@@ -655,7 +658,9 @@ pub enum Msg {
     /// Distribution-mode read of many keys from one owner, carrying the
     /// requester's `view_hash` for the epoch check. Answered by one
     /// [`Msg::FetchManyReply`], or by [`Msg::FetchDeclined`] when the
-    /// responder answers none of the keys. Holds at most
+    /// responder refuses the whole request: it does not have `cache` open as
+    /// a distribution-mode cache, or the dialer's `Hello` names a protocol
+    /// older than [`PROTOCOL_FETCH_MANY`]. Holds at most
     /// [`FETCH_MANY_KEYS`] keys and [`FETCH_MANY_KEY_BYTES`] of key bytes,
     /// a single larger key aside. Introduced in protocol 10.
     FetchMany {
@@ -665,13 +670,15 @@ pub enum Msg {
         keys: Vec<Bytes>,
         /// The requester's ownership-view hash.
         view_hash: u64,
-        /// How long the responder may spend reading before it answers with
-        /// what it has, in milliseconds.
+        /// How long the responder may spend reading, in milliseconds. It
+        /// reads the first keys whatever this says, and reads more only
+        /// while, at the pace so far, they are read within it.
         budget_ms: u32,
     },
     /// Answers [`Msg::FetchMany`] in one message. The reply covers the
-    /// request's first `answered` keys; the responder did not read the keys
-    /// from `answered` on, because the reply was full or its time was up. A
+    /// request's first `answered` keys and says nothing about the keys from
+    /// `answered` on, because it is full, the responder's time is up or the
+    /// request holds more than [`FETCH_MANY_KEYS`] keys. A
     /// covered key that has no record in `found` and whose position is in
     /// neither `missed` nor `stale` is declined: the responder cannot vouch
     /// for it. Introduced in protocol 10.

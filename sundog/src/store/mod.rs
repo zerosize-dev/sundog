@@ -104,6 +104,7 @@ use shard_build::SettlingResolver;
 use shard_merge::drain_due_deadlines;
 pub use shard_ops::ShardOps;
 pub(crate) use shard_ops::{Scope, ScopedDigests};
+pub(crate) use shard_read_many::GET_MANY_YIELD_KEYS;
 #[cfg(all(doc, feature = "spill"))]
 use shard_serve::read_spilled_batch;
 pub use types::{
