@@ -31,7 +31,7 @@ pub(super) fn pooled_is_fresh(checked_in: Instant, now: Instant) -> bool {
 
 /// Bounds how many requests one accepted connection serves before this
 /// side closes it, guarding against one reused forever without going idle.
-pub(super) const REQ_CONN_MAX_REQUESTS: usize = 4096;
+pub(in crate::net) const REQ_CONN_MAX_REQUESTS: usize = 4096;
 
 /// A small per-peer pool of request/response connections that have already
 /// completed `Hello`, reused instead of dialing fresh every time. Separate

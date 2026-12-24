@@ -3,13 +3,15 @@
 #[cfg(doc)]
 use crate::wire::Msg;
 
+use std::time::Duration;
+
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use smol_str::SmolStr;
 use xxhash_rust::xxh3::xxh3_64;
 
-use super::{AeServeOutcome, FetchServe, StServe};
+use super::{AeServeOutcome, FetchManyServe, FetchServe, StServe};
 use crate::store::LoadServe;
 use crate::store::{BucketDigest, BucketLen, BucketPart, BucketPartDigests, KeyVersion};
 use crate::wire::WireRecord;
@@ -136,6 +138,23 @@ pub trait RequestHandler: Send + Sync + 'static {
     fn fetch(&self, cache: SmolStr, key: Bytes, view_hash: u64) -> BoxFuture<'_, FetchServe> {
         let _ = (cache, key, view_hash);
         Box::pin(async { FetchServe::Unavailable })
+    }
+
+    /// Serves a [`crate::wire::Msg::FetchMany`] for `keys`, spending no
+    /// more than about `budget` reading before answering with what it has.
+    /// Default: `FetchManyServe::Unavailable`, which declines the whole
+    /// request; `FetchManyServe` is `pub(crate)` for the same reason
+    /// `FetchServe` is, see [`RequestHandler::fetch`].
+    #[allow(private_interfaces, reason = "see RequestHandler::fetch's doc comment")]
+    fn fetch_many(
+        &self,
+        cache: SmolStr,
+        keys: Vec<Bytes>,
+        view_hash: u64,
+        budget: Duration,
+    ) -> BoxFuture<'_, FetchManyServe> {
+        let _ = (cache, keys, view_hash, budget);
+        Box::pin(async { FetchManyServe::Unavailable })
     }
 
     /// Serves a [`crate::wire::Msg::Load`]. Default:

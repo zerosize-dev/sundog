@@ -208,3 +208,24 @@ async fn concurrent_inserts_across_many_stripes_all_land() {
         assert_eq!(s.get(&k).await, Some(format!("v{k}")));
     }
 }
+
+/// A fetch's read of held and absent keys returns the records `records_for`
+/// does and names no key unreadable.
+#[tokio::test]
+async fn records_for_fetch_returns_the_held_records_and_nothing_unreadable() {
+    let shard = Shard::<u32, String>::new(
+        SmolStr::new("fetch-read"),
+        Mode::Replicated,
+        NodeId::from(1u64),
+        u64::MAX,
+        None,
+        None,
+    );
+    shard.insert(1, "one".to_string()).await.expect("insert");
+    let keys = vec![key_bytes(&1u32), key_bytes(&2u32)];
+
+    let (records, unreadable) = ShardOps::records_for_fetch(&shard, keys.clone()).await;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records, ShardOps::records_for(&shard, keys).await);
+    assert_eq!(unreadable, Vec::<Bytes>::new());
+}

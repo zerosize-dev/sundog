@@ -28,6 +28,7 @@ use xxhash_rust::xxh3::xxh3_64;
 mod anti_entropy;
 mod distribution;
 mod fan_out;
+mod fetch_many;
 #[cfg(all(target_os = "linux", not(feature = "sim")))]
 pub(super) mod keepalive;
 mod peers;

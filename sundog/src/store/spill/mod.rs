@@ -407,6 +407,11 @@ struct Inner {
     /// I/O error, as a device that returns `EIO` does.
     #[cfg(test)]
     fail_reads: AtomicBool,
+    /// Test-only: how many of the next [`SpillTier::read_record`] calls fail
+    /// with an I/O error before reads work again. Each read counts it down,
+    /// past zero.
+    #[cfg(test)]
+    fail_next_reads: std::sync::atomic::AtomicI64,
     /// Lifetime count of jobs [`flusher_loop`] pulled off its channel.
     /// [`SpillTier::checkpoint_flush`] diffs this around its join to
     /// report this drain's count.
@@ -638,7 +643,9 @@ impl SpillTier {
         }
         let mut buf = vec![0u8; loc.len as usize];
         #[cfg(test)]
-        let read = if self.inner.fail_reads.load(Ordering::Relaxed) {
+        let read = if self.inner.fail_reads.load(Ordering::Relaxed)
+            || self.inner.fail_next_reads.fetch_sub(1, Ordering::Relaxed) > 0
+        {
             Err(io::Error::other("a test failed this read"))
         } else {
             pread_exact(&region.file, &mut buf, u64::from(loc.offset))

@@ -1,6 +1,7 @@
 //! Responder-side handlers.
 
 use std::collections::VecDeque;
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures::{FutureExt as _, StreamExt as _};
@@ -10,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 use super::framing::{
     PeerFramed, key_versions_to_wire, recv_msg, send_batch_or_cancelled, send_or_cancelled,
 };
-use crate::net::{AeServeOutcome, MeshInner, RequestHandler};
+use crate::net::{AeServeOutcome, FetchManyServe, MeshInner, RequestHandler};
 use crate::node::NodeId;
 use crate::store::LoadServe;
 use crate::store::{BucketDigest, BucketEntries, BucketPart, BucketPartDigests, KeyVersion};
@@ -204,6 +205,44 @@ pub(super) async fn serve_fetch(
         // the requester tries its next owner instead of taking `None` as
         // the answer.
         crate::net::FetchServe::Unavailable => Msg::FetchDeclined { cache },
+    };
+    send_batch_or_cancelled(framed, &[reply, Msg::ReqDone], cancel).await
+}
+
+/// Serves a `FetchMany`: the handler's answer goes back as one
+/// `FetchManyReply`, or `FetchDeclined` when it answers none of the keys or
+/// the dialer's `Hello` names a protocol older than
+/// [`wire::PROTOCOL_FETCH_MANY`], then `ReqDone`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the request's four fields and the connection's four"
+)]
+pub(super) async fn serve_fetch_many(
+    framed: &mut PeerFramed,
+    cache: SmolStr,
+    keys: Vec<Bytes>,
+    view_hash: u64,
+    budget_ms: u32,
+    handler: &dyn RequestHandler,
+    cancel: &CancellationToken,
+    peer_protocol: u16,
+) -> bool {
+    let served = if wire::peer_supports(peer_protocol, wire::PROTOCOL_FETCH_MANY) {
+        let budget = Duration::from_millis(u64::from(budget_ms));
+        handler
+            .fetch_many(cache.clone(), keys, view_hash, budget)
+            .await
+    } else {
+        FetchManyServe::Unavailable
+    };
+    let reply = match served {
+        FetchManyServe::Answered(answer) => Msg::FetchManyReply {
+            found: answer.found,
+            missed: answer.missed,
+            stale: answer.stale,
+            answered: answer.answered,
+        },
+        FetchManyServe::Unavailable => Msg::FetchDeclined { cache },
     };
     send_batch_or_cancelled(framed, &[reply, Msg::ReqDone], cancel).await
 }

@@ -12,7 +12,8 @@ use super::framing::{PeerFramed, feed_msg, recv_msg, wire_to_key_versions};
 use super::pool::ReqPool;
 use crate::error::CodecError;
 use crate::net::{
-    AckVeto, AeMismatch, AePartReply, AeRoundOutcome, BucketStreamItem, FetchOutcome, LoadOutcome,
+    AckVeto, AeMismatch, AePartReply, AeRoundOutcome, BucketStreamItem, FetchManyAnswer,
+    FetchManyOutcome, FetchOutcome, LoadOutcome,
 };
 use crate::store::KeyVersion;
 use crate::wire::{self, Msg, WireRecord};
@@ -158,6 +159,41 @@ pub(in crate::net) async fn collect_fetch_reply(reply: Reply) -> Result<FetchOut
     })
     .await?;
     outcome.ok_or_else(|| unexpected_close("fetch reply"))
+}
+
+/// Reads the reply to a `FetchMany`: one `FetchManyReply`, or
+/// `FetchDeclined` for the whole request. Any other message, a second reply
+/// or none at all is an error.
+pub(in crate::net) async fn collect_fetch_many_reply(
+    reply: Reply,
+) -> Result<FetchManyOutcome, CodecError> {
+    type Seed = (Option<FetchManyOutcome>, bool);
+    let accumulate = |msg, (outcome, unexpected): &mut Seed| {
+        let next = match msg {
+            Msg::FetchManyReply {
+                found,
+                missed,
+                stale,
+                answered,
+            } => Some(FetchManyOutcome::Answered(FetchManyAnswer {
+                found,
+                missed,
+                stale,
+                answered,
+            })),
+            Msg::FetchDeclined { .. } => Some(FetchManyOutcome::Declined),
+            _ => None,
+        };
+        *unexpected |= next.is_none() || outcome.is_some();
+        *outcome = next;
+    };
+    match collect_replies(reply, "batch fetch reply", Seed::default(), accumulate).await? {
+        (Some(outcome), false) => Ok(outcome),
+        (_, true) => Err(CodecError::MalformedFrame(
+            "unexpected message in a batch fetch reply",
+        )),
+        (None, false) => Err(unexpected_close("batch fetch reply")),
+    }
 }
 
 /// Reads a `Load`'s replies: every `Loaded` message's records gathered, or

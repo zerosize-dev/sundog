@@ -15,8 +15,8 @@ use futures::stream::BoxStream;
 use smol_str::SmolStr;
 
 use super::{
-    AeMismatch, AePartReply, AeRoundOutcome, BucketPull, FetchOutcome, LoadOutcome, Mesh, MsgClass,
-    conn,
+    AeMismatch, AePartReply, AeRoundOutcome, BucketPull, FetchManyOutcome, FetchOutcome,
+    LoadOutcome, Mesh, MsgClass, conn,
 };
 use crate::error::CodecError;
 use crate::hlc::Hlc;
@@ -366,6 +366,51 @@ impl Mesh {
             conn::collect_fetch_reply(self.acquire_conn(owner, msg).await?).await
         })
         .await
+    }
+
+    /// Distribution-mode read of many keys from `owner`, at this node's
+    /// `view_hash`. `budget` is how long the owner may spend reading before
+    /// it answers with what it has. The reply is returned as received: the
+    /// caller validates it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CodecError`] if `owner` is unknown, speaks a protocol
+    /// older than [`wire::PROTOCOL_FETCH_MANY`], the request does not fit a
+    /// frame, or the exchange fails.
+    #[cfg_attr(
+        any(not(test), feature = "sim"),
+        expect(dead_code, reason = "the batch requester of the cache layer calls it")
+    )]
+    pub(crate) async fn fetch_many(
+        &self,
+        owner: NodeId,
+        cache: SmolStr,
+        keys: Vec<Bytes>,
+        view_hash: u64,
+        budget: Duration,
+    ) -> Result<FetchManyOutcome, CodecError> {
+        self.require_peer_protocol(owner, wire::PROTOCOL_FETCH_MANY, "a batch fetch")?;
+        timed("distribution-mode batch fetch", async {
+            let msg = Msg::FetchMany {
+                cache,
+                keys,
+                view_hash,
+                budget_ms: u32::try_from(budget.as_millis()).unwrap_or(u32::MAX),
+            };
+            conn::collect_fetch_many_reply(self.acquire_conn(owner, msg).await?).await
+        })
+        .await
+    }
+
+    /// `peer`'s last-known gossiped protocol, or `0` for a peer this mesh
+    /// does not know.
+    #[cfg_attr(
+        any(not(test), feature = "sim"),
+        expect(dead_code, reason = "the batch requester of the cache layer calls it")
+    )]
+    pub(crate) fn peer_protocol(&self, peer: NodeId) -> u16 {
+        self.inner.peer_protocol(peer)
     }
 
     /// Asks `peer` to load `keys` of `cache` through its loader.

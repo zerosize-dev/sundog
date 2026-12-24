@@ -9,6 +9,7 @@ mod ae_repair;
 mod background;
 mod builder;
 mod distributed;
+mod fetch_serve;
 mod forget_cache;
 mod forget_departed;
 mod gauge_lifetime;

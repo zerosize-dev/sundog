@@ -723,3 +723,45 @@ async fn cluster_request_handler_st_serve_declines_a_pull_naming_a_cold_part() {
         }
     ));
 }
+
+/// `records_for_fetch`'s default body is `records_for` with no unreadable
+/// keys.
+#[tokio::test]
+async fn records_for_fetch_defaults_to_records_for() {
+    use crate::store::read_cases::{Held, ReadCase, case_shard};
+    let built = case_shard(
+        "default-fetch-read",
+        &ReadCase {
+            owns: true,
+            cold_marked: false,
+            unsettled: false,
+            stale: false,
+            unverified: false,
+            releasing: false,
+            held: Held::Live,
+        },
+    )
+    .await;
+    let inner = Arc::new(built.shard);
+    let wrapper = PullDuringRead {
+        inner: Arc::clone(&inner),
+        residency: built.residency,
+        part: built.part,
+        pulled: WireRecord {
+            key: Bytes::from_static(b"other"),
+            value: None,
+            ver: Hlc {
+                wall_ms: crate::store::now_ms(),
+                logical: 0,
+                node: NodeId::from(2u64),
+            },
+            expires_at_ms: None,
+        },
+    };
+    let (records, unreadable) = wrapper
+        .records_for_fetch(vec![built.key_bytes.clone()])
+        .await;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].key, built.key_bytes);
+    assert_eq!(unreadable, Vec::<Bytes>::new());
+}

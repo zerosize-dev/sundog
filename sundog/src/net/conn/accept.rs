@@ -20,8 +20,8 @@ use super::framing::{
 use super::pool::{REQ_CONN_IDLE_TIMEOUT, REQ_CONN_MAX_REQUESTS};
 use super::serve::{
     serve_ae_digest, serve_ae_digest_masked, serve_ae_digest_scoped, serve_ae_entries,
-    serve_ae_parts, serve_ae_pull, serve_ae_pull_hashes, serve_fetch, serve_load, serve_st_buckets,
-    serve_state_transfer,
+    serve_ae_parts, serve_ae_pull, serve_ae_pull_hashes, serve_fetch, serve_fetch_many, serve_load,
+    serve_st_buckets, serve_state_transfer,
 };
 use crate::error::CodecError;
 use crate::net::tcp::{TcpListener, TcpStream};
@@ -428,6 +428,7 @@ pub(super) async fn handle_accepted(
                 | Msg::AePullHashes { .. }
                 | Msg::AeParts { .. }
                 | Msg::Fetch { .. }
+                | Msg::FetchMany { .. }
                 | Msg::AeDigestScoped { .. }
                 | Msg::AeDigestMasked { .. }
                 | Msg::StBuckets { .. }
@@ -517,6 +518,24 @@ async fn dispatch_one(
             key,
             view_hash,
         } => serve_fetch(framed, cache, key, view_hash, handler, cancel).await,
+        Msg::FetchMany {
+            cache,
+            keys,
+            view_hash,
+            budget_ms,
+        } => {
+            serve_fetch_many(
+                framed,
+                cache,
+                keys,
+                view_hash,
+                budget_ms,
+                handler,
+                cancel,
+                peer_protocol,
+            )
+            .await
+        }
         Msg::AeDigestScoped {
             cache,
             view_hash,
@@ -569,8 +588,8 @@ async fn dispatch_one(
         }
         // A duplicate `Hello`, or `StChunk`/`AeBucket`/`AeSketch`/
         // `AePartDigests`/`AePart`/`AePartSketch`/`StUnavailable`/
-        // `FetchReply`/`StBucketChunk`/`StaleView`/`Loaded`/`LoadFailed`/
-        // `LoadDeclined`/`ReqDone` sent only as replies on a connection this
+        // `FetchReply`/`FetchManyReply`/`StBucketChunk`/`StaleView`/`Loaded`/
+        // `LoadFailed`/`LoadDeclined`/`ReqDone` sent only as replies on a connection this
         // node initiated, never on one being served here. `StBucketDone` is
         // likewise never dispatched here: only `serve_st_buckets` sends it,
         // to a requester.
@@ -583,6 +602,7 @@ async fn dispatch_one(
         | Msg::AePartSketch { .. }
         | Msg::StUnavailable { .. }
         | Msg::FetchReply { .. }
+        | Msg::FetchManyReply { .. }
         | Msg::FetchDeclined { .. }
         | Msg::StBucketChunk { .. }
         | Msg::StaleView { .. }

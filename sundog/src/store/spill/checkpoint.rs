@@ -39,6 +39,13 @@ impl SpillTier {
         self.inner.fail_reads.store(fail, Ordering::Relaxed);
     }
 
+    /// Test-only: makes the next `count` [`SpillTier::read_record`] calls
+    /// fail with an I/O error, and the ones after them work.
+    #[cfg(test)]
+    pub(crate) fn fail_next_reads(&self, count: i64) {
+        self.inner.fail_next_reads.store(count, Ordering::Relaxed);
+    }
+
     /// The checkpoint half of a warm-reopen-enabled close: blocks until the
     /// flusher thread [`SpillTier::attach`] started drains its queue and
     /// exits (the only place the spill module joins that thread; run this in a

@@ -82,6 +82,18 @@ fn main() {
             bucket: 512,
             hashes: vec![1, 2, u64::MAX],
         },
+        Msg::FetchMany {
+            cache: "users".into(),
+            keys: vec![Bytes::from_static(b"\x01k"), Bytes::from_static(b"\x01j")],
+            view_hash: u64::MAX,
+            budget_ms: 375,
+        },
+        Msg::FetchManyReply {
+            found: vec![rec(b"\x01k", Some(b"v")), rec(b"\x01d", None)],
+            missed: vec![1],
+            stale: vec![2],
+            answered: 4,
+        },
     ];
     for target in ["decode_never_panics", "decode_encode_roundtrip"] {
         let dir = format!("corpus/{target}");

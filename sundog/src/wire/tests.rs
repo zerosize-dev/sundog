@@ -950,3 +950,90 @@ fn a_record_within_nine_bytes_of_the_limit_fits_a_replicate_and_not_a_forward() 
         MAX_FRAME
     );
 }
+
+#[test]
+fn roundtrip_fetch_many_and_its_reply() {
+    roundtrip(&Msg::FetchMany {
+        cache: SmolStr::new("prices"),
+        keys: vec![Bytes::from_static(b"k1"), Bytes::from_static(b"k2")],
+        view_hash: u64::MAX,
+        budget_ms: 375,
+    });
+    roundtrip(&Msg::FetchMany {
+        cache: SmolStr::new("prices"),
+        keys: Vec::new(),
+        view_hash: 0,
+        budget_ms: 0,
+    });
+    roundtrip(&Msg::FetchManyReply {
+        found: vec![sample_record(Some("v1")), sample_record(None)],
+        missed: vec![1, u32::MAX],
+        stale: vec![2],
+        answered: 4,
+    });
+    roundtrip(&Msg::FetchManyReply {
+        found: Vec::new(),
+        missed: Vec::new(),
+        stale: Vec::new(),
+        answered: 0,
+    });
+}
+
+/// The protocol numbers are an interop contract with released nodes.
+#[test]
+fn the_fetch_many_protocol_is_10_and_this_build_speaks_it() {
+    assert_eq!(PROTOCOL_FETCH_MANY, 10);
+    const { assert!(PROTOCOL_VERSION >= PROTOCOL_FETCH_MANY) };
+    assert!(!peer_supports(9, PROTOCOL_FETCH_MANY));
+    assert!(!peer_supports(PROTOCOL_DISTRIBUTED, PROTOCOL_FETCH_MANY));
+    assert!(peer_supports(10, PROTOCOL_FETCH_MANY));
+    assert!(peer_supports(PROTOCOL_VERSION, PROTOCOL_FETCH_MANY));
+}
+
+#[test]
+fn the_fetch_many_limits_fit_a_frame() {
+    assert_eq!(FETCH_MANY_KEYS, 4096);
+    assert_eq!(FETCH_MANY_KEY_BYTES, 256 * 1024);
+    assert_eq!(FETCH_MANY_REPLY_BUDGET, MAX_FRAME / 2);
+    // The fullest request within the limits.
+    let request = Msg::FetchMany {
+        cache: SmolStr::new("prices"),
+        keys: vec![Bytes::from(vec![0u8; FETCH_MANY_KEY_BYTES / FETCH_MANY_KEYS]); FETCH_MANY_KEYS],
+        view_hash: u64::MAX,
+        budget_ms: u32::MAX,
+    };
+    assert!(encode(&request).expect("encodes").len() <= FETCH_MANY_REPLY_BUDGET);
+}
+
+/// The two cost constants bound what a reply's entries encode to.
+#[test]
+fn the_fetch_many_cost_constants_cover_the_widest_entries() {
+    let widest = WireRecord {
+        key: Bytes::from(vec![1u8; 200]),
+        value: Some(Bytes::from(vec![2u8; 70_000])),
+        ver: Hlc {
+            wall_ms: u64::MAX,
+            logical: u32::MAX,
+            node: NodeId::from(u64::MAX),
+        },
+        expires_at_ms: Some(u64::MAX),
+    };
+    let reply = |found: Vec<WireRecord>, missed: Vec<u32>| {
+        encode(&Msg::FetchManyReply {
+            found,
+            missed,
+            stale: Vec::new(),
+            answered: 1,
+        })
+        .expect("encodes")
+        .len()
+    };
+    let empty = reply(Vec::new(), Vec::new());
+    assert!(
+        reply(vec![widest], Vec::new()) - empty <= 200 + 70_000 + FETCH_MANY_RECORD_MAX_WIRE_LEN
+    );
+    assert_eq!(
+        reply(Vec::new(), vec![u32::MAX]) - empty,
+        FETCH_MANY_POSITION_MAX_WIRE_LEN
+    );
+}

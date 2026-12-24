@@ -137,6 +137,43 @@ pub(crate) enum FetchOutcome {
     Declined,
 }
 
+/// What a responder says about the keys of one
+/// [`crate::wire::Msg::FetchMany`]: the four fields of a
+/// [`crate::wire::Msg::FetchManyReply`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct FetchManyAnswer {
+    /// Records held for requested keys, matched by key bytes.
+    pub(crate) found: Vec<WireRecord>,
+    /// Positions that are definitive misses.
+    pub(crate) missed: Vec<u32>,
+    /// Positions with no record while the two view hashes differ.
+    pub(crate) stale: Vec<u32>,
+    /// How many of the request's keys, from the first, the answer covers.
+    pub(crate) answered: u32,
+}
+
+/// One reply to [`Mesh::fetch_many`], as the responder sent it: unvalidated
+/// peer data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FetchManyOutcome {
+    /// The responder answered for a leading run of the keys.
+    Answered(FetchManyAnswer),
+    /// The responder declined the whole request: it does not have the cache
+    /// open as a distribution-mode cache, or it reads this node's `Hello` as
+    /// older than [`crate::wire::PROTOCOL_FETCH_MANY`].
+    Declined,
+}
+
+/// A [`RequestHandler`]'s answer to a [`crate::wire::Msg::FetchMany`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FetchManyServe {
+    /// The answer for a leading run of the keys.
+    Answered(FetchManyAnswer),
+    /// The named cache is not open here or not a distribution-mode cache:
+    /// none of the keys is answered.
+    Unavailable,
+}
+
 /// How a donor answered [`Mesh::request_buckets`].
 pub(crate) enum BucketPull {
     /// The donor is transferring: its chunk stream.

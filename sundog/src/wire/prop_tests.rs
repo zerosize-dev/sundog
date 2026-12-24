@@ -136,6 +136,37 @@ fn msg_strategy() -> impl Strategy<Value = Msg> {
         Just(Msg::ReqDone),
         part_msg_strategy(),
         load_msg_strategy(),
+        fetch_many_msg_strategy(),
+    ]
+}
+
+/// The protocol-10 batch read variants.
+fn fetch_many_msg_strategy() -> impl Strategy<Value = Msg> {
+    prop_oneof![
+        (
+            smol_str_strategy(),
+            proptest::collection::vec(bytes_strategy(), 0..8),
+            any::<u64>(),
+            any::<u32>(),
+        )
+            .prop_map(|(cache, keys, view_hash, budget_ms)| Msg::FetchMany {
+                cache,
+                keys,
+                view_hash,
+                budget_ms,
+            }),
+        (
+            proptest::collection::vec(wire_record_strategy(), 0..8),
+            proptest::collection::vec(any::<u32>(), 0..8),
+            proptest::collection::vec(any::<u32>(), 0..8),
+            any::<u32>(),
+        )
+            .prop_map(|(found, missed, stale, answered)| Msg::FetchManyReply {
+                found,
+                missed,
+                stale,
+                answered,
+            }),
     ]
 }
 

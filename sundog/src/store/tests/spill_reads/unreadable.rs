@@ -548,3 +548,55 @@ async fn a_peer_write_below_a_spilled_record_of_another_value_type_drops_it_and_
     assert_digest_matches_full_recompute(&after).await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A fetch's read names the spilled key whose read failed, which
+/// `records_for` leaves out, and names nothing once the read works.
+#[tokio::test]
+async fn records_for_fetch_reports_a_spilled_key_it_cannot_read() {
+    let (shard, key, _value, dir) = replicated_with_one_spilled("fetch-read").await;
+    let resident = if key == 1 { 2 } else { 1 };
+    let keys: Vec<Bytes> = [key, resident, 3]
+        .iter()
+        .map(|k| Bytes::from(postcard::to_stdvec(k).expect("encodes")))
+        .collect();
+    let tier = Arc::clone(shard.engine.spill().expect("a tier"));
+    tier.fail_reads(true);
+
+    let (records, unreadable) = ShardOps::records_for_fetch(&shard, keys.clone()).await;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].key, keys[1]);
+    assert_eq!(unreadable, [keys[0].clone()]);
+    assert_eq!(ShardOps::records_for(&shard, keys.clone()).await, records);
+
+    tier.fail_reads(false);
+    let (records, unreadable) = ShardOps::records_for_fetch(&shard, keys.clone()).await;
+    assert_eq!(records.len(), 2);
+    assert_eq!(unreadable, Vec::<Bytes>::new());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A read that fails once is tried again: the fetch's read takes a second
+/// look at the key and returns its record.
+#[tokio::test]
+async fn records_for_fetch_takes_a_second_look_at_a_key_its_first_read_failed() {
+    let (shard, key, value, dir) = replicated_with_one_spilled("fetch-second-look").await;
+    let key_bytes = Bytes::from(postcard::to_stdvec(&key).expect("encodes"));
+    let tier = Arc::clone(shard.engine.spill().expect("a tier"));
+
+    tier.fail_next_reads(1);
+    let (records, unreadable) = ShardOps::records_for_fetch(&shard, vec![key_bytes.clone()]).await;
+    assert_eq!(unreadable, Vec::<Bytes>::new());
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].key, key_bytes);
+    assert_eq!(
+        records[0].value.as_deref(),
+        Some(postcard::to_stdvec(&value).expect("encodes").as_slice())
+    );
+
+    // Two failures in a row are the two looks: the key is held, not read.
+    tier.fail_next_reads(2);
+    let (records, unreadable) = ShardOps::records_for_fetch(&shard, vec![key_bytes.clone()]).await;
+    assert_eq!(records, Vec::<WireRecord>::new());
+    assert_eq!(unreadable, [key_bytes]);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -259,6 +259,15 @@ pub trait ShardOps: Send + Sync {
     /// entries and tombstones alike, answering an `AePull`.
     fn records_for(&self, keys: Vec<Bytes>) -> BoxFuture<'_, Vec<WireRecord>>;
 
+    /// [`ShardOps::records_for`] for a fetch: the records, and the keys
+    /// among `keys` this shard holds but could not read right now, a
+    /// spilled entry whose disk read failed or found its region rotated.
+    /// Such a key is no miss. Default: `records_for` and no unreadable
+    /// keys, for a shard that reads everything it holds from memory.
+    fn records_for_fetch(&self, keys: Vec<Bytes>) -> BoxFuture<'_, (Vec<WireRecord>, Vec<Bytes>)> {
+        Box::pin(async move { (self.records_for(keys).await, Vec::new()) })
+    }
+
     /// Drops from `records`, the set a sync is about to send a peer, every
     /// record that cannot travel in one frame. A frame holds at most
     /// [`crate::wire::MAX_FRAME`] bytes, and a record that does not fit

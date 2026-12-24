@@ -76,7 +76,10 @@ pub(crate) const REPLICATE_BATCH_COUNT: usize = 4096;
 ///   [`PROTOCOL_INVALIDATION_FOLD`].
 /// - 9: A reply to [`Msg::AeEntries`] may carry one bucket's listing across
 ///   several [`Msg::AeBucket`] messages. See [`PROTOCOL_AE_LISTING_CHUNKS`].
-pub const PROTOCOL_VERSION: u16 = 9;
+/// - 10: Distribution-mode reads of many keys in one request. Adds
+///   [`Msg::FetchMany`] and [`Msg::FetchManyReply`]. See
+///   [`PROTOCOL_FETCH_MANY`].
+pub const PROTOCOL_VERSION: u16 = 10;
 
 /// The oldest peer protocol this build still serves in full.
 pub const MIN_PROTOCOL_VERSION: u16 = 1;
@@ -148,6 +151,27 @@ pub const PROTOCOL_INVALIDATION_FOLD: u16 = 8;
 /// message per bucket, since that peer would read each message as the whole
 /// bucket.
 pub const PROTOCOL_AE_LISTING_CHUNKS: u16 = 9;
+
+/// The protocol that introduced [`Msg::FetchMany`] and
+/// [`Msg::FetchManyReply`]. A requester sends `FetchMany` only to a peer
+/// that speaks it, and asks an older owner one [`Msg::Fetch`] per key. A
+/// responder answers a `FetchMany` from a connection whose `Hello` names an
+/// older protocol with [`Msg::FetchDeclined`].
+pub const PROTOCOL_FETCH_MANY: u16 = 10;
+
+/// The most keys one [`Msg::FetchMany`] carries.
+pub const FETCH_MANY_KEYS: usize = 4096;
+
+/// The most key bytes one [`Msg::FetchMany`] carries. A single key larger
+/// than this travels alone.
+pub const FETCH_MANY_KEY_BYTES: usize = 256 * 1024;
+
+/// Byte budget of one [`Msg::FetchManyReply`], charged with every record
+/// (its key, value and `FETCH_MANY_RECORD_MAX_WIRE_LEN`) and every listed
+/// position (`FETCH_MANY_POSITION_MAX_WIRE_LEN`). A record larger than the
+/// budget travels only as the first position of a reply that lists nothing
+/// else, and only when that reply fits [`MAX_FRAME`].
+pub const FETCH_MANY_REPLY_BUDGET: usize = MAX_FRAME / 2;
 
 /// The `cluster` a [`Msg::Hello`] carries when its sender names none: a
 /// peer older than [`PROTOCOL_CLUSTER_ID`], or a bare [`crate::net::Mesh`]
@@ -628,6 +652,41 @@ pub enum Msg {
         /// The version of the entry the reading node found.
         ver: Hlc,
     },
+    /// Distribution-mode read of many keys from one owner, carrying the
+    /// requester's `view_hash` for the epoch check. Answered by one
+    /// [`Msg::FetchManyReply`], or by [`Msg::FetchDeclined`] when the
+    /// responder answers none of the keys. Holds at most
+    /// [`FETCH_MANY_KEYS`] keys and [`FETCH_MANY_KEY_BYTES`] of key bytes,
+    /// a single larger key aside. Introduced in protocol 10.
+    FetchMany {
+        /// The cache's name.
+        cache: SmolStr,
+        /// The postcard-encoded cache keys.
+        keys: Vec<Bytes>,
+        /// The requester's ownership-view hash.
+        view_hash: u64,
+        /// How long the responder may spend reading before it answers with
+        /// what it has, in milliseconds.
+        budget_ms: u32,
+    },
+    /// Answers [`Msg::FetchMany`] in one message. The reply covers the
+    /// request's first `answered` keys; the responder did not read the keys
+    /// from `answered` on, because the reply was full or its time was up. A
+    /// covered key that has no record in `found` and whose position is in
+    /// neither `missed` nor `stale` is declined: the responder cannot vouch
+    /// for it. Introduced in protocol 10.
+    FetchManyReply {
+        /// Records held for requested keys in parts the responder trusts,
+        /// live or tombstone, matched to the request by key bytes.
+        found: Vec<WireRecord>,
+        /// Positions in the request's `keys` that are definitive misses.
+        missed: Vec<u32>,
+        /// Positions with no record in a trusted part while the two view
+        /// hashes differ.
+        stale: Vec<u32>,
+        /// How many of the request's keys, from the first, the reply covers.
+        answered: u32,
+    },
 }
 
 /// Frame discriminant: everything after this byte is a postcard-encoded
@@ -723,6 +782,15 @@ pub(crate) const CELL_MAX_WIRE_LEN: usize = 5 + 10 + 10 + 5 + 10 + 10;
 /// `logical` and `node`, and the expiry's presence tag and `u64`, each at its
 /// maximum varint width.
 pub(crate) const LOADED_RECORD_MAX_WIRE_LEN: usize = 10 + (1 + 10) + (10 + 5 + 10) + (1 + 10);
+
+/// The widest postcard encoding of one found [`WireRecord`] of a
+/// [`Msg::FetchManyReply`], beyond its key's and value's own bytes: the
+/// same record form [`LOADED_RECORD_MAX_WIRE_LEN`] bounds.
+pub(crate) const FETCH_MANY_RECORD_MAX_WIRE_LEN: usize = LOADED_RECORD_MAX_WIRE_LEN;
+
+/// The widest postcard encoding of one position in the `missed` or `stale`
+/// list of a [`Msg::FetchManyReply`]: a `u32` varint.
+pub(crate) const FETCH_MANY_POSITION_MAX_WIRE_LEN: usize = 5;
 
 /// The widest postcard encoding of one `uncached` pair of a [`Msg::Loaded`]
 /// reply, beyond the key's and value's own bytes: the two lengths.

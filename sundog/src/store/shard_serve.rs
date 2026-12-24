@@ -615,6 +615,18 @@ where
         }
     }
 
+    /// The outbound-serving guard at the key level: `keys` without those
+    /// whose part this shard neither owns nor is releasing.
+    fn resident_keys(&self, keys: Vec<Bytes>) -> Vec<Bytes> {
+        match self.residency_check() {
+            Some(residency) => keys
+                .into_iter()
+                .filter(|k| Self::is_resident_part(&residency, PartId::of_key(k.as_ref())))
+                .collect(),
+            None => keys,
+        }
+    }
+
     /// `records` plus the `spilled` entries read off-lock, behind the
     /// tier's read semaphore and dropped if the read fails; the one spilled
     /// read [`ShardOps::records_for`] and [`Shard::fan_out_records`] share.
@@ -903,16 +915,8 @@ where
     /// repopulate RAM as fast as eviction drains it.
     fn records_for(&self, keys: Vec<Bytes>) -> BoxFuture<'_, Vec<WireRecord>> {
         let now = self.now_ms();
-        // The outbound-serving guard, at the key level: a key whose bucket
-        // this shard neither owns nor is releasing is dropped from the
-        // request before it ever reaches `engine`.
-        let keys = match self.residency_check() {
-            Some(residency) => keys
-                .into_iter()
-                .filter(|k| Self::is_resident_part(&residency, PartId::of_key(k.as_ref())))
-                .collect(),
-            None => keys,
-        };
+        // A key this shard does not serve never reaches `engine`.
+        let keys = self.resident_keys(keys);
         #[cfg(feature = "spill")]
         {
             let (records, spilled) = self.engine.records_for_or_spilled(&keys, now);
@@ -925,6 +929,43 @@ where
                 .filter_map(|key_bytes| self.engine.record_for(key_bytes.as_ref(), now))
                 .collect();
             Box::pin(async move { recs })
+        }
+    }
+
+    /// A spilled entry whose read yields no record gets one more look: by
+    /// then it can be resident, deleted, or spilled at another place, as an
+    /// entry is whose region rotated under the first read. Every entry that
+    /// still yields no record is reported as unreadable, whatever stopped the
+    /// read, an entry the first read dropped as damaged included. Without the
+    /// `spill` feature nothing is.
+    fn records_for_fetch(&self, keys: Vec<Bytes>) -> BoxFuture<'_, (Vec<WireRecord>, Vec<Bytes>)> {
+        #[cfg(feature = "spill")]
+        {
+            let keys = self.resident_keys(keys);
+            let (records, spilled) = self.engine.records_for_or_spilled(&keys, self.now_ms());
+            Box::pin(async move {
+                let mut unreadable: Vec<Bytes> =
+                    spilled.iter().map(|pointer| pointer.0.clone()).collect();
+                let mut records = self.with_spilled_reads(records, spilled).await;
+                let held = |records: &[WireRecord], unreadable: &mut Vec<Bytes>| {
+                    let got: HashSet<&Bytes> = records.iter().map(|rec| &rec.key).collect();
+                    unreadable.retain(|key| !got.contains(key));
+                };
+                held(&records, &mut unreadable);
+                if !unreadable.is_empty() {
+                    let (resident, spilled) = self
+                        .engine
+                        .records_for_or_spilled(&unreadable, self.now_ms());
+                    let again = self.with_spilled_reads(resident, spilled).await;
+                    held(&again, &mut unreadable);
+                    records.extend(again);
+                }
+                (records, unreadable)
+            })
+        }
+        #[cfg(not(feature = "spill"))]
+        {
+            Box::pin(async move { (self.records_for(keys).await, Vec::new()) })
         }
     }
 

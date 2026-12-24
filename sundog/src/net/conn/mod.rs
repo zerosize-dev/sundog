@@ -33,11 +33,13 @@ pub(super) use admit::Admission;
 #[cfg(all(test, not(feature = "sim")))]
 pub(crate) use admit::HELLO_TIMEOUT;
 pub(super) use framing::{recv_msg, send_msg};
+#[cfg(all(test, not(feature = "sim")))]
+pub(super) use pool::REQ_CONN_MAX_REQUESTS;
 pub(super) use pool::{ReqPool, ReusedProbe, probe_reused};
 pub(super) use reply::{
     Reply, bucket_stream, collect_ae_buckets, collect_ae_mismatches, collect_ae_part_replies,
-    collect_ae_round_scoped, collect_fetch_reply, collect_load_reply, collect_pulled_records,
-    state_stream,
+    collect_ae_round_scoped, collect_fetch_many_reply, collect_fetch_reply, collect_load_reply,
+    collect_pulled_records, state_stream,
 };
 #[cfg(all(test, not(feature = "sim")))]
 pub(crate) use serve::UNAVAILABLE_VIEW_HASH;

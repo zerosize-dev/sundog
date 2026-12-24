@@ -2,22 +2,23 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use futures::stream::{self, BoxStream, StreamExt as _};
 use smol_str::SmolStr;
+use tokio::time::Instant;
 
-use super::{ShardRegistry, ShardRegistryExt, Warmth};
+use super::{ShardRegistry, ShardRegistryExt, Warmth, fetch_serve};
 use crate::explain::ServeVerdict;
-use crate::net::{AeServeOutcome, FetchServe, RequestHandler, StServe};
+use crate::net::{AeServeOutcome, FetchManyServe, FetchServe, RequestHandler, StServe};
 use crate::ownership::{Granularity, parts_of_wire_id};
 use crate::store::LoadServe;
 use crate::store::{
     BucketDigest, BucketLen, BucketPart, BucketPartDigests, KeyVersion, PartId, PartMask, ShardOps,
     chunk_records_for_snapshot,
 };
-use crate::verdict;
 use crate::wire::{self, WireRecord};
 
 /// Answers inbound state-transfer/anti-entropy requests over this cluster's
@@ -191,28 +192,39 @@ impl RequestHandler for ClusterRequestHandler {
             let Some(shard) = self.lookup(&cache) else {
                 return FetchServe::Unavailable;
             };
-            let Some(local_hash) = shard.ownership_view_hash() else {
+            let Some(mut run) = fetch_serve::serve_run(shard.as_ref(), &[key], view_hash).await
+            else {
                 return FetchServe::Unavailable;
             };
-            let part = PartId::of_key(&key);
-            // Both marks are read before the record, so a pull landing
-            // during the read cannot clear a cold mark this answer then
-            // trusts. A distrusted part reads nothing: it declines even a
-            // hit.
-            let distrusted = shard.is_unverified_part(part);
-            let cold = shard.is_cold_part(part);
-            let rec = if distrusted {
-                None
-            } else {
-                shard.records_for(vec![key]).await.into_iter().next()
+            match run.answers.pop().flatten() {
+                Some((verdict, rec)) => serve_reply(verdict, rec, run.local_hash),
+                // Held and not readable now: declined, never a miss.
+                None => FetchServe::Unavailable,
+            }
+        })
+    }
+
+    fn fetch_many(
+        &self,
+        cache: SmolStr,
+        keys: Vec<Bytes>,
+        view_hash: u64,
+        budget: Duration,
+    ) -> BoxFuture<'_, FetchManyServe> {
+        Box::pin(async move {
+            let started = Instant::now();
+            let Some(shard) = self
+                .lookup(&cache)
+                .filter(|shard| shard.ownership_view_hash().is_some())
+            else {
+                return FetchManyServe::Unavailable;
             };
-            let verdict = verdict::fetch_serve_verdict(verdict::ServeInputs {
-                distrusted,
-                served: rec.is_some(),
-                views_match: local_hash == view_hash,
-                cold,
-            });
-            serve_reply(verdict, rec, local_hash)
+            FetchManyServe::Answered(
+                fetch_serve::serve_many(shard.as_ref(), &keys, view_hash, budget, || {
+                    started.elapsed()
+                })
+                .await,
+            )
         })
     }
 

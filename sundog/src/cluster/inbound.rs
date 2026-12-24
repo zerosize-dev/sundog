@@ -346,6 +346,8 @@ pub(super) async fn inbound_loop(
                 | Msg::AePartSketch { .. }
                 | Msg::StUnavailable { .. }
                 | Msg::Fetch { .. }
+                | Msg::FetchMany { .. }
+                | Msg::FetchManyReply { .. }
                 | Msg::FetchReply { .. }
                 | Msg::FetchDeclined { .. }
                 | Msg::AeDigestScoped { .. }

@@ -15,6 +15,7 @@ pub(crate) mod anti_entropy;
 pub(crate) mod closing;
 pub(crate) mod crdt_compact;
 pub(crate) mod fan_out;
+mod fetch_serve;
 mod handler;
 mod inbound;
 mod mesh_feed;
