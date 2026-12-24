@@ -537,23 +537,33 @@ fn count_pull_timeout(cache: &SmolStr) {
     .increment(1);
 }
 
-/// The parts of `unfinished` a retry pulls: those `view` owns with a
+/// The parts of `wanted` (those a pull planned and did not land, and those
+/// that dropped a damaged record) a retry pulls: those `view` owns with a
 /// co-owner to pull from and that are still cold, in ascending part order.
 /// A part owned alone is left to [`sole_owned`], which serves it once its
 /// absent co-owners have been gone for `state_transfer_budget`; a part
 /// `view` does not own is left to the next view change, which plans it
 /// afresh. Pure; unit tested directly.
 pub(crate) fn retry_parts(
-    unfinished: &PartSet,
+    wanted: &PartSet,
     view: &OwnershipView,
     is_cold: impl Fn(PartId) -> bool,
 ) -> Vec<PartId> {
-    let mut parts: Vec<PartId> = unfinished
+    let mut parts: Vec<PartId> = wanted
         .iter()
         .filter(|&part| view.owns(part) && view.owners_of(part).len() > 1 && is_cold(part))
         .collect();
     parts.sort_unstable();
     parts
+}
+
+/// The parts one `ae_interval` tick works on: those a pull planned and did
+/// not land (`unfinished`), and those that dropped a damaged record
+/// (`damaged`). A damaged part stays out of `unfinished`, which the next view
+/// change replans and marks stale. Pure; unit tested directly.
+pub(crate) fn tick_wanted(unfinished: &PartSet, mut damaged: PartSet) -> PartSet {
+    damaged.extend(unfinished.iter());
+    damaged
 }
 
 /// The parts of `unfinished` that are still cold: what the next view change
@@ -1200,7 +1210,10 @@ fn owners_needing_confirmation(
 /// A pull that runs out `state_transfer_budget` leaves its parts cold, and the
 /// same tick pulls them again, after the release pass, until they land
 /// ([`retry_parts`]). A cancel or a newly published view ends a retry
-/// at once, and the view change replans whatever is still cold. Every
+/// at once, and the view change replans whatever is still cold. The same
+/// tick pulls each owned part with a co-owner that dropped a damaged record
+/// ([`ResidencySet::damaged_parts`]) until a pull of it lands, and serves
+/// one with no other owner as [`sole_owned`] allows ([`tick_wanted`]). Every
 /// timed-out view-change pull and retry counts under
 /// `sundog_rebalance_pull_timeouts_total{cache}` ([`count_pull_timeout`]).
 #[expect(
@@ -1353,12 +1366,13 @@ pub(crate) async fn rebalance_task(
             _ = ticker.tick() => {
                 // Parts that landed, by a pull of any kind, are not replanned.
                 unfinished = still_cold(unfinished.iter(), |part| residency.is_cold(part));
+                let wanted = tick_wanted(&unfinished, residency.damaged_parts());
                 // A part held cold for an absent co-owner serves once that
                 // absence outlasts `budget`, the same bound a pull waits for
                 // a donor, or is pulled on the view change its return brings.
-                if !unfinished.is_empty() {
+                if !wanted.is_empty() {
                     let view = ownership.current();
-                    let held: Vec<PartId> = unfinished
+                    let held: Vec<PartId> = wanted
                         .iter()
                         .filter(|&part| view.owners_of(part).len() == 1 && view.owns(part))
                         .collect();
@@ -1485,13 +1499,13 @@ pub(crate) async fn rebalance_task(
                 }
                 // Last in the tick, so a pull that keeps timing out never
                 // holds a release behind it: parts a pull planned and did not
-                // land are pulled again, preempted by a cancel or a view
-                // change.
-                let retry = retry_parts(&unfinished, &ownership.current(), |part| {
+                // land, and parts that dropped a damaged record, are pulled,
+                // preempted by a cancel or a view change.
+                let retry = retry_parts(&wanted, &ownership.current(), |part| {
                     residency.is_cold(part)
                 });
                 if !retry.is_empty() {
-                    tracing::debug!(cache = %cache, count = retry.len(), "parts still cold after a pull that did not land; retrying");
+                    tracing::debug!(cache = %cache, count = retry.len(), "parts cold after a pull that did not land or a dropped damaged record; pulling");
                     let end = run_retry(
                         PullRequest {
                             cluster: &cluster,

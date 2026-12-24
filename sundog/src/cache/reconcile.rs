@@ -129,6 +129,9 @@ async fn reconcile_against_peer(
         started.elapsed(),
         &budget,
     ) {
+        // Opened before the round compares digests: a record dropped after
+        // that keeps its part's marks.
+        let ticket = residency.open_pull();
         let outcome =
             anti_entropy::run_round_for_parts(mesh, shard_ops, cache, peer, &still_diverging).await;
         if outcome.failed {
@@ -140,9 +143,16 @@ async fn reconcile_against_peer(
         bytes_moved += outcome.bytes_moved;
         let (converged, diverging) = split_round_result(&still_diverging, &outcome);
         if !converged.is_empty() {
-            // Cleared per part once its digest matches, not held back for the rest.
-            residency.mark_serving(&converged);
-            reconciled.extend(converged.iter().copied());
+            // Cleared per part once its digest matches, not held back for the
+            // rest. A part the ticket gave up keeps its marks and is left out,
+            // so the caller pulls it.
+            ticket.mark_serving(&converged);
+            reconciled.extend(
+                converged
+                    .iter()
+                    .copied()
+                    .filter(|&part| !residency.is_cold(part) && !residency.is_unverified(part)),
+            );
         }
         tracing::info!(
             cache = %cache,

@@ -74,15 +74,25 @@ fail their checksum, lie past the end of a region file cut short, or no
 longer decode as the cache's value type, as after a value type change across
 a warm reopen. A `get` drops it, and so do the reads a `fetch` or
 `fetch_many` makes of this node's copy, anti-entropy, state transfer and a
-fetch answer. The node stops counting and advertising the key, and once it
-has dropped the entry it answers as for a key it does not hold until a peer
-supplies it again. A conflict resolution whose resolver reads values drops it
-too, and the incoming write meets no stored side; an entry that has expired
-or gone idle keeps its version instead, as a readable one does. No tombstone
-is written, so a `Replicated` or `Distributed` peer that holds the key
-supplies it again through anti-entropy; in a `Local` or `Invalidation` cache
-the drop is a plain miss. A read that fails with any other I/O error keeps the
-entry, and the next read tries again.
+fetch answer. The node stops counting and advertising the key. A conflict
+resolution whose resolver reads values drops it too, and the incoming write
+meets no stored side; an entry that has expired or gone idle keeps its version
+instead, as a readable one does. A read that fails with any other I/O error
+keeps the entry, and the next read tries again.
+
+What the node answers for a dropped key depends on the mode:
+
+- `Distributed`: the key's part counts as cold until the node pulls it from a
+  co-owner, so `fetch` and `fetch_many` ask the other owners and the node
+  declines a peer's miss. A part with no other owner serves again as
+  [Guarantees](guarantees.md#reads-while-ownership-moves) describes.
+- `Replicated`: a miss until anti-entropy supplies the key, since a read asks
+  no other node.
+- `Local` and `Invalidation`: a plain miss.
+
+No tombstone is written, so a `Replicated` or `Distributed` peer that holds
+the key supplies it again through anti-entropy, and a `Distributed` node also
+through its pull of the part.
 
 `get` and `get_many` have no error to return and read an entry they cannot
 read as a miss. `get_or_load` on an owner of the key takes it as a miss as

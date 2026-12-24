@@ -36,10 +36,14 @@ All notable changes to this project are documented in this file. Format follows
   its own `fetch` and `fetch_many` ask the key's other owners and return
   `CacheError::FetchUnavailable` when none of them can answer. An entry kept
   after an I/O error is treated this way by every fetch. A damaged or
-  undecodable entry is treated this way by the fetch that finds it; once it is
-  dropped, the node answers as for a key it does not hold until a peer
-  supplies it again. `get` and `get_many` have no error to return and read
-  such an entry as a miss.
+  undecodable entry is treated this way by the fetch that finds it. `get` and
+  `get_many` have no error to return and read such an entry as a miss.
+- **A dropped damaged record is not answered as a miss.** A `Distributed`
+  owner that dropped a damaged spilled record answered a miss for a key a
+  co-owner still held. It counts the key's part as cold until it has pulled
+  the part from a co-owner again: for a key of the part it does not hold, its
+  fetches ask the other owners and it declines a peer's miss. A part with no
+  other owner serves what it holds, as any cold part with no other owner does.
 - **Frames queued for a peer that leaves are always counted.** When the
   failure detector dropped a peer, `sundog_backlog_dropped_total{peer}`
   sometimes missed the frames still queued for it, and the peer then came

@@ -262,6 +262,86 @@ async fn reconcile_warm_buckets_clears_cold_once_a_real_round_against_a_live_co_
     b.shutdown().await;
 }
 
+/// A record dropped after a round compared digests is not vouched for by
+/// that round: its part keeps its marks, the other parts serve.
+#[cfg(feature = "spill")]
+#[tokio::test]
+async fn a_part_damaged_while_a_round_runs_stays_cold() {
+    let name = SmolStr::new("reconcile-damaged");
+
+    let b = Cluster::builder("cache-it-reconcile-damaged")
+        .seeds(std::iter::empty())
+        .config(patient_config())
+        .build()
+        .await
+        .expect("b builds");
+    let _cache_b = b
+        .cache::<u32, String>(name.clone())
+        .mode(Mode::distributed())
+        .open()
+        .await
+        .expect("b opens alone");
+    let c = Cluster::builder("cache-it-reconcile-damaged")
+        .seeds([b.local_gossip_addr()])
+        .config(patient_config())
+        .build()
+        .await
+        .expect("c builds");
+    wait_for_peer_count(&b, 1).await;
+    wait_for_peer_count(&c, 1).await;
+    c.advertise_cache_mode(&name, Mode::distributed());
+
+    let (shard_ops_c, distributed_c) = distributed_context_for_test(&c, &name);
+    let warm_parts: Vec<PartId> = distributed_c.ownership.current().owned_parts().collect();
+    let reconcile = || {
+        reconcile_warm_buckets(
+            &c,
+            &shard_ops_c,
+            &name,
+            &distributed_c.ownership,
+            &distributed_c.residency,
+            &warm_parts,
+        )
+    };
+    // Every round is answered `Stale` until b's view takes c in.
+    wait_until(CONVERGE, "a round against b reconciles", async || {
+        reconcile().await.len() == warm_parts.len()
+    })
+    .await;
+
+    let damaged = warm_parts[0];
+    distributed_c.residency.mark_cold(&warm_parts);
+    {
+        let mut round = std::pin::pin!(reconcile());
+        assert!(
+            futures::poll!(round.as_mut()).is_pending(),
+            "the round waits for b's digests"
+        );
+        distributed_c.residency.mark_damaged(damaged);
+        let reconciled = round.await;
+        assert!(
+            !reconciled.contains(&damaged),
+            "the damaged part is left for the pull"
+        );
+        assert!(
+            warm_parts[1..].iter().all(|part| reconciled.contains(part)),
+            "the other parts are reconciled"
+        );
+    }
+
+    assert!(distributed_c.residency.is_cold(damaged));
+    assert!(distributed_c.residency.damaged_parts().contains(damaged));
+    assert!(
+        warm_parts[1..]
+            .iter()
+            .all(|&part| !distributed_c.residency.is_cold(part)),
+        "the other parts matched and serve"
+    );
+
+    c.shutdown().await;
+    b.shutdown().await;
+}
+
 /// Pins [`reconcile_warm_buckets`]'s per-peer processing: three real
 /// nodes so `c`'s warm buckets split across two live co-owners (`b` and
 /// `d`), and one call converges every bucket regardless of which peer

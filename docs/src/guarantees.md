@@ -457,8 +457,7 @@ While `Distributed` nodes join, leave or crash, `fetch` answers one of
 three things for a key:
 
 - its current value, from an owner that holds it;
-- `Ok(None)`, only when the key is absent or deleted, or an owner dropped
-  its damaged record of the key (below);
+- `Ok(None)`, only when the key is absent or deleted;
 - `CacheError::FetchUnavailable`, when no reachable owner can vouch for the
   key yet, for example while every owner is still pulling its part.
 
@@ -473,12 +472,19 @@ either.
 An entry spilled to a node's disk that the node cannot read never answers a
 fetch. `fetch` and `fetch_many` on that node ask the key's other owners, as
 for a cold part, and end in `CacheError::FetchUnavailable` when none of them
-can answer; the node declines a peer's fetch of it. Two reads still answer a
-miss for such a key while another owner holds it. `get` and `get_many` ask no
-other node and have no error to return, so the entry is a miss to them for as
-long as it cannot be read. A damaged record is dropped by the read that finds
-it, and from then until anti-entropy brings the key back the node holds
-nothing for it and answers a miss, to its own `fetch` and to a peer's.
+can answer; the node declines a peer's fetch of it. `get` and `get_many` ask
+no other node and have no error to return, so such a key is a miss to them
+until this node holds a copy it can read. A damaged record is dropped by the
+read that finds it, and the node counts the key's part as cold until it pulls
+the part from a co-owner, which it attempts every anti-entropy interval:
+meanwhile its `fetch` asks the other owners and it declines a peer's miss. A
+warm-up that gives up on missed pulls (below) does not serve such a part. A
+part with no other owner serves again within an anti-entropy interval, or,
+where the failure detector dropped a member that would co-own it, once that
+member has been gone for `state_transfer_budget`. A donor that drops a
+damaged record while a pull is reading its part can complete that pull without
+the key, and the node that pulled answers a miss for it until anti-entropy
+brings it over.
 
 A change of owners never makes `fetch` or `fetch_many` return a miss for a
 key a live owner holds. It can make them return a stale value, an older one

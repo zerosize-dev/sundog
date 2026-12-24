@@ -3,6 +3,8 @@
 use std::time::{Duration, Instant};
 
 use super::*;
+use crate::ownership::ResidencySet;
+use crate::store::PartId;
 use crate::store::spill::{SpillReadAt, Unreadable};
 
 mod flush_slots;
@@ -255,6 +257,8 @@ fn install_new_creates_a_fresh_spilled_entry_readable_via_read_record_and_folds_
 fn drop_unreadable_spilled_drops_only_the_entry_still_spilled_at_that_pointer() {
     // No tier is read: the entry points wherever install_new says it does.
     let engine = Engine::<u32, String>::new(u64::MAX, None, None, None);
+    let residency = Arc::new(ResidencySet::new());
+    engine.set_residency(Arc::clone(&residency));
     let key = 7u32;
     let kb = key_bytes(key);
     let hash = hash_key_bytes(kb.as_ref());
@@ -292,8 +296,15 @@ fn drop_unreadable_spilled_drops_only_the_entry_still_spilled_at_that_pointer() 
         "another key's read never drops this entry"
     );
     assert_eq!(engine.debug_totals().0, 1, "nothing dropped yet");
+    let part = PartId::from_hash(hash);
+    assert!(
+        !residency.is_cold(part) && residency.damaged_parts().is_empty(),
+        "a refused drop marks nothing"
+    );
 
     assert!(engine.drop_unreadable_spilled(kb.as_ref(), hash, loc, Unreadable::Damaged));
+    assert!(residency.is_cold(part), "a drop marks the key's part cold");
+    assert!(residency.damaged_parts().contains(part));
     assert_eq!(
         engine.debug_totals(),
         (0, 0),

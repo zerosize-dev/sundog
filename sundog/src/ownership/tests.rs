@@ -1458,3 +1458,70 @@ fn residency_set_flap_resets_the_release_clock_instead_of_accumulating() {
         "a flap resets the release clock rather than letting it accumulate across the gap"
     );
 }
+
+#[cfg(feature = "spill")]
+#[test]
+fn mark_damaged_marks_a_part_cold_and_queues_it() {
+    let set = ResidencySet::new();
+    assert!(set.damaged_parts().is_empty());
+
+    set.mark_damaged(p(1));
+    assert!(set.is_cold(p(1)));
+    assert_eq!(set.damaged_parts().iter().collect::<Vec<_>>(), [p(1)]);
+    assert!(!set.is_cold(p(2)), "another part is untouched");
+    assert_eq!(
+        set.damaged_parts().iter().collect::<Vec<_>>(),
+        [p(1)],
+        "reading the set drains nothing"
+    );
+
+    set.mark_serving(&[p(1)]);
+    assert!(!set.is_cold(p(1)));
+    assert!(set.damaged_parts().is_empty());
+}
+
+#[cfg(feature = "spill")]
+#[test]
+fn a_pull_ticket_open_at_the_damage_does_not_vouch_for_the_part() {
+    let set = Arc::new(ResidencySet::new());
+    let early = set.open_pull();
+    set.mark_damaged(p(1));
+    early.mark_serving(&[p(1)]);
+    assert!(
+        set.is_cold(p(1)) && set.damaged_parts().contains(p(1)),
+        "the pull can have read its donor before the drop"
+    );
+
+    set.open_pull().mark_serving(&[p(1)]);
+    assert!(!set.is_cold(p(1)) && set.damaged_parts().is_empty());
+}
+
+#[cfg(feature = "spill")]
+#[test]
+fn the_warm_up_give_up_leaves_a_damaged_part_cold() {
+    let set = ResidencySet::new();
+    set.mark_cold(&[p(2)]);
+    set.mark_damaged(p(1));
+    let planned = PartSet::from_iter([p(1), p(2)]);
+
+    set.mark_planned_serving(&planned);
+    assert!(set.is_cold(p(1)) && set.damaged_parts().contains(p(1)));
+    assert!(!set.is_cold(p(2)), "the other planned part serves");
+}
+
+#[cfg(feature = "spill")]
+#[test]
+fn the_warm_up_give_up_lets_a_damaged_replayed_part_settle_from_a_cold_donor() {
+    let set = ResidencySet::new();
+    set.mark_cold(&[p(1)]);
+    set.mark_unverified(&[p(1)]);
+    set.mark_stale(&[p(1)]);
+    set.mark_damaged(p(1));
+
+    set.mark_planned_serving(&PartSet::from_iter([p(1)]));
+    assert!(set.is_cold(p(1)) && set.damaged_parts().contains(p(1)));
+    assert!(
+        !set.is_replayed(p(1)) && !set.is_unverified(p(1)),
+        "nothing holds the part back once every donor is cold"
+    );
+}

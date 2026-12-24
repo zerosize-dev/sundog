@@ -154,6 +154,46 @@ fn read_spilled_for_conflict_tells_a_value_from_a_record_no_read_can_use() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A conditional apply over a damaged record drops it under its own write
+/// lock and marks the key's part damaged.
+#[test]
+fn a_conditional_apply_over_a_damaged_record_marks_the_part() {
+    let dir = temp_dir("conflict-drop-current");
+    let (engine, tier, kb, _loc) = spilled_at_five(&dir, "conflict-drop-current", "stored-value");
+    let residency = Arc::new(ResidencySet::new());
+    engine.set_residency(Arc::clone(&residency));
+    damage(&dir, b"stored-value");
+    let hash = hash_key_bytes(kb.as_ref());
+
+    let value = "newer".to_string();
+    let encoded = Bytes::from(postcard::to_stdvec(&value).expect("encodes"));
+    let outcome = engine.apply_if_current(
+        (
+            hash,
+            1,
+            kb.clone(),
+            hlc(6, 1),
+            Incoming::Put {
+                value,
+                expires_at_ms: None,
+                encoded,
+            },
+        ),
+        hlc(5, 1),
+        &ReadsValues,
+        60_000,
+        600_000,
+        0,
+    );
+
+    assert!(matches!(outcome, Some(ApplyOutcome::Put { .. })));
+    assert!(residency.damaged_parts().contains(PartId::from_hash(hash)));
+    assert_dropped(&engine, 1, 0);
+
+    tier.close();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A write below the version of a spilled entry whose record fails its
 /// checksum lands: the apply drops the entry, which would otherwise win the
 /// collision with no value to show, and the write meets no stored side.

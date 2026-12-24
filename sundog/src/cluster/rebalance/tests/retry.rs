@@ -53,6 +53,16 @@ impl Rig {
     /// Builds both nodes, spawns `rebalance_task` on the first with
     /// `disown_grace`, and returns once the pull of `gained` is under way.
     async fn start(cluster_name: &'static str, budget: Duration, disown_grace: Duration) -> Self {
+        Self::start_over(cluster_name, budget, disown_grace, empty_shard()).await
+    }
+
+    /// [`Rig::start`] with `shard` as the shard `rebalance_task` works on.
+    async fn start_over(
+        cluster_name: &'static str,
+        budget: Duration,
+        disown_grace: Duration,
+        shard: Arc<dyn ShardOps>,
+    ) -> Self {
         let cluster = Cluster::builder(cluster_name)
             .seeds(std::iter::empty())
             .config(config(budget))
@@ -97,7 +107,7 @@ impl Rig {
         let cancel = CancellationToken::new();
         let task = tokio::spawn(rebalance_task(
             cluster.clone(),
-            empty_shard(),
+            shard,
             tracker,
             Arc::clone(&residency),
             name.clone(),
@@ -265,6 +275,123 @@ async fn rebalance_task_retries_a_timed_out_pull_every_ae_interval() {
         .expect("the task does not panic");
     rig.donor.shutdown().await;
     rig.cluster.shutdown().await;
+}
+
+/// A part that drops a damaged record is cold until the tick pulls it from
+/// its co-owner. The part damaged here is one this node owns through both
+/// views, so no view-change pull plans it and only the damage can get it
+/// pulled.
+#[cfg(feature = "spill")]
+#[tokio::test]
+async fn the_tick_pulls_a_damaged_part_from_its_co_owner() {
+    let rig = Rig::start(
+        "rebalance-unit-test-damaged",
+        Duration::from_millis(600),
+        Duration::from_secs(3600),
+    )
+    .await;
+    let phantom = NodeId::from(u64::MAX);
+    let first = part_view(&rig.cluster, vec![rig.cluster.node_id(), phantom], 1);
+    let kept = rig
+        .full
+        .owned_parts()
+        .find(|&part| first.owns(part))
+        .expect("a part this node never gave up");
+    assert!(!rig.residency.is_cold(kept), "no pull planned it");
+    rig.catch_the_donor_up().await;
+
+    rig.residency.mark_damaged(kept);
+    assert!(rig.residency.is_cold(kept));
+    eventually(
+        Duration::from_secs(30),
+        "a tick pulls the damaged part",
+        || !rig.residency.is_cold(kept) && !rig.residency.damaged_parts().contains(kept),
+    )
+    .await;
+    rig.finish().await;
+}
+
+/// A view change replans what a pull did not land and leaves a damaged part
+/// out, so a damaged part that holds records is not marked stale.
+#[cfg(feature = "spill")]
+#[tokio::test]
+async fn a_view_change_leaves_a_damaged_part_awaiting_the_tick_trusted() {
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let timeouts = Timeouts::new(&recorder);
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let shard = Arc::new(crate::store::Shard::<u32, u32>::new(
+        SmolStr::new(CACHE),
+        crate::Mode::distributed(),
+        NodeId::random(),
+        1024,
+        None,
+        None,
+    ));
+    let rig = Rig::start_over(
+        "rebalance-unit-test-damaged-view",
+        Duration::from_millis(600),
+        Duration::from_secs(3600),
+        Arc::clone(&shard) as Arc<dyn ShardOps>,
+    )
+    .await;
+    let me = rig.cluster.node_id();
+    let phantoms = [NodeId::from(u64::MAX - 1), NodeId::from(u64::MAX - 2)];
+    let first = part_view(&rig.cluster, vec![me, NodeId::from(u64::MAX)], 1);
+    // A view the donor declines as well, under which this node gives up
+    // some parts and keeps others with a co-owner.
+    let crowded = Arc::new(part_view(
+        &rig.cluster,
+        vec![me, rig.donor.node_id(), phantoms[0], phantoms[1]],
+        2,
+    ));
+    // A record in a part this node owns through all three views.
+    let (record, kept) = (0..u32::MAX)
+        .map(|key| {
+            let record = crate::wire::WireRecord {
+                key: postcard::to_stdvec(&key).expect("u32 encodes").into(),
+                value: Some(postcard::to_stdvec(&key).expect("u32 encodes").into()),
+                ver: crate::hlc::Hlc {
+                    wall_ms: 1,
+                    logical: 0,
+                    node: me,
+                },
+                expires_at_ms: None,
+            };
+            let part = PartId::from_hash(crate::store::hash_key_bytes(&record.key));
+            (record, part)
+        })
+        .find(|&(_, part)| rig.full.owns(part) && first.owns(part) && crowded.owns(part))
+        .expect("a key in a part this node keeps");
+    ShardOps::apply_remote_batch(shard.as_ref(), vec![record]).await;
+    assert!(shard.held_parts().await.contains(&kept));
+    let lost = rig
+        .full
+        .owned_parts()
+        .find(|&part| !crowded.owns(part))
+        .expect("a part the crowded view takes");
+
+    rig.residency.mark_damaged(kept);
+    // Two further timeouts put a whole tick after the damage.
+    let seen = timeouts.count();
+    eventually(
+        Duration::from_secs(30),
+        "a tick pulls after the damage",
+        || timeouts.count() >= seen + 2,
+    )
+    .await;
+    rig.tx
+        .send(Arc::clone(&crowded))
+        .expect("receiver still alive");
+    // The view change marks what it pulls before its pull first waits.
+    eventually(
+        Duration::from_secs(30),
+        "the view change is handled",
+        || rig.residency.is_releasing(lost),
+    )
+    .await;
+    assert!(rig.residency.is_cold(kept));
+    assert!(!rig.residency.is_unverified(kept), "not marked stale");
+    rig.finish().await;
 }
 
 /// Every view-change pull and every retry that runs out its budget counts

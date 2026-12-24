@@ -324,10 +324,10 @@ async fn a_fetch_does_not_answer_from_a_damaged_entry_it_dropped_when_the_view_m
         "the dropped entry is no warm miss to answer with"
     );
     assert!(attempts > 1, "b is asked again under the fresh view");
-    assert_eq!(
-        cache_a.fetch(&key).await.expect("local"),
-        None,
-        "a later fetch finds a key the node does not hold, in a warm part"
+    let later = cache_a.fetch(&key).await;
+    assert!(
+        matches!(later, Err(CacheError::FetchUnavailable { .. })),
+        "the part is cold and b cannot vouch for a miss: {later:?}"
     );
 
     cache_b.close().await;
@@ -456,5 +456,308 @@ async fn a_batch_does_not_answer_from_a_damaged_entry_a_discarded_read_dropped()
     );
     assert_eq!(asked_of(&calls, node(0xb)), vec![vec![key]]);
     rig.down().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_batch_asks_the_owner_for_a_key_whose_part_turns_cold_while_it_reads() {
+    let (rig, keys, spilled, dir) = spilling_rig("cold-during-batch", 2, &[0xb]).await;
+    let held_key = spilled[0];
+    let view = view_of(rig.cluster.node_id(), &[0xb], 2);
+    let absent = keys_shared_with(&view, node(0xb), keys.len() + 8)
+        .into_iter()
+        .find(|k| !keys.contains(k) && part_of(*k) != part_of(held_key))
+        .expect("a shared key in another part");
+
+    let (got, calls) = {
+        let held = rig.cache.shard.debug_hold_spill_reads().await;
+        let mut read = std::pin::pin!(rig.run([held_key, absent], |owner, asked, _| {
+            all(owner, asked, |_| Say::Miss)
+        }));
+        assert!(
+            futures::poll!(read.as_mut()).is_pending(),
+            "the disk read waits for a permit"
+        );
+        rig.residency.mark_cold(&[part_of(absent)]);
+        drop(held);
+        read.await
+    };
+
+    assert_eq!(
+        got.expect("b answers"),
+        values(&[(held_key, &value_of(held_key))])
+    );
+    assert_eq!(asked_of(&calls, node(0xb)), vec![vec![absent]]);
+    assert_eq!(calls.len(), 1);
+    rig.down().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The key is deleted and its part marked cold while its read waits on the
+/// disk, so the read finds nothing in a part that was warm when it began.
+#[tokio::test]
+async fn a_fetch_does_not_miss_in_a_part_that_turns_cold_while_it_reads() {
+    let (rig, _keys, spilled, dir) = spilling_rig("cold-during-fetch", 2, &[0xb]).await;
+    let key = spilled[0];
+    let view = view_of(rig.cluster.node_id(), &[0xb], 2);
+    rig.cache.shard.debug_fail_spill_reads(true);
+
+    let mut attempts = 0;
+    let answer = {
+        let held = rig.cache.shard.debug_hold_spill_reads().await;
+        let key_bytes = encode_key(&key).expect("u32 encodes");
+        let span = tracing::Span::none();
+        let mut read =
+            std::pin::pin!(
+                rig.cache
+                    .owner_answer(&key, &key_bytes, view, &span, &mut attempts)
+            );
+        assert!(
+            futures::poll!(read.as_mut()).is_pending(),
+            "the disk read waits for a permit"
+        );
+        rig.cache.remove(&key).await.expect("remove");
+        rig.residency.mark_cold(&[part_of(key)]);
+        drop(held);
+        read.await
+    };
+
+    assert!(
+        matches!(answer, Err(CacheError::FetchUnavailable { .. })),
+        "only the other owner, which is out of reach, can answer"
+    );
+    assert_eq!(attempts, 1, "the other owner is asked");
+    rig.down().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two nodes of one cluster under `config`, both warm and owning every part
+/// of their `Mode::Distributed` cache. `a` holds keys 1 and 2 with one of
+/// them spilled under `dir`, and `b` holds both in RAM.
+struct Pair {
+    a: Cluster,
+    b: Cluster,
+    cache_a: Cache<u32, String>,
+    cache_b: Cache<u32, String>,
+    dir: PathBuf,
+}
+
+impl Pair {
+    async fn start(name: &'static str, config: ClusterConfig) -> Self {
+        let dir = spill_dir(name);
+        let a = Cluster::builder(name)
+            .seeds(std::iter::empty())
+            .config(config.clone())
+            .build()
+            .await
+            .expect("a builds");
+        let cache_a = a
+            .cache::<u32, String>(name)
+            .mode(Mode::distributed())
+            .max_capacity(1)
+            .spill(SpillConfig::new(&dir, 1 << 20).region_bytes(4096))
+            .open()
+            .await
+            .expect("a opens");
+        let b = Cluster::builder(name)
+            .seeds([a.local_gossip_addr()])
+            .config(config)
+            .build()
+            .await
+            .expect("b builds");
+        wait_for_peer_count(&b, 1).await;
+        let cache_b = b
+            .cache::<u32, String>(name)
+            .mode(Mode::distributed())
+            .open()
+            .await
+            .expect("b opens");
+        wait_for_peer_count(&a, 1).await;
+        wait_until(
+            CONVERGE,
+            "both nodes warm up and rank two owners",
+            async || {
+                a.is_warm(&SmolStr::new(name))
+                    && b.is_warm(&SmolStr::new(name))
+                    && [1, 2]
+                        .iter()
+                        .all(|k| cache_a.owners_of(k).len() == 2 && cache_b.owners_of(k).len() == 2)
+            },
+        )
+        .await;
+        for key in [1, 2] {
+            cache_a.insert(key, value_of(key)).await.expect("insert");
+        }
+        wait_until(CONVERGE, "b holds both keys and a spills one", async || {
+            cache_b.get(&1).await.is_some()
+                && cache_b.get(&2).await.is_some()
+                && [1, 2].iter().any(|k| cache_a.get_sync(k).is_none())
+        })
+        .await;
+        Self {
+            a,
+            b,
+            cache_a,
+            cache_b,
+            dir,
+        }
+    }
+
+    /// Damages `a`'s spilled record and reads it there, which drops it.
+    /// Returns the key.
+    async fn drop_damaged_on_a(&self) -> u32 {
+        let key = leave_one_resident(&self.cache_a, &[1, 2]).await[0];
+        corrupt_on_disk(&self.dir, &value_of(key));
+        assert_eq!(self.cache_a.get(&key).await, None, "the read drops it");
+        key
+    }
+
+    async fn down(self) {
+        self.cache_b.close().await;
+        self.cache_a.close().await;
+        self.b.shutdown().await;
+        self.a.shutdown().await;
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[tokio::test]
+async fn a_fetch_after_the_drop_asks_the_other_owner_and_declines_its_peers() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let pair = Pair::start(
+        "cache-it-damaged-declines",
+        without_repair(patient_config()),
+    )
+    .await;
+    let key = pair.drop_damaged_on_a().await;
+    let (cache_a, cache_b) = (&pair.cache_a, &pair.cache_b);
+    let other = 3 - key;
+    let _ = outcomes(&snapshotter);
+
+    assert_eq!(
+        cache_a.fetch(&key).await.expect("b answers"),
+        Some(value_of(key))
+    );
+    assert_eq!(outcomes(&snapshotter), counted(&[("remote", 1)]));
+    assert_eq!(
+        cache_a.fetch_many([key, other]).await.expect("b answers"),
+        values(&[(key, &value_of(key)), (other, &value_of(other))])
+    );
+    assert_eq!(
+        outcomes(&snapshotter),
+        counted(&[("local", 1), ("remote", 1)])
+    );
+    assert!(!cache_a.get_many([key]).await.contains_key(&key));
+
+    let explained = cache_a.explain(&key).await.expect("explains");
+    let read = explained.distributed.expect("a distributed read");
+    assert!(read.residency.cold_marked);
+    assert_eq!(read.local_read, LocalRead::ColdMiss);
+    assert_eq!(read.serves_peers, ServeVerdict::DeclineCold);
+    let explained = cache_b.explain(&key).await.expect("explains");
+    let probes = explained.distributed.expect("a distributed read").probes;
+    assert_eq!(
+        probes,
+        [OwnerProbe {
+            node: pair.a.node_id(),
+            answer: ProbeAnswer::Declined,
+        }]
+    );
+
+    let absent = (3..u32::MAX)
+        .find(|&k| part_of(k) == part_of(key))
+        .expect("a key in the same part");
+    let _ = outcomes(&snapshotter);
+    assert_eq!(cache_a.fetch(&absent).await.expect("b vouches"), None);
+    assert_eq!(outcomes(&snapshotter), counted(&[("miss", 1)]));
+    pair.down().await;
+}
+
+#[tokio::test]
+async fn a_damaged_part_is_pulled_again_and_the_node_answers() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let pair = Pair::start("cache-it-damaged-pulled", patient_config()).await;
+    let key = pair.drop_damaged_on_a().await;
+    let cache_a = &pair.cache_a;
+    assert!(
+        cache_a.shard.is_cold_part(part_of(key)),
+        "the drop leaves the part cold"
+    );
+
+    wait_until(
+        CONVERGE,
+        "a pull warms the part and restores the key",
+        async || {
+            !cache_a.shard.is_cold_part(part_of(key))
+                && cache_a.get(&key).await == Some(value_of(key))
+        },
+    )
+    .await;
+    let _ = outcomes(&snapshotter);
+    assert_eq!(
+        cache_a.fetch(&key).await.expect("local"),
+        Some(value_of(key))
+    );
+    assert_eq!(outcomes(&snapshotter), counted(&[("local", 1)]));
+    pair.down().await;
+}
+
+/// With no other owner a damaged part is unanswerable only until the next
+/// rebalance tick.
+#[tokio::test]
+async fn a_damaged_part_with_no_other_owner_answers_again() {
+    // The rig runs no tick, so the part stays cold.
+    let (rig, _keys, spilled, dir) = spilling_rig("damaged-alone", 2, &[0xb]).await;
+    let key = spilled[0];
+    corrupt_on_disk(&dir, &value_of(key));
+    assert_eq!(rig.cache.get(&key).await, None);
+    rig.views
+        .send(view_of(rig.cluster.node_id(), &[], 2))
+        .expect("receiver alive");
+    let got = rig.cache.fetch(&key).await;
+    assert!(
+        matches!(got, Err(CacheError::FetchUnavailable { .. })),
+        "{got:?}"
+    );
+    rig.down().await;
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let name = "cache-it-damaged-lone";
+    let dir = spill_dir(name);
+    let a = Cluster::builder(name)
+        .seeds(std::iter::empty())
+        .config(loopback_config())
+        .build()
+        .await
+        .expect("a builds");
+    let cache_a = a
+        .cache::<u32, String>(name)
+        .mode(Mode::distributed())
+        .max_capacity(1)
+        .spill(SpillConfig::new(&dir, 1 << 20).region_bytes(4096))
+        .open()
+        .await
+        .expect("a opens");
+    for key in [1, 2] {
+        cache_a.insert(key, value_of(key)).await.expect("insert");
+    }
+    let key = leave_one_resident(&cache_a, &[1, 2]).await[0];
+    corrupt_on_disk(&dir, &value_of(key));
+    assert_eq!(cache_a.get(&key).await, None);
+    assert!(
+        cache_a.shard.is_cold_part(part_of(key)),
+        "the drop leaves the part cold"
+    );
+
+    wait_until(CONVERGE, "a tick serves the part again", async || {
+        matches!(cache_a.fetch(&key).await, Ok(None)) && !cache_a.shard.is_cold_part(part_of(key))
+    })
+    .await;
+    cache_a.close().await;
+    a.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

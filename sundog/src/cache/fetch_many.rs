@@ -744,14 +744,16 @@ where
 
     /// Reads from this node's copy what it can answer of `pending`, in chunks
     /// of [`LOCAL_CHUNK`] keys, by [`verdict::copy_answers`] with each
-    /// chunk's residency read before its records. An entry spilled here that
-    /// cannot be read never answers: it is marked, and what the read that
-    /// reports it and every later read of the batch find for it is judged by
-    /// [`verdict::after_unreadable`]. A chunk during whose read
-    /// the view moved is planned again under the fresh view, left in `view`,
-    /// and only the read that stands counts its keys' hits and misses. The
-    /// call yields to the runtime before a chunk once the keys read since
-    /// the last yield reach [`GET_MANY_YIELD_KEYS`].
+    /// chunk's residency read before its records. A key the read finds
+    /// nothing for is judged by its part's cold mark read again after it, by
+    /// [`verdict::cold_since`]. An entry spilled here that cannot be read
+    /// never answers: it is marked, and what the read that reports it and
+    /// every later read of the batch find for it is judged by
+    /// [`verdict::after_unreadable`]. A chunk during whose read the view
+    /// moved is planned again under the fresh view, left in `view`, and only
+    /// the read that stands counts its keys' hits and misses. The call yields
+    /// to the runtime before a chunk once the keys read since the last yield
+    /// reach [`GET_MANY_YIELD_KEYS`].
     /// Returns the answers and the keys only other owners can answer.
     async fn local_step(
         &self,
@@ -821,7 +823,13 @@ where
                             &self.shard.local_record(&entry.bytes).1,
                         );
                     }
-                    if verdict::copy_answers(residency, &read) {
+                    let judged = if matches!(read, CopyRead::Nothing) {
+                        let part = PartId::of_key(&entry.bytes);
+                        verdict::cold_since(*residency, ShardOps::is_cold_part(&*self.shard, part))
+                    } else {
+                        *residency
+                    };
+                    if verdict::copy_answers(&judged, &read) {
                         answers.push((index, read.into_value(), read_at));
                     } else {
                         remote.push(index);

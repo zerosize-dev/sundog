@@ -89,6 +89,8 @@ fn test_ctx<'a, K, V>(
         prefetched_spilled: empty_prefetched(),
         #[cfg(feature = "spill")]
         spill: None,
+        #[cfg(feature = "spill")]
+        residency: None,
         tombstone_ttl_ms,
         tombstone_max_ttl_ms,
         deferring: false,
@@ -218,6 +220,8 @@ where
         prefetched_spilled: &prefetched_spilled,
         #[cfg(feature = "spill")]
         spill: engine.spill().map(Arc::as_ref),
+        #[cfg(feature = "spill")]
+        residency: None,
         tombstone_ttl_ms: 60_000,
         tombstone_max_ttl_ms: 600_000,
         deferring,
@@ -286,6 +290,8 @@ where
         prefetched_spilled: &prefetched_spilled,
         #[cfg(feature = "spill")]
         spill: engine.spill().map(Arc::as_ref),
+        #[cfg(feature = "spill")]
+        residency: None,
         tombstone_ttl_ms: 60_000,
         tombstone_max_ttl_ms: 600_000,
         deferring: false,

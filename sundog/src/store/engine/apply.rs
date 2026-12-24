@@ -15,6 +15,10 @@ use serde::de::DeserializeOwned;
 
 use crate::hlc::Hlc;
 #[cfg(feature = "spill")]
+use crate::ownership::ResidencySet;
+#[cfg(feature = "spill")]
+use crate::store::PartId;
+#[cfg(feature = "spill")]
 use crate::store::spill::{SpillLoc, SpillReadAt, SpillTier, Unreadable};
 use crate::store::{ConflictResolver, Incoming, Tombstone, Weigher, entry_fingerprint};
 
@@ -186,6 +190,10 @@ pub(crate) struct ApplyCtx<'a, K, V> {
     pub(super) prefetched_spilled: &'a HashMap<SpillLoc, Bytes>,
     #[cfg(feature = "spill")]
     pub(super) spill: Option<&'a SpillTier>,
+    /// The residency set a drop of an unreadable record marks the key's part
+    /// damaged in; `None` outside `Mode::Distributed`.
+    #[cfg(feature = "spill")]
+    pub(super) residency: Option<&'a ResidencySet>,
     pub(super) tombstone_ttl_ms: u64,
     pub(super) tombstone_max_ttl_ms: u64,
     /// Whether tombstone collection is deferred; see
@@ -457,6 +465,7 @@ where
 /// reason `why`. As with [`Engine::drop_unreadable_spilled`], the entry
 /// leaves the stripe with its long-TTL row, the digest bucket and the live
 /// count, a spilled entry carrying no weight, and no tombstone is written.
+/// Where a residency set is attached, the key's part is marked damaged.
 /// The drop is logged through the tier ([`SpillTier::log_unreadable_drop`]),
 /// and the caller counts the spill gauge's departure. Returns whether an
 /// entry was there to drop.
@@ -474,6 +483,9 @@ fn drop_unreadable_locked<K, V>(
     ctx.digest_bucket
         .fetch_xor(entry_fingerprint(key_bytes, removed.ver), Ordering::Relaxed);
     ctx.live_count.fetch_sub(1, Ordering::Relaxed);
+    if let Some(residency) = ctx.residency {
+        residency.mark_damaged(PartId::from_hash(hash));
+    }
     if let Some(tier) = ctx.spill {
         tier.log_unreadable_drop(key_bytes.len(), why);
     }
@@ -915,6 +927,8 @@ where
                     prefetched_spilled: &prefetched_spilled,
                     #[cfg(feature = "spill")]
                     spill: self.spill().map(Arc::as_ref),
+                    #[cfg(feature = "spill")]
+                    residency: self.residency.get().map(Arc::as_ref),
                     tombstone_ttl_ms,
                     tombstone_max_ttl_ms,
                     deferring: rule.deferring,
@@ -1030,6 +1044,8 @@ where
                 prefetched_spilled: &prefetched_spilled,
                 #[cfg(feature = "spill")]
                 spill: self.spill().map(Arc::as_ref),
+                #[cfg(feature = "spill")]
+                residency: self.residency.get().map(Arc::as_ref),
                 tombstone_ttl_ms,
                 tombstone_max_ttl_ms,
                 deferring: self.deferring_at(now_ms, tombstone_ttl_ms),

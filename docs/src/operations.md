@@ -90,7 +90,7 @@ are per node; see [Two nodes share a node id](#two-nodes-share-a-node-id).
 |---|---|
 | `sundog_owned_parts{cache}` | parts this node owns, of 65,536 |
 | `sundog_owned_buckets{cache}` | the same share in buckets: owned parts over 64 |
-| `sundog_rebalance_parts_total{cache, direction}` | parts pulled `in`, released `out`, or `served` to another node's pull |
+| `sundog_rebalance_parts_total{cache, direction}` | parts pulled `in` (one pulled again after a damaged spilled record included), released `out`, or `served` to another node's pull |
 | `sundog_rebalance_pull_timeouts_total{cache}` | part pulls that ran out `state_transfer_budget`: each view-change pull or retry that times out, and an open-time warm-up that gives up after repeated timeouts and leaves the rest to anti-entropy |
 | `sundog_fetch_total{cache, outcome}` | keys read by `fetch` and `fetch_many`, by outcome: `local`, `remote`, `miss` or `error`. A `fetch_many` counts each distinct key, not the call |
 | `sundog_fetch_duration_seconds{cache, outcome}` | histogram of every `fetch` that asked an owner, under its outcome: `remote`, `miss`, `error`, or `local` after a view change. A `fetch_many` records one sample for each key it queues for an owner, the time from the start of the call to the moment the key ended: an owner's reply, or this node's own read or decision |
@@ -298,7 +298,9 @@ cold. A `fetch_many` counts one error for each key no owner could answer, and
 the one call fails. A short burst right after a join or a leave is the second
 case. An owner that holds a key on disk and cannot read it is a third: it asks
 the key's other owners and declines its peers, so the error reaches callers
-when no other owner can answer. `sundog_spill_reads_total{outcome="io_error"}`
+when no other owner can answer. Once it drops a damaged record, the key's part
+is cold there until the node pulls it from a co-owner, as after a join.
+`sundog_spill_reads_total{outcome="io_error"}`
 or `{outcome="corrupt"}` rising names that node, whose disk is the thing to
 check; `Cache::explain` reads no value off disk and does not show it. Check
 whether owners are overloaded or unreachable, and whether a node's
@@ -333,7 +335,8 @@ cache, `distributed` adds:
   `owners_of` returns them, under the view `view_hash` names.
   `view_moved_to` is set when this node's view changed while the owners
   were asked.
-- `residency`: this node's marks for the part. `cold_marked`, and
+- `residency`: this node's marks for the part. `cold_marked` (which a part
+  awaiting a pull after a damaged spilled record carries too), and
   `unsettled` on an owned part (outside the last settled view and not
   pulled since), make a local miss say nothing; every part this node does
   not own reads `unsettled` once a view has settled. `unverified` (replayed from disk at a warm

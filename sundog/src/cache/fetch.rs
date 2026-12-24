@@ -301,8 +301,10 @@ where
     /// cold part's miss says nothing while its previous owner can still
     /// hold the record through the disown grace. The part's marks are read
     /// before the record, so a pull landing during the read cannot clear a
-    /// cold mark the decision then trusts. An entry spilled here that cannot
-    /// be read never answers: it sets `unreadable`, and a later read of the
+    /// cold mark the decision then trusts. A read that finds nothing reads
+    /// the cold mark again, by [`verdict::cold_since`], so a part marked
+    /// while it ran answers no miss. An entry spilled here that cannot be
+    /// read never answers: it sets `unreadable`, and a later read of the
     /// fetch that finds nothing is judged by [`verdict::after_unreadable`].
     async fn local_answer(
         &self,
@@ -321,7 +323,12 @@ where
             read = verdict::after_unreadable(read, &self.shard.local_record(key_bytes).1);
         }
         *unreadable |= matches!(read, CopyRead::Unreadable);
-        verdict::copy_answers(&residency, &read).then(|| read.into_value())
+        let judged = if matches!(read, CopyRead::Nothing) {
+            verdict::cold_since(residency, ShardOps::is_cold_part(&*self.shard, part))
+        } else {
+            residency
+        };
+        verdict::copy_answers(&judged, &read).then(|| read.into_value())
     }
 
     /// `owner`'s answer to the fetch [`Cache::fetch`] sends it for

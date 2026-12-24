@@ -7,7 +7,9 @@
 //! [`fetch_serve_verdict`] from the part's marks read before the record,
 //! and `Cache::explain` reports both. `Cache`'s reads for a fetch decide
 //! through [`copy_answers`], which is [`local_verdict`] with the one more
-//! outcome a read of a value has: an entry that cannot be read.
+//! outcome a read of a value has: an entry that cannot be read. A read that
+//! finds nothing is judged by the part's cold mark on both sides of it,
+//! through [`cold_since`].
 
 use crate::explain::{
     LocalRead, LocalRecord, OwnerProbe, ProbeAnswer, ReadSource, Reads, Residency, ServeVerdict,
@@ -35,6 +37,18 @@ pub(crate) const fn local_verdict(residency: &Residency, live: bool) -> LocalRea
         LocalRead::ColdMiss
     } else {
         LocalRead::Miss
+    }
+}
+
+/// The residency a read that found nothing is judged by: `before`, read
+/// ahead of the record, with the cold mark also set when the part is marked
+/// after it, as `marked_after` says. An entry can leave a part between the
+/// two, and a mark that clears during the read is not trusted. Pure; unit
+/// tested directly.
+pub(crate) const fn cold_since(before: Residency, marked_after: bool) -> Residency {
+    Residency {
+        cold_marked: before.cold_marked || marked_after,
+        ..before
     }
 }
 
@@ -336,6 +350,22 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), 5, "every verdict occurs: {seen:?}");
+    }
+
+    #[test]
+    fn cold_since_keeps_a_mark_seen_before_or_after() {
+        for r in every_residency() {
+            for marked_after in [false, true] {
+                assert_eq!(
+                    cold_since(r, marked_after),
+                    Residency {
+                        cold_marked: r.cold_marked || marked_after,
+                        ..r
+                    },
+                    "{r:?} marked_after={marked_after}"
+                );
+            }
+        }
     }
 
     #[test]

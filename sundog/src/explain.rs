@@ -32,8 +32,9 @@ pub struct Residency {
     /// How long ago the part's disown grace began, while this node still
     /// holds its copy of a part it no longer owns.
     pub releasing_for: Option<Duration>,
-    /// Whether rebalance marked the part cold: owned, not yet pulled from a
-    /// co-owner.
+    /// Whether the part is marked cold: owned and not yet pulled from a
+    /// co-owner, or awaiting a pull after a damaged spilled record was
+    /// dropped from it.
     pub cold_marked: bool,
     /// Whether the part lies outside the last settled view and no pull or
     /// verification has served it since. Every part this node does not own

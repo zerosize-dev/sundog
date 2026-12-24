@@ -435,6 +435,8 @@ where
         residency: Arc<ResidencySet>,
     ) -> Self {
         self.ownership = Some(tracker);
+        #[cfg(feature = "spill")]
+        self.engine.set_residency(Arc::clone(&residency));
         self.residency = Some(residency);
         self
     }
@@ -525,6 +527,10 @@ where
         .guarding_pauses(self.mode.defers_tombstone_gc());
         engine.set_prefold_enabled(self.engine.prefold_enabled());
         engine.set_merge_cap(self.name.len(), self.max_frame);
+        #[cfg(feature = "spill")]
+        if let Some(residency) = &self.residency {
+            engine.set_residency(Arc::clone(residency));
+        }
         Arc::new(if self.max_resident_bytes == u64::MAX {
             engine
         } else {

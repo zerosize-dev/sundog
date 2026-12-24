@@ -484,6 +484,23 @@ fn unfinished_of(parts: &[PartId]) -> PartSet {
 }
 
 #[test]
+fn tick_wanted_joins_the_damaged_parts_to_the_unfinished_ones() {
+    let parts: Vec<PartId> = PartId::all().take(3).collect();
+    let unfinished = unfinished_of(&parts[..2]);
+
+    let wanted = tick_wanted(&unfinished, unfinished_of(&parts[1..]));
+
+    let mut listed: Vec<PartId> = wanted.iter().collect();
+    listed.sort_unstable();
+    assert_eq!(listed, parts);
+    assert!(
+        !unfinished.contains(parts[2]),
+        "a damaged part stays out of the unfinished ones"
+    );
+    assert!(tick_wanted(&PartSet::new(), PartSet::new()).is_empty());
+}
+
+#[test]
 fn retry_parts_covers_only_cold_parts_the_view_owns_with_a_co_owner() {
     let view = co_owned_view();
     let parts: Vec<PartId> = PartId::all().take(6).collect();

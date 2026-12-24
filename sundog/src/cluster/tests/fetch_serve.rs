@@ -41,6 +41,8 @@ struct ScriptedShard {
     cold: HashSet<PartId>,
     held: HashMap<Bytes, WireRecord>,
     unreadable: HashSet<Bytes>,
+    /// Every part reads as cold once a record read has run.
+    cold_after_read: bool,
     log: Mutex<Vec<Event>>,
 }
 
@@ -155,7 +157,7 @@ impl ShardOps for ScriptedShard {
 
     fn is_cold_part(&self, part: PartId) -> bool {
         self.log(Event::Cold(part));
-        self.cold.contains(&part)
+        self.cold.contains(&part) || (self.cold_after_read && !self.reads().is_empty())
     }
 
     fn is_unverified_part(&self, part: PartId) -> bool {
@@ -273,6 +275,37 @@ async fn a_run_reads_the_view_hash_then_the_marks_then_the_records_then_the_hash
             Event::Cold(second),
             Event::Read(keys.clone()),
             Event::ViewHash,
+            Event::Cold(first),
+            Event::Cold(second),
+        ]
+    );
+}
+
+/// A part marked cold while the records are read misses no key the shard
+/// holds nothing for, and serves a key it holds.
+#[tokio::test]
+async fn a_part_marked_cold_during_the_read_is_declined_not_missed() {
+    let keys = keys_in_distinct_parts(2);
+    let shard = || {
+        let mut shard = ScriptedShard::default().hold(&keys[0], 1);
+        shard.cold_after_read = true;
+        shard
+    };
+    let reply = answer(&shard(), &keys, VIEW).await;
+    assert_eq!(
+        reply,
+        FetchManyAnswer {
+            found: vec![record(&keys[0], 1)],
+            answered: 2,
+            ..FetchManyAnswer::default()
+        }
+    );
+    let run = serve_run(&shard(), &keys, VIEW).await.expect("a view");
+    assert_eq!(
+        run.answers,
+        [
+            Some((ServeVerdict::Serve, Some(record(&keys[0], 1)))),
+            Some((ServeVerdict::DeclineCold, None)),
         ]
     );
 }

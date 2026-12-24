@@ -59,6 +59,8 @@ use tokio::sync::watch;
 
 use crate::hlc::Hlc;
 use crate::node::NodeId;
+#[cfg(feature = "spill")]
+use crate::ownership::ResidencySet;
 
 #[cfg(doc)]
 use super::ConflictResolver;
@@ -630,6 +632,12 @@ pub(crate) struct Engine<K, V> {
     /// the tier attach afterward without needing exclusive access.
     #[cfg(feature = "spill")]
     spill: OnceLock<Arc<SpillTier>>,
+    /// A `Mode::Distributed` shard's residency set, set by
+    /// [`Engine::set_residency`]: a drop of an unreadable record marks the
+    /// key's part damaged in it. A `OnceLock` since the shard shares the
+    /// engine through an `Arc`.
+    #[cfg(feature = "spill")]
+    residency: OnceLock<Arc<ResidencySet>>,
     /// Handle for `sundog_spill_entries{cache}`, created once in
     /// [`Engine::set_spill`] for the same reason `Shard::hits`/
     /// `Shard::misses` are: label resolution costs more than the paths
@@ -761,6 +769,8 @@ where
             #[cfg(feature = "spill")]
             spill: OnceLock::new(),
             #[cfg(feature = "spill")]
+            residency: OnceLock::new(),
+            #[cfg(feature = "spill")]
             spill_entries_gauge: OnceLock::new(),
             #[cfg(feature = "spill")]
             spill_entries_detached: parking_lot::Mutex::new(false),
@@ -783,6 +793,14 @@ where
             #[cfg(test)]
             compact_lock_acquisitions: AtomicU64::new(0),
         }
+    }
+
+    /// Attaches the shard's residency set, which
+    /// [`Engine::drop_unreadable_spilled`] and the conflict read's drop mark.
+    /// The first set attached stays.
+    #[cfg(feature = "spill")]
+    pub(crate) fn set_residency(&self, residency: Arc<ResidencySet>) {
+        let _ = self.residency.set(residency);
     }
 
     /// Attaches `tier` as this engine's spill tier and creates its

@@ -657,11 +657,13 @@ impl OwnershipTracker {
 /// stays strict current-view ownership.
 pub struct ResidencySet {
     releasing: RwLock<HashMap<PartId, Instant>>,
-    /// Parts this node owns but has not yet pulled from a co-owner: a local
-    /// miss there says nothing about the key, so a fetch asks the other
-    /// owners before answering `None`, and this node declines to answer a
-    /// remote fetch's miss for them. Cleared as each pull lands, or
-    /// wholesale when the warm-up gives up.
+    /// Parts whose local miss says nothing about the key, so a fetch asks
+    /// the other owners before answering `None`, and this node declines to
+    /// answer a remote fetch's miss for them: parts owned here and not yet
+    /// pulled from a co-owner, and parts that dropped a damaged record and
+    /// await a pull. Cleared when a part is declared serving
+    /// ([`ResidencySet::mark_serving`]); the warm-up's give-up declares no
+    /// part with a damaged record.
     cold: RwLock<PartSet>,
     /// Parts a warm spill-tier reopen replayed from disk but not yet
     /// verified against a live co-owner. Unlike `cold`, a part here may
@@ -706,13 +708,19 @@ struct Settlement {
     /// instead of applying them, so the part is marked nothing.
     owned: Option<PartSet>,
     /// Each open [`PullTicket`]'s held parts: those every published view
-    /// has owned since the ticket opened. A pull that ran while its part
-    /// was not owned here, from the start or for a stretch in between,
-    /// had the records for it forwarded to the other owners, so it never
-    /// vouches for that part.
+    /// has owned, and that have dropped no damaged record
+    /// (`ResidencySet::mark_damaged`), since the ticket opened. A pull that
+    /// ran while its part was not owned here, from the start or for a
+    /// stretch in between, had the records for it forwarded to the other
+    /// owners, and a pull running at a drop can have read its donor before
+    /// it, so neither vouches for that part.
     pulls: HashMap<u64, PartSet>,
     /// The id the next [`PullTicket`] takes.
     next_pull: u64,
+    /// Parts that dropped a damaged record and await a pull. Every member
+    /// is cold-marked: [`ResidencySet::mark_damaged`] adds to both, and
+    /// [`ResidencySet::mark_serving`] takes a part from both.
+    damaged: PartSet,
 }
 
 impl Settlement {
@@ -734,9 +742,9 @@ impl Settlement {
 
 /// One in-flight pull's hold on a [`ResidencySet`], from
 /// [`ResidencySet::open_pull`]: its [`PullTicket::mark_serving`] vouches
-/// only for parts every published view has owned since the ticket opened.
-/// Dropping the ticket, including when its pull is cancelled, releases the
-/// hold.
+/// only for parts every published view has owned, and that have dropped no
+/// damaged record, since the ticket opened. Dropping the ticket, including
+/// when its pull is cancelled, releases the hold.
 pub(crate) struct PullTicket {
     residency: Arc<ResidencySet>,
     id: u64,
@@ -749,7 +757,8 @@ impl PullTicket {
     }
 
     /// [`ResidencySet::mark_serving`] for the parts of `parts` every
-    /// published view has owned since this ticket opened.
+    /// published view has owned, and that have dropped no damaged record,
+    /// since this ticket opened.
     pub(crate) fn mark_serving(&self, parts: &[PartId]) {
         self.residency.mark_serving_for(Some(self.id), parts);
     }
@@ -882,6 +891,26 @@ impl ResidencySet {
         self.cold.write().extend(parts.iter().copied());
     }
 
+    /// Marks `part` cold and damaged: a damaged record was dropped from it,
+    /// so a miss there is not an answer until a co-owner's copy is pulled.
+    /// Every open [`PullTicket`] gives the part up, since its pull can have
+    /// read the donor before the drop.
+    #[cfg(feature = "spill")]
+    pub(crate) fn mark_damaged(&self, part: PartId) {
+        let mut settlement = self.settlement.write();
+        for held in settlement.pulls.values_mut() {
+            held.remove(part);
+        }
+        settlement.damaged.insert(part);
+        self.cold.write().insert(part);
+    }
+
+    /// The parts that dropped a damaged record and await a pull, for
+    /// `rebalance_task` to pull. The set keeps them.
+    pub(crate) fn damaged_parts(&self) -> PartSet {
+        self.settlement.read().damaged.clone()
+    }
+
     /// Clears the cold mark from each of `parts`: their pull landed.
     /// Production call sites use [`ResidencySet::mark_serving`] instead,
     /// which clears this and `unverified` together; kept separate since the
@@ -900,7 +929,8 @@ impl ResidencySet {
     /// round, or every donor turning out cold or unreachable. A part the
     /// latest published view does not own keeps its marks: whatever landed
     /// for it went through the inbound guard to its current owners, and a
-    /// view that owns it again pulls it again.
+    /// view that owns it again pulls it again. A part declared serving
+    /// leaves [`ResidencySet::damaged_parts`] as well.
     pub(crate) fn mark_serving(&self, parts: &[PartId]) {
         self.mark_serving_for(None, parts);
     }
@@ -917,6 +947,9 @@ impl ResidencySet {
             .collect();
         self.clear_cold(&owned);
         self.clear_unverified(&owned);
+        for &part in &owned {
+            settlement.damaged.remove(part);
+        }
         settlement.served.extend(owned);
     }
 
@@ -924,15 +957,19 @@ impl ResidencySet {
     /// (`WarmAnyway`): every part of `planned` that the latest published view
     /// owns and still marks cold or unverified is declared servable at once.
     /// A part outside `planned`, one a view change gained after the warm-up
-    /// began and `rebalance_task` is pulling, keeps its marks.
+    /// began and `rebalance_task` is pulling, keeps its marks. A part that
+    /// dropped a damaged record awaits a pull, so it stays cold and in
+    /// [`ResidencySet::damaged_parts`]; its unverified and stale marks clear
+    /// with the others, so a pull of it can settle once every donor is cold.
     pub(crate) fn mark_planned_serving(&self, planned: &PartSet) {
         let mut settlement = self.settlement.write();
-        let owned: Vec<PartId> = planned
+        let mut owned: Vec<PartId> = planned
             .iter()
             .filter(|&part| settlement.owns(part))
             .collect();
-        self.clear_cold(&owned);
         self.clear_unverified(&owned);
+        owned.retain(|&part| !settlement.damaged.contains(part));
+        self.clear_cold(&owned);
         let Settlement {
             settled, served, ..
         } = &mut *settlement;

@@ -9,7 +9,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use super::{
-    Incoming, Lifetime, LocalRearm, Origin, PartId, Shard, Ttl, encode_key, engine, rearmed_version,
+    Incoming, Lifetime, LocalRearm, Origin, PartId, Shard, ShardOps, Ttl, encode_key, engine,
+    rearmed_version,
 };
 use crate::error::{CacheError, CodecError};
 use crate::explain::LocalRead;
@@ -130,7 +131,10 @@ where
             None => self.read_spilled_for_rearm(key_bytes.as_ref(), hash).await,
         };
         let Some((base_ver, value, encoded)) = base else {
-            return Ok(match verdict::local_verdict(&residency, false) {
+            // The cold mark is read again after the read that found nothing:
+            // an entry can leave the part while it runs.
+            let since = verdict::cold_since(residency, ShardOps::is_cold_part(self, part));
+            return Ok(match verdict::local_verdict(&since, false) {
                 LocalRead::Miss => LocalRearm::Absent,
                 _ => LocalRearm::NotHeld,
             });

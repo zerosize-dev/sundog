@@ -41,6 +41,85 @@ async fn with_one_spilled(shard: Shard<u32, String>) -> (Shard<u32, String>, u32
     }
 }
 
+/// A `Mode::Distributed` shard with two owners over a fresh tier, its view
+/// over this node and one other, so every part is owned with a co-owner. It
+/// holds `1 => "one"` and `2 => "two"` with exactly one of them spilled.
+struct Distributed {
+    shard: Shard<u32, String>,
+    residency: Arc<ResidencySet>,
+    key: u32,
+    value: String,
+    dir: PathBuf,
+    /// Keeps the tracker's sender alive.
+    _views: tokio::sync::watch::Sender<Arc<OwnershipView>>,
+}
+
+impl Distributed {
+    /// The part of the spilled key.
+    fn part(&self) -> PartId {
+        PartId::of_key(&key_bytes(&self.key))
+    }
+
+    /// The key that stays in RAM.
+    fn resident(&self) -> u32 {
+        3 - self.key
+    }
+
+    /// Asserts that the key's part is cold and awaits a pull.
+    fn assert_damaged(&self) {
+        assert!(self.shard.is_cold_part(self.part()), "the part is cold");
+        assert!(self.residency.damaged_parts().contains(self.part()));
+    }
+}
+
+/// `shard`, attached to a two-node view at two owners.
+fn attach_two_owners(
+    shard: Shard<u32, String>,
+) -> (
+    Shard<u32, String>,
+    Arc<ResidencySet>,
+    tokio::sync::watch::Sender<Arc<OwnershipView>>,
+) {
+    let me = NodeId::from(1u64);
+    let owners = NonZeroU8::new(2).expect("nonzero");
+    let (tracker, views) = OwnershipTracker::seed(
+        me,
+        &[],
+        &HashMap::new(),
+        &SmolStr::new("unreadable"),
+        owners,
+    );
+    views
+        .send(Arc::new(OwnershipView::compute(
+            me,
+            vec![me, NodeId::from(2u64)],
+            owners,
+        )))
+        .expect("the tracker holds a receiver");
+    let residency = Arc::new(ResidencySet::new());
+    let shard = shard.with_ownership(tracker, Arc::clone(&residency));
+    (shard, residency, views)
+}
+
+async fn distributed_with_one_spilled(label: &str) -> Distributed {
+    let (shard, dir) = spill_shard_in(label, "unreadable", Mode::distributed(), 1);
+    let (shard, residency, views) = attach_two_owners(shard);
+    let (shard, key, value) = with_one_spilled(shard).await;
+    let rig = Distributed {
+        shard,
+        residency,
+        key,
+        value,
+        dir,
+        _views: views,
+    };
+    assert!(
+        !rig.shard.is_cold_part(rig.part()),
+        "warm before the damage"
+    );
+    rig
+}
+
 /// Every region file under `dir`.
 fn region_files(dir: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
@@ -126,6 +205,10 @@ async fn a_get_of_a_spilled_record_that_fails_its_checksum_drops_the_entry() {
     assert!(
         !shard.contains_key(&key).await,
         "the node no longer counts the key it cannot serve"
+    );
+    assert!(
+        !shard.is_cold_part(PartId::of_key(&key_bytes(&key))),
+        "a Replicated shard has no owner to pull the part from"
     );
     assert_eq!(shard.engine.debug_totals().0, count_before - 1);
     assert_ne!(
@@ -868,5 +951,156 @@ async fn read_many_takes_a_second_look_where_get_many_takes_one() {
         read.found,
         HashMap::from([(key, value), (resident, resident_value)])
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An entry can leave a part while a re-arm reads it: a part marked cold
+/// during a read that finds nothing is left to its owners.
+#[tokio::test]
+async fn a_rearm_in_a_part_that_turns_cold_while_it_reads_is_not_held_here() {
+    let (tracker, views) = OwnershipTracker::seed(
+        NodeId::from(1u64),
+        &[],
+        &HashMap::new(),
+        &SmolStr::new("unreadable"),
+        NonZeroU8::MIN,
+    );
+    let residency = Arc::new(ResidencySet::new());
+    let (shard, dir) = spill_shard_in("rearm-turns-cold", "unreadable", Mode::distributed(), 1);
+    let shard = shard.with_ownership(tracker, Arc::clone(&residency));
+    views
+        .send(Arc::new(OwnershipView::compute(
+            NodeId::from(1u64),
+            vec![NodeId::from(1u64)],
+            NonZeroU8::MIN,
+        )))
+        .expect("the tracker holds a receiver");
+    let (shard, key, _value) = with_one_spilled(shard).await;
+    shard.debug_fail_spill_reads(true);
+
+    let held = shard.debug_hold_spill_reads().await;
+    let mut rearm = std::pin::pin!(shard.rearm_local(&key, Lifetime::Unbounded));
+    assert!(
+        futures::poll!(rearm.as_mut()).is_pending(),
+        "the disk read waits for a permit"
+    );
+    residency.mark_cold(&[PartId::of_key(&key_bytes(&key))]);
+    drop(held);
+
+    assert_eq!(rearm.await.expect("rearm"), LocalRearm::NotHeld);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_get_that_drops_a_damaged_record_leaves_the_part_cold() {
+    let rig = distributed_with_one_spilled("damaged-get").await;
+    let resident = rig.resident();
+    let kept = rig.shard.get_sync(&resident).expect("resident");
+    corrupt_on_disk(&rig.dir, &rig.value);
+
+    assert_eq!(rig.shard.get(&rig.key).await, None);
+    rig.assert_damaged();
+    assert!(!rig.shard.contains_key(&rig.key).await);
+    assert_eq!(rig.shard.get(&resident).await, Some(kept));
+    let asked = vec![key_bytes(&rig.key)];
+    let (records, unreadable) = ShardOps::records_for_fetch(&rig.shard, asked).await;
+    assert!(records.is_empty() && unreadable.is_empty());
+    assert!(
+        rig.shard.is_cold_part(rig.part()),
+        "so a peer's miss there is declined"
+    );
+    let _ = std::fs::remove_dir_all(&rig.dir);
+}
+
+#[tokio::test]
+async fn a_rearm_that_drops_a_damaged_record_is_not_held_here() {
+    let rig = distributed_with_one_spilled("damaged-rearm").await;
+    corrupt_on_disk(&rig.dir, &rig.value);
+
+    for call in ["the finding call", "a later call"] {
+        assert_eq!(
+            rig.shard
+                .rearm_local(&rig.key, Lifetime::Unbounded)
+                .await
+                .expect("rearm"),
+            LocalRearm::NotHeld,
+            "{call}"
+        );
+        rig.assert_damaged();
+    }
+    let _ = std::fs::remove_dir_all(&rig.dir);
+}
+
+#[tokio::test]
+async fn a_batch_read_that_drops_a_damaged_record_marks_the_part() {
+    let rig = distributed_with_one_spilled("damaged-batch").await;
+    corrupt_on_disk(&rig.dir, &rig.value);
+
+    let records = ShardOps::records_for(&rig.shard, vec![key_bytes(&rig.key)]).await;
+    assert_eq!(records, Vec::<WireRecord>::new());
+    rig.assert_damaged();
+    let _ = std::fs::remove_dir_all(&rig.dir);
+}
+
+#[tokio::test]
+async fn a_conflict_read_that_drops_a_damaged_record_marks_the_part() {
+    let (shard, dir) = spill_shard_in("damaged-conflict", "unreadable", Mode::distributed(), 1);
+    let (shard, residency, _views) = attach_two_owners(shard.with_resolver(Arc::new(ReadsValues)));
+    let (shard, key, value) = with_one_spilled(shard).await;
+    let part = PartId::of_key(&key_bytes(&key));
+    corrupt_on_disk(&dir, &value);
+    let ver = spilled_ver(&shard, key);
+
+    ShardOps::apply_remote_batch(&shard, vec![older_record(key, "older", ver)]).await;
+    assert!(shard.is_cold_part(part));
+    assert!(residency.damaged_parts().contains(part));
+    assert_eq!(shard.get(&key).await, Some("older".to_string()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_landed_pull_lets_a_damaged_part_answer_again() {
+    let rig = distributed_with_one_spilled("damaged-pulled").await;
+    let ver = spilled_ver(&rig.shard, rig.key);
+    corrupt_on_disk(&rig.dir, &rig.value);
+    assert_eq!(rig.shard.get(&rig.key).await, None);
+    rig.assert_damaged();
+
+    let record = WireRecord {
+        ver,
+        ..older_record(rig.key, &rig.value, ver)
+    };
+    ShardOps::apply_remote_batch(&rig.shard, vec![record]).await;
+    rig.residency.open_pull().mark_serving(&[rig.part()]);
+
+    assert_eq!(rig.shard.get(&rig.key).await, Some(rig.value.clone()));
+    assert!(!rig.shard.is_cold_part(rig.part()));
+    assert!(rig.residency.damaged_parts().is_empty());
+    let _ = std::fs::remove_dir_all(&rig.dir);
+}
+
+#[tokio::test]
+async fn a_rebuilt_engine_still_marks_a_damaged_drop() {
+    let dir = temp_dir("damaged-rebuilt");
+    let shard = Shard::<u32, String>::new(
+        SmolStr::new("unreadable"),
+        Mode::distributed(),
+        NodeId::from(1u64),
+        1,
+        None,
+        None,
+    );
+    let (shard, residency, _views) = attach_two_owners(shard);
+    let shard = shard
+        .with_capacity_hint(1)
+        .with_spill(&SpillConfig::new(&dir, 1 << 20).region_bytes(4096))
+        .expect("tier opens");
+    let (shard, key, value) = with_one_spilled(shard).await;
+    let part = PartId::of_key(&key_bytes(&key));
+    corrupt_on_disk(&dir, &value);
+
+    assert_eq!(shard.get(&key).await, None);
+    assert!(shard.is_cold_part(part));
+    assert!(residency.damaged_parts().contains(part));
     let _ = std::fs::remove_dir_all(&dir);
 }

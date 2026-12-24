@@ -746,7 +746,10 @@ where
     /// failure detector dropped its other owners stays cold the same way,
     /// for up to [`ClusterConfig::state_transfer_budget`], since an owner
     /// dropped that way can be stalled or across a partition and still hold
-    /// the key. While ownership moves, a hit can be stale:
+    /// the key. A part that dropped a damaged spilled record is cold too,
+    /// until a pull of it from a co-owner lands, or, with no other owner,
+    /// until this node serves what it holds. While ownership moves, a hit can
+    /// be stale:
     /// a node this node's view still lists as an owner may already have
     /// given the part up, and its copy lacks the writes and deletes made
     /// since. Once the views agree the key reads its current value.
@@ -756,9 +759,9 @@ where
     /// a fetch: after one more look at it the key's other owners are asked,
     /// as for a cold miss, and the fetch returns their record or their miss,
     /// or [`CacheError::FetchUnavailable`] when none of them can answer. A
-    /// damaged or undecodable entry is dropped by the read that finds it, so
-    /// later reads find a key this node does not hold. [`Cache::get`] reads
-    /// an entry it cannot read as a miss.
+    /// damaged or undecodable entry is dropped by the read that finds it, and
+    /// the key's part counts as cold until it is pulled again. [`Cache::get`]
+    /// reads an entry it cannot read as a miss.
     ///
     /// On a cache that isn't [`Mode::Distributed`] this
     /// is [`Cache::get`] wrapped in `Ok`, counted `outcome="local"`

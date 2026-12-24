@@ -62,7 +62,10 @@ pub(super) struct ServedRun {
 
 /// Serves `keys` against `shard` for a requester at `view_hash`: reads this
 /// node's view hash, then every key's distrust and cold marks, then the
-/// records of the trusted keys, then the view hash again. The views match
+/// records of the trusted keys, then the view hash again. A trusted key the
+/// records hold nothing for, in a part warm on the first reading, has its
+/// cold mark read once more, so a part marked during the run turns no key of
+/// it into a miss. The views match
 /// only if both readings equal `view_hash`, so a view that moves during the
 /// run turns no key into a miss. A distrusted key is not read. `None` when
 /// the shard has no view hash.
@@ -73,7 +76,9 @@ pub(super) async fn serve_run(
 ) -> Option<ServedRun> {
     let before = shard.ownership_view_hash()?;
     // Both marks are read before any record, so a pull landing during the
-    // read cannot clear a cold mark an answer then trusts.
+    // read cannot clear a cold mark an answer then trusts. A key found
+    // nowhere reads the cold mark after the records too, since an entry can
+    // leave a part while they are read.
     let marks: Vec<(bool, bool)> = keys
         .iter()
         .map(|key| {
@@ -111,7 +116,8 @@ pub(super) async fn serve_run(
                 distrusted,
                 served: rec.is_some(),
                 views_match,
-                cold,
+                cold: cold
+                    || (!distrusted && rec.is_none() && shard.is_cold_part(PartId::of_key(key))),
             });
             Some((verdict, rec.cloned()))
         })

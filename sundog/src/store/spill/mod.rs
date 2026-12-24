@@ -708,9 +708,10 @@ impl SpillTier {
                 cache,
                 key_len,
                 why,
-                "dropped a spilled entry whose record cannot be read; a Replicated or \
-                 Distributed peer's copy returns through anti-entropy. Later drops in \
-                 this cache log at debug"
+                "dropped a spilled entry whose record cannot be read; a Replicated peer's \
+                 copy returns through anti-entropy; a Distributed owner asks the other \
+                 owners until it pulls the key's part again. Later drops in this cache \
+                 log at debug"
             );
         }
     }

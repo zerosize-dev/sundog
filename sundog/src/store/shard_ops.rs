@@ -420,8 +420,10 @@ pub trait ShardOps: Send + Sync {
         Box::pin(async { 0 })
     }
 
-    /// Whether `part` is owned here but not yet pulled from a co-owner; see
-    /// [`ShardOps::is_cold_bucket`]. `false` for a stub.
+    /// Whether a local miss in `part` is not an answer: the part is owned
+    /// here but not yet pulled from a co-owner, or it dropped a damaged
+    /// record and awaits a pull; see [`ShardOps::is_cold_bucket`]. `false`
+    /// for a stub.
     fn is_cold_part(&self, part: PartId) -> bool {
         let _ = part;
         false
@@ -434,8 +436,9 @@ pub trait ShardOps: Send + Sync {
         false
     }
 
-    /// Whether `bucket` is owned by this `Mode::Distributed` shard but not
-    /// yet pulled from a co-owner, so a local miss there is not an answer.
+    /// Whether a local miss somewhere in `bucket` of this `Mode::Distributed`
+    /// shard is not an answer: a part of it is owned here but not yet pulled
+    /// from a co-owner, or dropped a damaged record and awaits a pull.
     /// `false` for every other mode.
     fn is_cold_bucket(&self, bucket: u16) -> bool {
         let _ = bucket;

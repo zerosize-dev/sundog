@@ -8,6 +8,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::hlc::Hlc;
+#[cfg(feature = "spill")]
+use crate::store::PartId;
 use crate::store::entry_fingerprint;
 #[cfg(doc)]
 use crate::store::spill::SpillTier;
@@ -193,14 +195,19 @@ where
             // of one region generation, so no key compare is needed, and an
             // entry since overwritten, promoted or spilled again elsewhere no
             // longer matches.
-            let removed_this = self.remove_spilled_where(usize::from(row.stripe), row.hash, |l| {
-                matches!(
-                    &l.state,
-                    EntryState::Spilled(loc) if loc.region == region
-                        && loc.generation == generation
-                        && loc.offset == row.offset
-                )
-            });
+            let removed_this = self.remove_spilled_where(
+                usize::from(row.stripe),
+                row.hash,
+                |l| {
+                    matches!(
+                        &l.state,
+                        EntryState::Spilled(loc) if loc.region == region
+                            && loc.generation == generation
+                            && loc.offset == row.offset
+                    )
+                },
+                || {},
+            );
             if removed_this {
                 removed += 1;
             }
@@ -220,10 +227,12 @@ where
     /// `loc`, the pointer a read found unreadable for the reason `why`. The
     /// entry leaves the digests, the live count and the spill gauge as a
     /// reclaimed one does, and no tombstone is written, so a peer that holds
-    /// the key can supply it again. The drop is logged through the tier
-    /// ([`SpillTier::log_unreadable_drop`]). An entry since overwritten,
-    /// promoted, removed or spilled again elsewhere no longer matches and is
-    /// kept. Returns whether it dropped the entry.
+    /// the key can supply it again. Where a residency set is attached, the
+    /// key's part is marked damaged under the same stripe lock, so a read
+    /// that finds the key gone finds the mark too. The drop is logged through
+    /// the tier ([`SpillTier::log_unreadable_drop`]). An entry overwritten,
+    /// promoted, removed or spilled again elsewhere since that read does not
+    /// match and is kept. Returns whether it dropped the entry.
     pub(crate) fn drop_unreadable_spilled(
         &self,
         key_bytes: &[u8],
@@ -231,10 +240,19 @@ where
         loc: SpillLoc,
         why: Unreadable,
     ) -> bool {
-        let dropped = self.remove_spilled_where(stripe_index_from_hash(hash), hash, |l| {
-            matches!(&l.state, EntryState::Spilled(at) if *at == loc)
-                && record_key(&l.record) == key_bytes
-        });
+        let dropped = self.remove_spilled_where(
+            stripe_index_from_hash(hash),
+            hash,
+            |l| {
+                matches!(&l.state, EntryState::Spilled(at) if *at == loc)
+                    && record_key(&l.record) == key_bytes
+            },
+            || {
+                if let Some(residency) = self.residency.get() {
+                    residency.mark_damaged(PartId::from_hash(hash));
+                }
+            },
+        );
         if dropped {
             self.note_spill_departures(1);
             if let Some(tier) = self.spill() {
@@ -248,12 +266,14 @@ where
     /// pick out, under the stripe write lock, together with its long-TTL row,
     /// its digest fingerprint and its share of the live count. Writes no
     /// tombstone and leaves the spill gauge to the caller, which counts its
-    /// departures once. Returns whether it removed one.
+    /// departures once. `removed_under_lock` runs under that lock, and only
+    /// when an entry is removed. Returns whether it removed one.
     fn remove_spilled_where(
         &self,
         bucket: usize,
         hash: u64,
         is_it: impl Fn(&Live<K, V>) -> bool,
+        removed_under_lock: impl FnOnce(),
     ) -> bool {
         {
             let mut stripe = self.stripes[bucket].write();
@@ -268,6 +288,7 @@ where
                 entry_fingerprint(key_bytes, removed_entry.ver()),
                 Ordering::Relaxed,
             );
+            removed_under_lock();
         }
         self.live_count.fetch_sub(1, Ordering::Relaxed);
         true
