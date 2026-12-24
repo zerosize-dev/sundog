@@ -535,7 +535,7 @@ pub fn trend(series: &[f64]) -> Option<f64> {
     let end = series.len();
     let now = mean(&series[end - WINDOW..]);
     let before = mean(&series[end - WINDOW - BACK..end - BACK]);
-    (before > 0.0).then(|| now / before - 1.0)
+    (before > 0.0).then_some(now / before - 1.0)
 }
 
 /// The mix of `cache` fetch outcomes across the live nodes; `None` at zero

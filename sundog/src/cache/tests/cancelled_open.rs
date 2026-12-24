@@ -421,7 +421,7 @@ async fn a_dropped_guard_flushes_the_pending_merges_before_the_fan_out_task_drai
         queue: shard.fan_out_queue(),
         drained: std::sync::Mutex::new(None),
     });
-    let mut parked = Box::pin(cancel.cancelled());
+    let mut parked = std::pin::pin!(cancel.cancelled());
     assert!(
         parked
             .as_mut()
@@ -462,7 +462,7 @@ async fn a_guard_whose_drop_panics_still_frees_the_name_and_clears_the_mark() {
     let cluster = solo_cluster("cache-it-guard-panics").await;
     let registered = register(&cluster, "g").await;
     let waker = std::task::Waker::from(Arc::new(PanickingWaker));
-    let mut parked = Box::pin(registered.cancel.cancelled());
+    let mut parked = std::pin::pin!(registered.cancel.cancelled());
     assert!(
         parked
             .as_mut()

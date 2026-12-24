@@ -119,7 +119,7 @@ pub fn divergence(entries: &[f64]) -> Option<f64> {
 #[must_use]
 pub fn hit_ratio(hit_rate: f64, miss_rate: f64) -> Option<f64> {
     let total = hit_rate + miss_rate;
-    (total > 0.0).then(|| hit_rate / total)
+    (total > 0.0).then_some(hit_rate / total)
 }
 
 /// The share of fetched keys by outcome, each in `0.0..=1.0`, summing to 1. A
@@ -140,7 +140,7 @@ pub struct FetchMix {
 #[must_use]
 pub fn fetch_mix(local: f64, remote: f64, miss: f64, error: f64) -> Option<FetchMix> {
     let total = local + remote + miss + error;
-    (total > 0.0).then(|| FetchMix {
+    (total > 0.0).then_some(FetchMix {
         local: local / total,
         remote: remote / total,
         miss: miss / total,
