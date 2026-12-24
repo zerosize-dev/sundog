@@ -9,6 +9,7 @@
 //! sets it; see `.github/workflows`.
 #![allow(dead_code)]
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -82,7 +83,7 @@ pub fn build_testnode() -> &'static Path {
 
 /// The release whose test node [`build_previous_testnode`] builds: the one
 /// this checkout must interoperate with across a rolling upgrade.
-pub const PREVIOUS_RELEASE_TAG: &str = "v0.6.14";
+pub const PREVIOUS_RELEASE_TAG: &str = "v0.6.15";
 
 /// The `wire::PROTOCOL_VERSION` that [`PREVIOUS_RELEASE_TAG`] speaks. Tests
 /// that depend on what the previous release supports, such as the ownership
@@ -601,6 +602,30 @@ impl Node {
         }
     }
 
+    /// `getmany k1,k2,...`, `Cache::get_many` of `keys`: the pairs this
+    /// node's own copy holds. The test node of the previous release has no
+    /// such command.
+    /// # Errors
+    ///
+    /// Returns `Err` if the connection fails or the reply is not `vals ...`.
+    pub async fn get_many(&self, keys: &[&str]) -> Result<BTreeMap<String, String>, String> {
+        parse_vals(&self.command(&format!("getmany {}", keys.join(","))).await?)
+    }
+
+    /// `fetchmany k1,k2,...`, `Cache::fetch_many` of `keys`: the pairs their
+    /// owners hold. The test node of the previous release has no such command.
+    /// # Errors
+    ///
+    /// Returns `Err` if the connection fails, or the reply is `err ...` or
+    /// not `vals ...`.
+    pub async fn fetch_many(&self, keys: &[&str]) -> Result<BTreeMap<String, String>, String> {
+        parse_vals(
+            &self
+                .command(&format!("fetchmany {}", keys.join(",")))
+                .await?,
+        )
+    }
+
     /// `load k`, reading k through `"it"`'s loader: `Some(value)` on
     /// `val <v>` and `None` on `none`.
     /// # Errors
@@ -1069,6 +1094,28 @@ impl Node {
     pub async fn stop(self) -> Result<(), String> {
         self.guard.stop().await.map_err(|error| error.to_string())
     }
+}
+
+/// The pairs of a `getmany`/`fetchmany` reply: `vals` alone, or `vals`, a
+/// space and `k=v` pairs joined by commas.
+/// # Errors
+///
+/// Returns the reply itself when it has any other shape, an `err ...` reply
+/// included.
+pub fn parse_vals(reply: &str) -> Result<BTreeMap<String, String>, String> {
+    if reply == "vals" {
+        return Ok(BTreeMap::new());
+    }
+    reply
+        .strip_prefix("vals ")
+        .ok_or_else(|| reply.to_string())?
+        .split(',')
+        .map(|pair| {
+            pair.split_once('=')
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .ok_or_else(|| reply.to_string())
+        })
+        .collect()
 }
 
 /// Polls `cond` on a short fixed cadence until it returns `true`, or panics

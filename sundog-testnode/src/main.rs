@@ -72,8 +72,11 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use xxhash_rust::xxh3::xxh3_64;
 
+mod batch_reads;
 mod explain_reply;
 mod forward;
+
+use batch_reads::batch_command;
 
 const GOSSIP_PORT: u16 = 7946;
 const CONTROL_PORT: u16 = 8080;
@@ -1066,6 +1069,8 @@ impl TestNode {
             // node | err <e>.
             "explain" => explain_command(&self.cache, parts.next()).await,
             "fetch" | "owners" => ownership_command(&self.cache, command, parts.next()).await,
+            // getmany|fetchmany k1,k2,... -> vals k=v,... | err <e>; see `batch_reads`.
+            "getmany" | "fetchmany" => batch_command(&self.cache, command, parts.next()).await,
             // id -> this node's own NodeId as a decimal u64.
             "id" => Reply::Line(self.cluster.node_id().as_u64().to_string()),
             // netstats -> <frames> <bytes>, this process's total wire frames/bytes sent.

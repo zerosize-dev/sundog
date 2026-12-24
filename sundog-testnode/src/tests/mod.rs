@@ -9,6 +9,7 @@ use sundog::observe::Member;
 
 use super::*;
 
+mod batch_commands;
 mod forward_command;
 
 #[test]

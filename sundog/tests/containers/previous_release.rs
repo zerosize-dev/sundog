@@ -3,6 +3,7 @@
 use crate::container_util::{
     DISTRIBUTED_RUST_LOG, Node, PREVIOUS_RELEASE_PROTOCOL, build_previous_testnode, build_testnode,
     eventually, eventually_reporting, eventually_with_logs, seed, wait_for_peers,
+    wait_for_settled_owners,
 };
 use crate::distributed::{
     collect_node_ids, fetch_mismatches, kv_range, ownership_snapshot_matches, sample_kv_entries,
@@ -10,6 +11,7 @@ use crate::distributed::{
 };
 use crate::support::{CONVERGE_WAIT, scrape_metric};
 use rightsize::Network;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -183,6 +185,151 @@ async fn an_observer_beside_the_previous_release_stays_invisible() {
     observer.stop().await.expect("the observer stops");
     old.stop().await.expect("the previous-release node stops");
     n3.stop().await.expect("n3 stops");
+    net.close().await.expect("network closes");
+}
+
+/// Waits until every owner of each of `keys`, per `owners`, holds the key's
+/// value of `expected`. `ids` are the node ids of `nodes`, in order.
+async fn wait_for_owner_copies(
+    nodes: &[&Node],
+    ids: &[u64],
+    keys: &[String],
+    owners: &[Vec<u64>],
+    expected: &BTreeMap<String, String>,
+) {
+    eventually_reporting(
+        "every owner holds its copy",
+        CONVERGE_WAIT,
+        nodes,
+        || async {
+            for (key, owners) in keys.iter().zip(owners) {
+                for (node, id) in nodes.iter().zip(ids) {
+                    if owners.contains(id) && node.get(key).await? != expected.get(key).cloned() {
+                        return Err(format!("{} lacks {key}", node.name()));
+                    }
+                }
+            }
+            Ok(())
+        },
+    )
+    .await;
+}
+
+/// Batch reads across a mixed-version `Mode::Distributed` cluster, one
+/// previous-release node beside two current ones. A current node's
+/// `fetch_many` returns every value: the keys whose first owner is the
+/// previous release's node are asked of it one at a time, the rest of the
+/// remote keys go to the other current node, and the keys it owns itself are
+/// read locally. The previous release's node reads the keys it does not own
+/// from their current owners with its single-key `fetch`. With the other
+/// current node crashed, the previous release's node is the one owner left
+/// of every key the asker does not own, so each of those values is its
+/// answer to a single-key fetch.
+#[tokio::test]
+async fn batch_reads_interoperate_with_the_previous_release_in_both_directions() {
+    const CLUSTER: &str = "batch-mixed-cluster";
+    // Enough that each of the six ordered owner pairs holds some key.
+    const KEYS: usize = 90;
+
+    require_containers!();
+
+    let previous = build_previous_testnode();
+    let net = Arc::new(Network::new_network());
+    let env = [
+        ("SUNDOG_TESTNODE_MODE", "distributed"),
+        ("SUNDOG_TESTNODE_OWNERS", "2"),
+    ];
+    let old = Node::spawn_binary(&net, CLUSTER, "n1", &[], &env, previous).await;
+    let n2 = Node::spawn_with_env(&net, CLUSTER, "n2", &[&seed("n1")], &env).await;
+    let n3 = Node::spawn_with_env(&net, CLUSTER, "n3", &[&seed("n1")], &env).await;
+    let nodes = [&old, &n2, &n3];
+    wait_for_peers(&nodes, 2).await;
+    let ids = collect_node_ids(&nodes).await;
+
+    let keys: Vec<String> = (0..KEYS).map(|i| format!("mixed{i}")).collect();
+    let mut owners = Vec::with_capacity(KEYS);
+    for key in &keys {
+        owners.push(wait_for_settled_owners(&nodes, key).await);
+    }
+    let expected: BTreeMap<String, String> = (0..KEYS)
+        .map(|i| (keys[i].clone(), format!("value{i}")))
+        .collect();
+    // Written through the previous release's node and both current ones.
+    for (i, key) in keys.iter().enumerate() {
+        nodes[i % nodes.len()]
+            .put(key, &expected[key])
+            .await
+            .expect("a write is taken");
+    }
+    // A forwarded write reaches its owners after the reply to the put.
+    wait_for_owner_copies(&nodes, &ids, &keys, &owners, &expected).await;
+
+    let asked: Vec<&str> = keys
+        .iter()
+        .map(String::as_str)
+        .chain(["never-written"])
+        .collect();
+    for (asker, other) in [(1, 2), (2, 1)] {
+        let remote_first_owned_by = |first: u64| {
+            owners
+                .iter()
+                .filter(|owners| !owners.contains(&ids[asker]) && owners[0] == first)
+                .count()
+        };
+        assert!(
+            remote_first_owned_by(ids[0]) > 0,
+            "some keys {asker} does not own have the previous release's node first"
+        );
+        assert!(
+            remote_first_owned_by(ids[other]) > 0,
+            "some keys {asker} does not own have the other current node first"
+        );
+        assert_eq!(
+            nodes[asker].fetch_many(&asked).await,
+            Ok(expected.clone()),
+            "fetchmany on {}",
+            nodes[asker].name()
+        );
+    }
+
+    let mut unowned_by_old = 0;
+    for (key, owners) in keys.iter().zip(&owners) {
+        if !owners.contains(&ids[0]) {
+            unowned_by_old += 1;
+            assert_eq!(
+                old.fetch(key).await,
+                Ok(expected.get(key).cloned()),
+                "the previous release's node fetches {key} from its current owners"
+            );
+        }
+    }
+    assert!(
+        unowned_by_old > 0,
+        "the previous release's node does not own some key"
+    );
+
+    // The keys n2 does not own are owned by the previous release's node and
+    // n3. With n3 gone, only the previous release's node can answer them, in
+    // whichever order n2's view ranks the two.
+    let remote: Vec<&str> = keys
+        .iter()
+        .zip(&owners)
+        .filter(|(_, owners)| !owners.contains(&ids[1]))
+        .map(|(key, _)| key.as_str())
+        .collect();
+    let remote_expected: BTreeMap<String, String> = remote
+        .iter()
+        .map(|&key| (key.to_string(), expected[key].clone()))
+        .collect();
+    n3.crash().await.expect("n3 crashes");
+    assert_eq!(
+        n2.fetch_many(&remote).await,
+        Ok(remote_expected),
+        "fetchmany on n2 with the previous release's node the only owner left"
+    );
+
+    old.stop().await.expect("the previous-release node stops");
+    n2.stop().await.expect("n2 stops");
     net.close().await.expect("network closes");
 }
 

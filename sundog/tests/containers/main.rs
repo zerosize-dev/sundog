@@ -28,6 +28,7 @@ macro_rules! require_containers {
 }
 
 mod anti_entropy;
+mod batch_reads;
 mod chaos;
 mod distributed;
 mod explain;
