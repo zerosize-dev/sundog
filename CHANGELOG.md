@@ -44,6 +44,9 @@ All notable changes to this project are documented in this file. Format follows
   the part from a co-owner again: for a key of the part it does not hold, its
   fetches ask the other owners and it declines a peer's miss. A part with no
   other owner serves what it holds, as any cold part with no other owner does.
+  A donor that drops one while another node pulls the part does not report the
+  part done, so the puller takes the part from another owner and does not
+  serve it without the key.
 - **Frames queued for a peer that leaves are always counted.** When the
   failure detector dropped a peer, `sundog_backlog_dropped_total{peer}`
   sometimes missed the frames still queued for it, and the peer then came

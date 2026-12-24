@@ -724,6 +724,109 @@ async fn cluster_request_handler_st_serve_declines_a_pull_naming_a_cold_part() {
     ));
 }
 
+/// A lone `Mode::Distributed` owner of every part at `granularity`: its
+/// shard, residency set and view hash.
+fn lone_donor(
+    name: &SmolStr,
+    granularity: Granularity,
+) -> (Arc<dyn ShardOps>, Arc<crate::ownership::ResidencySet>, u64) {
+    let owners = std::num::NonZeroU8::new(2).expect("nonzero");
+    let node = NodeId::from(1u64);
+    let (tracker, tx) =
+        crate::ownership::OwnershipTracker::seed(node, &[], &HashMap::new(), name, owners);
+    let view = Arc::new(crate::ownership::OwnershipView::compute_at(
+        node,
+        vec![node],
+        owners,
+        granularity,
+    ));
+    tx.send(Arc::clone(&view)).expect("receiver alive");
+    let residency = Arc::new(crate::ownership::ResidencySet::new());
+    let shard: Arc<dyn ShardOps> = Arc::new(
+        Shard::<u32, String>::new(
+            name.clone(),
+            Mode::Distributed { owners },
+            node,
+            u64::MAX,
+            None,
+            None,
+        )
+        .with_ownership(tracker, Arc::clone(&residency)),
+    );
+    (shard, residency, view.view_hash())
+}
+
+/// One part and, per granularity, the wire id holding it and another id.
+fn a_part_and_two_ids() -> (PartId, [(Granularity, [u16; 2]); 2]) {
+    let part = PartId::new(9, 1);
+    (
+        part,
+        [
+            (Granularity::Part, [part.raw(), PartId::new(9, 2).raw()]),
+            (Granularity::Bucket, [9, 10]),
+        ],
+    )
+}
+
+/// The stream's `turned_cold` reads the residency set at the time of each
+/// call, at the granularity the stream is decided at: a part that turns cold
+/// after the answer is built names its own id, and no other.
+#[tokio::test]
+async fn cluster_request_handler_st_serve_reports_an_id_that_turns_cold_after_the_answer() {
+    let name = SmolStr::new("prices");
+    let (turns, cases) = a_part_and_two_ids();
+    for (granularity, ids) in cases {
+        let (shard, residency, view_hash) = lone_donor(&name, granularity);
+        let StServe::Stream { turned_cold, .. } = handler_for(&name, shard)
+            .st_serve(name.clone(), ids.to_vec(), view_hash)
+            .await
+        else {
+            panic!("warm parts donate at {granularity:?}");
+        };
+        assert_eq!(ids.map(&turned_cold), [false, false], "{granularity:?}");
+
+        residency.mark_cold(&[turns]);
+        assert_eq!(ids.map(&turned_cold), [true, false], "{granularity:?}");
+    }
+}
+
+/// A part that drops a damaged record after the answer is built stays named
+/// once a pull has cleared its cold mark: the stream can have read the part
+/// without the dropped key. A drop pulled back ahead of the answer names
+/// nothing.
+#[cfg(feature = "spill")]
+#[tokio::test]
+async fn cluster_request_handler_st_serve_reports_an_id_that_dropped_a_damaged_record_and_pulled_it_back()
+ {
+    let name = SmolStr::new("prices");
+    let (drops, cases) = a_part_and_two_ids();
+    for (granularity, ids) in cases {
+        let (shard, residency, view_hash) = lone_donor(&name, granularity);
+        residency.mark_damaged(drops);
+        residency.mark_serving(&[drops]);
+        let StServe::Stream { turned_cold, .. } = handler_for(&name, Arc::clone(&shard))
+            .st_serve(name.clone(), ids.to_vec(), view_hash)
+            .await
+        else {
+            panic!("a part pulled back donates at {granularity:?}");
+        };
+        assert_eq!(ids.map(&turned_cold), [false, false], "{granularity:?}");
+
+        residency.mark_damaged(drops);
+        residency.mark_serving(&[drops]);
+        assert!(!shard.is_cold_part(drops), "the pull cleared the cold mark");
+        assert_eq!(ids.map(&turned_cold), [true, false], "{granularity:?}");
+
+        let StServe::Stream { turned_cold, .. } = handler_for(&name, shard)
+            .st_serve(name.clone(), ids.to_vec(), view_hash)
+            .await
+        else {
+            panic!("a stream built after the pull donates at {granularity:?}");
+        };
+        assert_eq!(ids.map(&turned_cold), [false, false], "{granularity:?}");
+    }
+}
+
 /// `records_for_fetch`'s default body is `records_for` with no unreadable
 /// keys.
 #[tokio::test]

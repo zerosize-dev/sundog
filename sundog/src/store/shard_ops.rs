@@ -14,7 +14,7 @@ use super::{
 };
 use crate::hlc::Hlc;
 use crate::node::NodeId;
-use crate::ownership::OwnershipView;
+use crate::ownership::{DamageWatch, OwnershipView};
 use crate::wire::WireRecord;
 
 #[cfg(doc)]
@@ -427,6 +427,17 @@ pub trait ShardOps: Send + Sync {
     fn is_cold_part(&self, part: PartId) -> bool {
         let _ = part;
         false
+    }
+
+    /// Opens a watch on the parts that drop a damaged record from here on,
+    /// for a donor that vouches only for a part its stream read whole.
+    /// `None` for a shard with no residency set, which marks no part.
+    #[allow(
+        private_interfaces,
+        reason = "DamageWatch is only built and read inside this crate; see ShardOps::ownership_view"
+    )]
+    fn watch_damage(&self) -> Option<DamageWatch> {
+        None
     }
 
     /// Whether `part` was warm-reloaded and not yet verified; see

@@ -761,3 +761,177 @@ async fn a_damaged_part_with_no_other_owner_answers_again() {
     a.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The two nodes a joiner pulls from, both warm and owning every part of
+/// their `Mode::Distributed` cache of three owners. `b` holds one entry in RAM
+/// and spills the rest under `dir`, and `c` holds everything in RAM.
+struct Donors {
+    b: Cluster,
+    c: Cluster,
+    cache_b: Cache<u32, String>,
+    cache_c: Cache<u32, String>,
+    dir: PathBuf,
+}
+
+/// Whether `b` ranks ahead of `c` in `owners`, the order a joiner asks them
+/// for a part in. A node's rendezvous weight does not depend on the other
+/// members, so a join leaves this as it is.
+fn ranks_ahead(owners: &[NodeId], b: NodeId, c: NodeId) -> bool {
+    let at = |node: NodeId| owners.iter().position(|&n| n == node);
+    at(b) < at(c)
+}
+
+impl Donors {
+    async fn start(name: &'static str, config: ClusterConfig, mode: Mode) -> Self {
+        let dir = spill_dir(name);
+        let b = Cluster::builder(name)
+            .seeds(std::iter::empty())
+            .config(config.clone())
+            .build()
+            .await
+            .expect("b builds");
+        let cache_b = b
+            .cache::<u32, String>(name)
+            .mode(mode)
+            .max_capacity(1)
+            .spill(SpillConfig::new(&dir, 1 << 20).region_bytes(4096))
+            .open()
+            .await
+            .expect("b opens");
+        let c = Cluster::builder(name)
+            .seeds([b.local_gossip_addr()])
+            .config(config)
+            .build()
+            .await
+            .expect("c builds");
+        wait_for_peer_count(&c, 1).await;
+        let cache_c = c
+            .cache::<u32, String>(name)
+            .mode(mode)
+            .open()
+            .await
+            .expect("c opens");
+        wait_for_peer_count(&b, 1).await;
+        wait_until(
+            CONVERGE,
+            "b and c warm up and rank each other",
+            async || {
+                b.is_warm(&SmolStr::new(name))
+                    && c.is_warm(&SmolStr::new(name))
+                    && cache_b.owners_of(&0).len() == 2
+                    && cache_c.owners_of(&0).len() == 2
+            },
+        )
+        .await;
+        Self {
+            b,
+            c,
+            cache_b,
+            cache_c,
+            dir,
+        }
+    }
+
+    /// Stores two keys whose parts rank `b` ahead of `c`, then damages the
+    /// one `b` holds spilled, without reading it there. Returns that key.
+    async fn damage_a_key_on_b(&self) -> u32 {
+        let (b, c) = (self.b.node_id(), self.c.node_id());
+        let keys: Vec<u32> = (0..u32::MAX)
+            .filter(|key| ranks_ahead(&self.cache_b.owners_of(key), b, c))
+            .take(2)
+            .collect();
+        for &key in &keys {
+            self.cache_b
+                .insert(key, value_of(key))
+                .await
+                .expect("insert");
+        }
+        wait_until(CONVERGE, "c holds both keys", async || {
+            keys.iter().all(|key| self.cache_c.get_sync(key).is_some())
+        })
+        .await;
+        let key = leave_one_resident(&self.cache_b, &keys).await[0];
+        corrupt_on_disk(&self.dir, &value_of(key));
+        key
+    }
+
+    async fn down(self) {
+        self.cache_c.close().await;
+        self.cache_b.close().await;
+        self.c.shutdown().await;
+        self.b.shutdown().await;
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Three owners, so every node owns every part. `b` ranks ahead of `c` for
+/// the key it holds spilled and damaged, so a joiner asks `b` for that part
+/// first, and `b`'s stream is the read that drops the record. `c` counts the
+/// part as cold until that drop, so it donates no group holding the part
+/// ahead of `b`, in whichever order the two adopt a view holding the joiner.
+#[tokio::test]
+async fn a_joiner_takes_a_part_from_another_owner_when_its_first_donor_drops_a_damaged_record() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let name = "cache-it-damaged-donor";
+    let config = without_repair(patient_config());
+    let mode = Mode::Distributed {
+        owners: std::num::NonZeroU8::new(3).expect("three is not zero"),
+    };
+    let donors = Donors::start(name, config.clone(), mode).await;
+    let key = donors.damage_a_key_on_b().await;
+    let residency_c = donors
+        .cache_c
+        .shard
+        .residency()
+        .expect("a distributed cache has a residency set");
+    residency_c.mark_cold(&[part_of(key)]);
+
+    let a = Cluster::builder(name)
+        .seeds([donors.b.local_gossip_addr()])
+        .config(config)
+        .build()
+        .await
+        .expect("a builds");
+    wait_for_peer_count(&a, 2).await;
+    let cache_a = a
+        .cache::<u32, String>(name)
+        .mode(mode)
+        .open()
+        .await
+        .expect("a opens");
+    wait_until(
+        CONVERGE,
+        "b's stream drops the damaged record",
+        async || donors.cache_b.shard.is_cold_part(part_of(key)),
+    )
+    .await;
+    residency_c.mark_serving(&[part_of(key)]);
+    wait_until(CONVERGE, "a warms up", async || {
+        a.is_warm(&SmolStr::new(name))
+    })
+    .await;
+
+    let owners = cache_a.owners_of(&key);
+    assert_eq!(owners.len(), 3);
+    assert!(
+        ranks_ahead(&owners, donors.b.node_id(), donors.c.node_id()),
+        "a asks b before c"
+    );
+    let _ = outcomes(&snapshotter);
+    assert_eq!(
+        cache_a.fetch(&key).await.expect("local"),
+        Some(value_of(key))
+    );
+    assert_eq!(outcomes(&snapshotter), counted(&[("local", 1)]));
+    assert!(
+        donors.cache_b.shard.is_cold_part(part_of(key)),
+        "b holds the part cold"
+    );
+    assert_eq!(donors.cache_c.get(&key).await, Some(value_of(key)));
+
+    cache_a.close().await;
+    a.shutdown().await;
+    donors.down().await;
+}

@@ -52,6 +52,22 @@ async fn held_parts_and_release_parts_work_part_by_part_on_a_shard() {
 }
 
 #[test]
+fn watch_damage_opens_on_a_shard_with_a_residency_set_only() {
+    let plain = shard::<u32, String>(1);
+    assert!(ShardOps::watch_damage(&plain).is_none());
+
+    let residency = Arc::new(ResidencySet::new());
+    let (s, _view, _tx) = distributed_shard::<u32, String>(
+        NodeId::from(1),
+        (1..=3u64).map(NodeId::from).collect(),
+        2,
+        Arc::clone(&residency),
+    );
+    let watch = ShardOps::watch_damage(&s).expect("a shard with a residency set watches");
+    assert!(!watch.saw(PartId::new(7, 1)));
+}
+
+#[test]
 fn is_cold_part_and_is_unverified_part_read_the_residency_set_per_part() {
     let plain = shard::<u32, String>(1);
     assert!(!ShardOps::is_cold_part(&plain, PartId::new(7, 1)));

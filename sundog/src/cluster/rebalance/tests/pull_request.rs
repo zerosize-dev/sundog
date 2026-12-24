@@ -60,12 +60,17 @@ async fn st_serve_default_composes_the_bucket_availability_cold_and_chunk_calls(
         mut chunks,
         order,
         parts,
+        turned_cold,
     } = handler.st_serve(cache, vec![9, 3], 42).await
     else {
         panic!("a matching view hash streams");
     };
     assert_eq!(order, vec![9, 3], "the default keeps request order");
     assert_eq!(parts, 2 * crate::store::PART_COUNT as u64);
+    assert!(
+        !turned_cold(9) && !turned_cold(3),
+        "the default reports no id cold once it streams"
+    );
     let (id, recs) = chunks.next().await.expect("the fixture's one chunk");
     assert_eq!((id, recs.len()), (9, 1));
 }

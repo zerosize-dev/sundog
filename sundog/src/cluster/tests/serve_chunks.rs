@@ -193,8 +193,8 @@ impl ShardOps for RecordingShard {
 
 /// `ShardOps`' part-granular defaults, on a stub that implements only
 /// the bucket forms: held parts are every part of each held bucket,
-/// nothing releases or reads cold or unverified, and a stub with no
-/// view has no scoped digests.
+/// nothing releases or reads cold or unverified, no damage watch opens,
+/// and a stub with no view has no scoped digests.
 #[tokio::test]
 async fn shard_ops_part_defaults_follow_the_bucket_forms() {
     let stub = RecordingShard {
@@ -209,6 +209,7 @@ async fn shard_ops_part_defaults_follow_the_bucket_forms() {
     assert!(held.iter().all(|part| [3, 900].contains(&part.bucket())));
     assert_eq!(stub.release_parts(&held).await, 0);
     assert!(!stub.is_cold_part(held[0]));
+    assert!(stub.watch_damage().is_none());
     assert!(!stub.is_unverified_part(held[0]));
     assert!(stub.ae_scoped_digests_for(NodeId::from(2)).await.is_none());
 }

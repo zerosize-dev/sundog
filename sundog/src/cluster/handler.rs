@@ -304,14 +304,25 @@ impl RequestHandler for ClusterRequestHandler {
                     .iter()
                     .flat_map(|&id| parts_of_wire_id(granularity, id))
             };
+            // Opened ahead of the cold check, so a part is on the watch or
+            // cold at the check whenever it drops a damaged record the
+            // stream can miss.
+            let watch = shard.watch_damage();
             if parts().any(|part| shard.is_cold_part(part)) {
                 return StServe::Cold;
             }
             let parts = parts().count() as u64;
+            let marks = Arc::clone(&shard);
             StServe::Stream {
                 chunks: id_chunks(shard, granularity, &order, self.rebalance_chunk_bytes),
                 order,
                 parts,
+                turned_cold: Box::new(move |id| {
+                    parts_of_wire_id(granularity, id).any(|part| {
+                        marks.is_cold_part(part)
+                            || watch.as_ref().is_some_and(|watch| watch.saw(part))
+                    })
+                }),
             }
         })
     }

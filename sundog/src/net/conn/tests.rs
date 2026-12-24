@@ -529,6 +529,8 @@ use crate::net::{AeMismatch, AePartReply, BucketStreamItem, InboundMsg};
 use crate::node::NodeId;
 use crate::wire::{self, MAX_FRAME, Msg, WireRecord};
 
+mod unfinished;
+
 pub(super) fn out_frame(msg: Msg) -> OutFrame {
     OutFrame::new(msg).expect("test message encodes")
 }

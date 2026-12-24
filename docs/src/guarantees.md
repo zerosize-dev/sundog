@@ -481,10 +481,16 @@ meanwhile its `fetch` asks the other owners and it declines a peer's miss. A
 warm-up that gives up on missed pulls (below) does not serve such a part. A
 part with no other owner serves again within an anti-entropy interval, or,
 where the failure detector dropped a member that would co-own it, once that
-member has been gone for `state_transfer_budget`. A donor that drops a
-damaged record while a pull is reading its part can complete that pull without
-the key, and the node that pulled answers a miss for it until anti-entropy
-brings it over.
+member has been gone for `state_transfer_budget`.
+
+A node donating a part to another node's pull reports the part done only when
+the part is not cold at the report and dropped no damaged record while the
+pull ran. A damaged record it drops while the pull is reading the part
+therefore leaves the part unfinished, whether or not the donor has pulled the
+part back by then. The node that pulls keeps an unfinished part cold and takes
+it from another owner, under the same warm-up bound as any missed pull
+(below). Where there is no other, it serves the part after anti-entropy rounds
+with the donor, holding what the donor holds.
 
 A change of owners never makes `fetch` or `fetch_many` return a miss for a
 key a live owner holds. It can make them return a stale value, an older one

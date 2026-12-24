@@ -1080,6 +1080,26 @@ async fn a_landed_pull_lets_a_damaged_part_answer_again() {
 }
 
 #[tokio::test]
+async fn a_damage_watch_holds_a_part_a_batch_read_dropped_from_past_its_pull() {
+    let rig = distributed_with_one_spilled("damaged-watched").await;
+    let watch = ShardOps::watch_damage(&rig.shard).expect("a distributed shard watches");
+    assert!(!watch.saw(rig.part()));
+    corrupt_on_disk(&rig.dir, &rig.value);
+
+    let records = ShardOps::records_for(&rig.shard, vec![key_bytes(&rig.key)]).await;
+    assert_eq!(records, Vec::<WireRecord>::new());
+    assert!(watch.saw(rig.part()));
+
+    rig.residency.open_pull().mark_serving(&[rig.part()]);
+    assert!(!rig.shard.is_cold_part(rig.part()));
+    assert!(
+        watch.saw(rig.part()),
+        "the batch read the part without the key"
+    );
+    let _ = std::fs::remove_dir_all(&rig.dir);
+}
+
+#[tokio::test]
 async fn a_rebuilt_engine_still_marks_a_damaged_drop() {
     let dir = temp_dir("damaged-rebuilt");
     let shard = Shard::<u32, String>::new(

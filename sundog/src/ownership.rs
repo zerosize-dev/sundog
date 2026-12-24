@@ -721,6 +721,12 @@ struct Settlement {
     /// is cold-marked: [`ResidencySet::mark_damaged`] adds to both, and
     /// [`ResidencySet::mark_serving`] takes a part from both.
     damaged: PartSet,
+    /// Each open [`DamageWatch`]'s parts: those that dropped a damaged
+    /// record (`ResidencySet::mark_damaged`) since the watch opened. A pull
+    /// that lands afterward takes a part from `damaged` and leaves it here.
+    watches: HashMap<u64, PartSet>,
+    /// The id the next [`DamageWatch`] takes.
+    next_watch: u64,
 }
 
 impl Settlement {
@@ -767,6 +773,35 @@ impl PullTicket {
 impl Drop for PullTicket {
     fn drop(&mut self) {
         self.residency.settlement.write().pulls.remove(&self.id);
+    }
+}
+
+/// One donation's record of the parts of a [`ResidencySet`] that dropped a
+/// damaged record since [`ResidencySet::watch_damage`] opened it. A pull
+/// that lands afterward clears such a part's cold mark and leaves the watch
+/// holding the part: a donor whose stream read the part around the drop can
+/// have sent it without the dropped key, so it does not vouch for the part.
+/// Dropping the watch ends the record.
+pub(crate) struct DamageWatch {
+    residency: Arc<ResidencySet>,
+    id: u64,
+}
+
+impl DamageWatch {
+    /// Whether `part` dropped a damaged record since this watch opened.
+    pub(crate) fn saw(&self, part: PartId) -> bool {
+        self.residency
+            .settlement
+            .read()
+            .watches
+            .get(&self.id)
+            .is_some_and(|seen| seen.contains(part))
+    }
+}
+
+impl Drop for DamageWatch {
+    fn drop(&mut self) {
+        self.residency.settlement.write().watches.remove(&self.id);
     }
 }
 
@@ -845,6 +880,18 @@ impl ResidencySet {
         }
     }
 
+    /// Opens a [`DamageWatch`] for a donation about to start.
+    pub(crate) fn watch_damage(self: &Arc<Self>) -> DamageWatch {
+        let mut settlement = self.settlement.write();
+        let id = settlement.next_watch;
+        settlement.next_watch += 1;
+        settlement.watches.insert(id, PartSet::new());
+        DamageWatch {
+            residency: Arc::clone(self),
+            id,
+        }
+    }
+
     /// Drains the parts published views dropped since the last call, for
     /// `rebalance_task` to pull again any it owns once more.
     pub(crate) fn take_lost(&self) -> PartSet {
@@ -894,12 +941,16 @@ impl ResidencySet {
     /// Marks `part` cold and damaged: a damaged record was dropped from it,
     /// so a miss there is not an answer until a co-owner's copy is pulled.
     /// Every open [`PullTicket`] gives the part up, since its pull can have
-    /// read the donor before the drop.
+    /// read the donor before the drop, and every open [`DamageWatch`]
+    /// records it.
     #[cfg(feature = "spill")]
     pub(crate) fn mark_damaged(&self, part: PartId) {
         let mut settlement = self.settlement.write();
         for held in settlement.pulls.values_mut() {
             held.remove(part);
+        }
+        for seen in settlement.watches.values_mut() {
+            seen.insert(part);
         }
         settlement.damaged.insert(part);
         self.cold.write().insert(part);

@@ -1496,6 +1496,40 @@ fn a_pull_ticket_open_at_the_damage_does_not_vouch_for_the_part() {
     assert!(!set.is_cold(p(1)) && set.damaged_parts().is_empty());
 }
 
+#[test]
+fn a_damage_watch_opens_holding_no_part_and_leaves_the_set_when_dropped() {
+    let set = Arc::new(ResidencySet::new());
+    let first = set.watch_damage();
+    let second = set.watch_damage();
+    assert!(!first.saw(p(1)) && !second.saw(p(1)));
+    assert_eq!(set.settlement.read().watches.len(), 2);
+
+    drop(first);
+    assert_eq!(set.settlement.read().watches.len(), 1);
+    drop(second);
+    assert!(set.settlement.read().watches.is_empty());
+}
+
+#[cfg(feature = "spill")]
+#[test]
+fn a_damage_watch_holds_a_part_damaged_since_it_opened_past_the_parts_pull() {
+    let set = Arc::new(ResidencySet::new());
+    set.mark_damaged(p(3));
+    let watch = set.watch_damage();
+    assert!(!watch.saw(p(3)), "a drop ahead of the watch is not on it");
+
+    set.mark_damaged(p(1));
+    assert!(watch.saw(p(1)) && !watch.saw(p(2)));
+
+    set.open_pull().mark_serving(&[p(1)]);
+    assert!(!set.is_cold(p(1)) && !set.damaged_parts().contains(p(1)));
+    assert!(watch.saw(p(1)), "the pull clears the marks, not the watch");
+    assert!(
+        !set.watch_damage().saw(p(1)),
+        "a watch opened after the drop starts empty"
+    );
+}
+
 #[cfg(feature = "spill")]
 #[test]
 fn the_warm_up_give_up_leaves_a_damaged_part_cold() {

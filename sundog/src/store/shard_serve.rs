@@ -29,7 +29,7 @@ use super::{
 };
 use crate::hlc::Hlc;
 use crate::node::NodeId;
-use crate::ownership::{Granularity, OwnershipTracker, OwnershipView, ResidencySet};
+use crate::ownership::{DamageWatch, Granularity, OwnershipTracker, OwnershipView, ResidencySet};
 use crate::verdict;
 use crate::wire::WireRecord;
 
@@ -1238,6 +1238,11 @@ where
     fn release_parts(&self, parts: &[PartId]) -> BoxFuture<'_, u64> {
         let removed = self.engine.release_parts(parts);
         Box::pin(async move { removed })
+    }
+
+    #[allow(private_interfaces, reason = "see ShardOps::watch_damage")]
+    fn watch_damage(&self) -> Option<DamageWatch> {
+        self.residency.as_ref().map(ResidencySet::watch_damage)
     }
 
     // `Residency::cold` is the same rule over one read of every mark; this

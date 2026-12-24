@@ -287,11 +287,18 @@ pub(crate) enum StServe {
     /// The responder owns a requested id but has not pulled it yet.
     Cold,
     /// The responder donates: each requested id's chunks tagged with the
-    /// id, the order the stream finishes ids in, and how many parts they
-    /// cover. An id with nothing to send yields no chunk.
+    /// id, the order the stream finishes ids in, how many parts they cover,
+    /// and whether an id has turned cold. An id with nothing to send yields
+    /// no chunk.
     Stream {
         chunks: BoxStream<'static, (u16, Vec<WireRecord>)>,
         order: Vec<u16>,
         parts: u64,
+        /// Whether a requested id, under the granularity the stream is
+        /// decided at, holds a part that is cold at the time of the call or
+        /// that dropped a damaged record since the responder answered. The
+        /// serving loop asks as it reports each id done: a part can turn
+        /// cold while the stream runs, and serve again before the report.
+        turned_cold: Box<dyn Fn(u16) -> bool + Send + Sync>,
     },
 }
