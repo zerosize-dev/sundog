@@ -167,10 +167,7 @@ async fn a_distributed_owner_invalidates_the_co_owner_of_a_departed_write() {
     use crate::cluster::test_support::registered_shard;
     use crate::store::{FanOutItem, ShardOps};
 
-    let config = steady_config().with(|c| {
-        c.ae_interval = Duration::from_secs(3600);
-        c.tombstone_ttl = c.bucket_release_window();
-    });
+    let config = without_repair(steady_config());
     let ((a, _cache_a), (b, cache_b), (c, cache_c), key) = three_node_distributed_on(
         "cache-it-fan-out-distributed-departed",
         "prices",

@@ -228,14 +228,9 @@ async fn distributed_cache_opened_before_any_peer_is_known_pulls_its_buckets_onc
     // cache before anyone has gossiped to it: its first view is the
     // self-only one, owning every bucket with no co-owner to pull from.
     // Anti-entropy is effectively off, so only the warm-up pull can
-    // bring `a`'s entries over. A timed-out pull retries only after
-    // `ae_interval`, so the budget covers a whole-space pull of all
-    // 65,536 parts, about 2 s in a debug build, on a slow runner.
+    // bring `a`'s entries over.
     let name = "distributed-late-peer";
-    let mut config = loopback_config();
-    config.ae_interval = Duration::from_secs(3600);
-    config.state_transfer_budget = Duration::from_secs(15);
-    config.tombstone_ttl = config.bucket_release_window();
+    let mut config = without_repair(loopback_config());
     config.gossip_interval = Duration::from_millis(200);
     // The released port can be taken by a test running alongside before
     // `b` binds it; then the pair is torn down and set up on a new one.

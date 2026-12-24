@@ -237,9 +237,7 @@ async fn fetch_many_is_unavailable_when_every_owner_of_a_key_is_down() {
 /// Two nodes owning every part, with repair off: each part's warm owners
 /// hold the key, and the steps below mark parts cold or stale by hand.
 async fn two(name: &'static str) -> (Node, Node) {
-    let mut config = patient_config();
-    config.ae_interval = Duration::from_secs(3600);
-    config.tombstone_ttl = config.bucket_release_window();
+    let config = without_repair(patient_config());
     let a = Cluster::builder(name)
         .seeds(std::iter::empty())
         .config(config.clone())

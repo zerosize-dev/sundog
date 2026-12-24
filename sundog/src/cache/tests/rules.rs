@@ -664,3 +664,23 @@ fn tti_clamped_to_ms_names_the_cap_only_for_a_tti_above_it() {
     );
     assert_eq!(tti_clamped_to_ms(Some(Duration::MAX)), Some(MAX_TTI_MS));
 }
+
+#[test]
+fn without_repair_sets_the_interval_budget_and_tombstone_ttl_and_nothing_else() {
+    let given = ClusterConfig {
+        distributed_disown_grace_rounds: 5,
+        phi_threshold: 123.0,
+        fetch_timeout: Duration::from_millis(4_321),
+        gossip_interval: Duration::from_millis(765),
+        tombstone_max_ttl: Duration::from_hours(720),
+        ..loopback_config()
+    };
+    let expected = ClusterConfig {
+        ae_interval: Duration::from_hours(1),
+        state_transfer_budget: Duration::from_secs(15),
+        // Twice the five grace rounds plus two intervals.
+        tombstone_ttl: Duration::from_hours(12),
+        ..given.clone()
+    };
+    assert_eq!(without_repair(given), expected);
+}

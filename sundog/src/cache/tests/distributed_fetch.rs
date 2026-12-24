@@ -77,9 +77,7 @@ async fn fetch_asks_the_other_owner_for_a_miss_in_a_cold_bucket_and_is_unavailab
     // Anti-entropy is effectively off: it would repair a dropped copy
     // from the co-owner and race every step below.
     let name = "distributed-cold-fetch";
-    let mut config = loopback_config();
-    config.ae_interval = Duration::from_secs(3600);
-    config.tombstone_ttl = config.bucket_release_window();
+    let config = without_repair(loopback_config());
     let a = Cluster::builder(name)
         .seeds(std::iter::empty())
         .config(config.clone())
@@ -119,13 +117,10 @@ async fn fetch_asks_the_other_owner_for_a_miss_in_a_cold_bucket_and_is_unavailab
     .expect("the write reaches its other owner");
     // Both warm-up pulls have landed: nothing re-delivers a copy the
     // steps below drop by hand.
-    tokio::time::timeout(Duration::from_secs(20), async {
-        while !(a.is_warm(&SmolStr::new(name)) && b.is_warm(&SmolStr::new(name))) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+    wait_until(CONVERGE, "both nodes finish warming up", async || {
+        a.is_warm(&SmolStr::new(name)) && b.is_warm(&SmolStr::new(name))
     })
-    .await
-    .expect("both nodes finish warming up");
+    .await;
     let bucket = PartId::of_key(&encode_key(&7u32).expect("u32 encodes"));
     let residency_a = cache_a.shard.residency().expect("a is distributed");
     let residency_b = cache_b.shard.residency().expect("b is distributed");

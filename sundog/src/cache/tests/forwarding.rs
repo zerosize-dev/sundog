@@ -232,9 +232,7 @@ async fn a_forward_batch_under_a_stale_view_reaches_the_owner_the_writer_missed(
     // Anti-entropy is effectively off: it would repair the missing
     // copy and hide whether the re-forward did.
     let name = "distributed-stale-forward";
-    let mut config = loopback_config();
-    config.ae_interval = Duration::from_secs(3600);
-    config.tombstone_ttl = config.bucket_release_window();
+    let config = without_repair(loopback_config());
     let ((a, cache_a), (b, cache_b), (c, cache_c)) =
         three_node_distributed_with(name, config).await;
 

@@ -9,11 +9,7 @@ use crate::explain::ProbedRecord;
 /// a test drops by hand, and the failure detector never drops a crashed
 /// node from a view.
 async fn explain_nodes(name: &'static str) -> (Vec<(Cluster, Cache<u32, String>)>, [u32; 2]) {
-    let mut config = loopback_config().with(|c| {
-        c.ae_interval = Duration::from_secs(3600);
-        c.phi_threshold = 1_000.0;
-    });
-    config.tombstone_ttl = config.bucket_release_window();
+    let config = without_repair(steady_config());
     let (a, b, c) = three_node_distributed_with(name, config).await;
     let nodes = vec![a, b, c];
     wait_for_full_views(&nodes).await;
@@ -39,6 +35,15 @@ async fn crash_node(nodes: &mut Vec<(Cluster, Cache<u32, String>)>, node: NodeId
         .expect("the node is one of the cluster's");
     let (cluster, _) = nodes.remove(at);
     cluster.crash().await;
+}
+
+/// Ends a test that crashed an owner by crashing the rest too. The failure
+/// detector keeps the crashed node live, so a node that leaves gracefully
+/// hands off to it until `state_transfer_budget` runs out.
+async fn crash_all(nodes: Vec<(Cluster, Cache<u32, String>)>) {
+    for (cluster, _) in nodes {
+        cluster.crash().await;
+    }
 }
 
 /// `explanation`'s distributed half, after checking it against `cache`:
@@ -303,7 +308,7 @@ async fn explain_probe_reports_a_crashed_owner_as_unreached() {
     );
     assert_fetch_returns_source(cache_a, key, &explanation).await;
 
-    shut_down_all(nodes).await;
+    crash_all(nodes).await;
 }
 
 /// An owner that holds no record and runs another ownership view answers
@@ -434,7 +439,7 @@ async fn explain_predicts_unavailable_when_every_owner_is_down() {
     assert_eq!(explanation.source, ReadSource::Unavailable);
     assert_fetch_returns_source(cache_a, key, &explanation).await;
 
-    shut_down_all(nodes).await;
+    crash_all(nodes).await;
 }
 
 /// The owners are asked at once: two owners that accept a connection and

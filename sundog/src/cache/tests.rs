@@ -89,6 +89,20 @@ fn patient_config() -> ClusterConfig {
     steady_config().with(|c| c.fetch_timeout = Duration::from_secs(5))
 }
 
+/// `config` with anti-entropy effectively off, for a test that drops or
+/// marks copies by hand: no periodic round repairs them. A warm-up pull
+/// that times out retries only after `ae_interval`, so the budget covers a
+/// whole-space pull of all 65,536 parts, about 2 s in a debug build, on a
+/// slow runner.
+fn without_repair(config: ClusterConfig) -> ClusterConfig {
+    let mut config = config.with(|c| {
+        c.ae_interval = Duration::from_hours(1);
+        c.state_transfer_budget = Duration::from_secs(15);
+    });
+    config.tombstone_ttl = config.bucket_release_window();
+    config
+}
+
 async fn wait_for_peer_count(cluster: &Cluster, expected: usize) {
     wait_until(
         Duration::from_secs(15),

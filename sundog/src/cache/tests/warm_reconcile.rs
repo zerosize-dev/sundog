@@ -69,17 +69,16 @@ async fn reconcile_warm_buckets_leaves_a_bucket_cold_with_no_live_co_owner_to_ve
 /// A donor still pulling a part itself declines every pull as cold, yet
 /// can hold writes that reached it meanwhile. A joiner whose only donor
 /// stays cold converges with it by anti-entropy before serving, rather
-/// than answering a miss for a key the donor holds. `ae_interval` is an
-/// hour, so no periodic round repairs it instead.
+/// than answering a miss for a key the donor holds. Anti-entropy is
+/// effectively off, so no periodic round repairs it instead.
 #[tokio::test]
 async fn a_joiner_whose_only_donor_stays_cold_converges_with_it_before_serving() {
     const TOTAL: u32 = 50;
     let name = SmolStr::new("cold-donor");
     let config = ClusterConfig {
-        ae_interval: Duration::from_hours(1),
         tombstone_ttl: Duration::from_hours(720),
         tombstone_max_ttl: Duration::from_hours(720),
-        ..loopback_config()
+        ..without_repair(loopback_config())
     };
 
     let b = Cluster::builder("cache-it-cold-donor")
