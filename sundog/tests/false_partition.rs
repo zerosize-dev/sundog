@@ -15,9 +15,9 @@ mod common;
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::num::NonZeroU8;
-use std::sync::mpsc;
 use std::time::Duration;
 
+use common::{freeze, node_runtime};
 use sundog::{Cache, CacheError, Cluster, ClusterConfig, Mode, NodeId};
 
 const CLUSTER_NAME: &str = "it-distributed-false-partition";
@@ -32,15 +32,6 @@ fn config() -> ClusterConfig {
         c.tombstone_max_ttl = Duration::from_secs(120);
         c.distributed_disown_grace_rounds = 2;
     })
-}
-
-/// A runtime of its own for one node, as a separate process would have.
-fn node_runtime(workers: usize) -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(workers)
-        .enable_all()
-        .build()
-        .expect("a node runtime builds")
 }
 
 async fn open(cluster: &Cluster) -> Cache<String, String> {
@@ -68,16 +59,6 @@ fn build(rt: &tokio::runtime::Runtime, seeds: &[SocketAddr], config: ClusterConf
             .await
             .expect("node builds")
     })
-}
-
-/// Stalls the runtime `rt`, which has one worker: that worker blocks until
-/// the returned sender sends or drops.
-fn freeze(rt: &tokio::runtime::Runtime) -> mpsc::Sender<()> {
-    let (thaw, frozen) = mpsc::channel::<()>();
-    rt.spawn(async move {
-        let _ = frozen.recv();
-    });
-    thaw
 }
 
 /// Up to [`KEYS`] keys whose owners are exactly `only`, as every cache in

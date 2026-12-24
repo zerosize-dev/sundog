@@ -457,7 +457,7 @@ impl PullRequest<'_> {
         // "alone" answer is real. Left untrusted, it keeps its cold and
         // unverified marks, and the pull answers Outcome::NoPeers when no
         // part has a donor; `warm_up_task` then pulls again, trusting the
-        // view once it observes a view change or one retry interval passes.
+        // view once it observes a view change or one `ae_interval` passes.
         let alone: Vec<PartId> = no_donor.into_iter().flat_map(|(_, p)| p).collect();
         if !alone.is_empty() && trust_sole_owner {
             let absent = cluster.away_within(budget);
@@ -623,16 +623,16 @@ async fn run_retry(
 /// Whether `warm_up_task`'s pull trusts a part owned alone as sole-owned:
 /// when `open_trusted` (the open's own decision, see
 /// `crate::cache::open::trust_sole_owner_at_open`) says so, or once the
-/// warm-up has seen a view change (`view_changed`) or run for a retry
-/// interval (`retry_elapsed`), by which time an "alone" view is the live
+/// warm-up has seen a view change (`view_changed`) or run for one
+/// `ae_interval` (`interval_elapsed`), by which time an "alone" view is the live
 /// membership and no longer the transient one a node computes before gossip
 /// shows it a peer. Pure; unit tested directly.
 pub(crate) const fn warm_up_trusts_sole_owner(
     open_trusted: bool,
     view_changed: bool,
-    retry_elapsed: bool,
+    interval_elapsed: bool,
 ) -> bool {
-    open_trusted || view_changed || retry_elapsed
+    open_trusted || view_changed || interval_elapsed
 }
 
 /// The parts `warm_up_task` plans to warm: those of `owned` still marked
@@ -649,16 +649,19 @@ pub(crate) fn warm_up_plan(
 /// Retries [`PullRequest::run`] for whatever this node's [`OwnershipTracker`]
 /// owns, after an initial `open()`-time pull that
 /// [`state_transfer::Outcome::needs_warm_up`] left cold: waits for a
-/// co-owner when there is none, then retries every `retry_interval` until a
-/// pass lands or repeated timeouts mark the cache warm with whatever
-/// landed, counted under `sundog_rebalance_pull_timeouts_total{cache}`
+/// co-owner when there is none, then retries, pausing
+/// [`state_transfer::warm_up_retry_delay`] after a miss, until a pass lands
+/// or a miss, at least the third pass and two `ae_interval`s after the first
+/// miss, marks the cache warm with whatever landed, counted under
+/// `sundog_rebalance_pull_timeouts_total{cache}`
 /// ([`count_pull_timeout`]). `trust_sole_owner` is the open's decision
 /// ([`warm_up_trusts_sole_owner`]): a part owned alone is trusted as
-/// sole-owned only once the warm-up observes a view change or a retry
-/// interval passes, so a warm reopen's untrusted wait does not end on the
+/// sole-owned only once the warm-up observes a view change or one
+/// `ae_interval` passes, so a warm reopen's untrusted wait does not end on the
 /// first pass. The give-up declares servable only the parts the warm-up
-/// planned ([`warm_up_plan`]), never one `rebalance_task` is pulling. Shares [`state_transfer::next_warm_up_step`]'s decision and
-/// [`state_transfer::MAX_WARM_UP_ATTEMPTS`] cap with the whole-cache
+/// planned ([`warm_up_plan`]), never one `rebalance_task` is pulling. Shares
+/// [`state_transfer::next_warm_up_step`]'s decision and
+/// [`state_transfer::MAX_WARM_UP_ATTEMPTS`] floor with the whole-cache
 /// analogue, [`state_transfer::warm_up_task`].
 #[expect(
     clippy::too_many_arguments,
@@ -675,9 +678,11 @@ pub(crate) async fn warm_up_task(
     trust_sole_owner: bool,
     cancel: CancellationToken,
 ) {
-    let retry_interval = cluster.config().ae_interval;
+    let ae_interval = cluster.config().ae_interval;
+    let retry_delay = state_transfer::warm_up_retry_delay(ae_interval, budget);
     let started = tokio::time::Instant::now();
     let mut attempt: u32 = 0;
+    let mut first_miss = None;
     let mut view_changed = false;
     let mut view_rx = ownership.subscribe();
     let planned = warm_up_plan(view_rx.borrow().owned_parts(), |part| {
@@ -688,7 +693,7 @@ pub(crate) async fn warm_up_task(
         let trusting = warm_up_trusts_sole_owner(
             trust_sole_owner,
             view_changed,
-            started.elapsed() >= retry_interval,
+            started.elapsed() >= ae_interval,
         );
         let pull = PullRequest {
             cluster: &cluster,
@@ -707,7 +712,9 @@ pub(crate) async fn warm_up_task(
             outcome = pull.run() => outcome,
         };
         attempt += 1;
-        let step = state_transfer::next_warm_up_step(outcome, attempt);
+        let missing =
+            state_transfer::missing_for(&mut first_miss, outcome, tokio::time::Instant::now());
+        let step = state_transfer::next_warm_up_step(outcome, attempt, missing, ae_interval);
         tracing::debug!(
             cache = %cache,
             attempt,
@@ -722,13 +729,13 @@ pub(crate) async fn warm_up_task(
             }
             state_transfer::WarmUpStep::WaitForPeer => {
                 tracing::debug!(cache = %cache, "no co-owner for any owned part yet; waiting for the ownership view to change");
-                // An untrusting pass also wakes after a retry interval: the
+                // An untrusting pass also wakes after one `ae_interval`: the
                 // next pass then trusts the view even when it never changes.
                 let wake = async {
                     if trusting {
                         std::future::pending::<()>().await;
                     } else {
-                        tokio::time::sleep(retry_interval).await;
+                        tokio::time::sleep(ae_interval).await;
                     }
                 };
                 tokio::select! {
@@ -748,7 +755,7 @@ pub(crate) async fn warm_up_task(
                 tokio::select! {
                     biased;
                     () = cancel.cancelled() => return,
-                    () = tokio::time::sleep(retry_interval) => {}
+                    () = tokio::time::sleep(retry_delay) => {}
                 }
             }
             state_transfer::WarmUpStep::WarmAnyway => {

@@ -62,6 +62,14 @@ All notable changes to this project are documented in this file. Format follows
   resident: a `Local` or `Invalidation` cache holds it past `max_capacity`
   until a later write evicts, and `Replicated` and `Distributed` evict again
   once the flusher has resolved the batch.
+- **A slow warm-up pull is retried soon.** A `Replicated` or `Distributed`
+  cache whose warm-up pull timed out, or could not verify a warm-reloaded part,
+  waited `ae_interval` before the next one, so under a long interval one slow
+  pull kept the node cold that long. The wait is `state_transfer_budget`, at
+  least 1 s, or `ae_interval` if that is shorter. The cache opens warm with
+  what landed only once at least three background pulls have run and two
+  `ae_interval`s have passed since the first that missed, so a budget too
+  small for the cache costs repeated full pulls until then.
 
 ## [0.6.15] – 2026-12-23
 

@@ -1,11 +1,12 @@
-//! Shared harness for `tests/tls.rs` and `tests/prometheus_exporter/`: a
-//! fast-cycling [`ClusterConfig`] and a bounded-wait polling helper, both
-//! files build their own real, loopback-`Static`-discovery [`Cluster`]s
-//! around.
+//! Shared harness for the integration tests that build real,
+//! loopback-`Static`-discovery [`Cluster`]s: a fast-cycling
+//! [`ClusterConfig`], a bounded-wait polling helper, and a runtime per node
+//! that a test can stall.
 #![allow(dead_code)]
 
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::mpsc;
 use std::time::Duration;
 
 use sundog::{Cluster, ClusterConfig};
@@ -74,4 +75,38 @@ pub async fn shutdown_all(clusters: Vec<Cluster>) {
     for cluster in clusters {
         cluster.shutdown().await;
     }
+}
+
+/// A runtime of its own for one node, as a separate process would have.
+/// # Panics
+///
+/// Panics if the runtime does not build.
+#[must_use]
+pub fn node_runtime(workers: usize) -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .enable_all()
+        .build()
+        .expect("a node runtime builds")
+}
+
+/// Stalls the runtime `rt`, which has one worker: that worker blocks until
+/// the returned sender sends or drops. The worker is blocked when this
+/// returns.
+/// # Panics
+///
+/// Panics if `rt` shuts down before its worker takes the blocking task.
+#[must_use]
+pub fn freeze(rt: &tokio::runtime::Runtime) -> mpsc::Sender<()> {
+    let (thaw, frozen) = mpsc::channel::<()>();
+    let (parked, is_parked) = mpsc::channel::<()>();
+    rt.spawn(async move {
+        // The receiver waits below until this arrives.
+        let _ = parked.send(());
+        let _ = frozen.recv();
+    });
+    is_parked
+        .recv()
+        .expect("the runtime's worker takes the blocking task");
+    thaw
 }

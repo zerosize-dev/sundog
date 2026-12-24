@@ -90,8 +90,8 @@ fn patient_config() -> ClusterConfig {
 }
 
 /// `config` with anti-entropy effectively off, for a test that drops or
-/// marks copies by hand: no periodic round repairs them. A warm-up pull
-/// that times out retries only after `ae_interval`, so the budget covers a
+/// marks copies by hand: no periodic round repairs them. A node warms on a
+/// warm-up pass that lands within the budget, so the budget covers a
 /// whole-space pull of all 65,536 parts, about 2 s in a debug build, on a
 /// slow runner.
 fn without_repair(config: ClusterConfig) -> ClusterConfig {

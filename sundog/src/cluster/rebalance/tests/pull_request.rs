@@ -458,7 +458,7 @@ async fn rebalance_task_stops_mid_pull_when_cancelled() {
 }
 
 #[test]
-fn warm_up_trusts_a_sole_owner_once_the_open_the_view_or_a_retry_interval_says_so() {
+fn warm_up_trusts_a_sole_owner_once_the_open_the_view_or_an_ae_interval_says_so() {
     assert!(
         warm_up_trusts_sole_owner(true, false, false),
         "the open trusted it"
@@ -473,7 +473,7 @@ fn warm_up_trusts_a_sole_owner_once_the_open_the_view_or_a_retry_interval_says_s
     );
     assert!(
         warm_up_trusts_sole_owner(false, false, true),
-        "a retry interval ends the distrust"
+        "one ae_interval ends the distrust"
     );
 }
 
@@ -496,10 +496,10 @@ fn warm_up_plan_keeps_only_the_owned_parts_still_marked_when_the_warm_up_starts(
 }
 
 /// A warm reopen whose first-peer wait timed out does not vouch for a part
-/// it owns alone on the warm-up's first pass: the part stays cold until a
-/// retry interval passes.
+/// it owns alone on the warm-up's first pass: the part stays cold until one
+/// `ae_interval` passes.
 #[tokio::test]
-async fn warm_up_task_keeps_an_untrusted_sole_owned_part_cold_for_a_retry_interval() {
+async fn warm_up_task_keeps_an_untrusted_sole_owned_part_cold_for_an_ae_interval() {
     let cluster = crate::cluster::Cluster::builder("rebalance-unit-test-warm-up-untrusted")
         .seeds(std::iter::empty())
         .config(crate::config::ClusterConfig {
@@ -552,7 +552,7 @@ async fn warm_up_task_keeps_an_untrusted_sole_owned_part_cold_for_a_retry_interv
         }
     })
     .await
-    .expect("a retry interval later the view is trusted and the part serves");
+    .expect("one ae_interval later the view is trusted and the part serves");
 
     cancel.cancel();
     task.await.expect("the task does not panic");
@@ -628,5 +628,71 @@ async fn warm_up_task_give_up_leaves_a_part_a_rebalance_pull_marked_afterwards_c
     );
 
     cancel.cancel();
+    cluster.shutdown().await;
+}
+
+/// Timed-out pulls a second apart reach the attempt minimum within seconds;
+/// under an hour-long `ae_interval` the warm-up keeps pulling and serves
+/// nothing that did not land.
+#[tokio::test]
+async fn warm_up_task_does_not_give_up_on_quick_timeouts_under_a_long_ae_interval() {
+    let cluster = crate::cluster::Cluster::builder("rebalance-unit-test-warm-up-quick-timeouts")
+        .seeds(std::iter::empty())
+        .config(crate::config::ClusterConfig {
+            gossip_bind_addr: std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)),
+            data_bind_addr: std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)),
+            ae_interval: Duration::from_hours(1),
+            tombstone_ttl: Duration::from_hours(8),
+            ..crate::config::ClusterConfig::default()
+        })
+        .build()
+        .await
+        .expect("solo cluster builds");
+    let name = SmolStr::new("prices");
+    let k = NonZeroU8::new(2).expect("nonzero");
+    let (tracker, tx) = OwnershipTracker::seed(
+        cluster.node_id(),
+        &cluster.peers(),
+        &cluster.advertised_cache_modes(),
+        &name,
+        k,
+    );
+    // A co-owner that never answers: every pull runs out its budget.
+    let phantom = NodeId::from(u64::MAX);
+    let phantom_view = Arc::new(view(cluster.node_id(), vec![cluster.node_id(), phantom], 2));
+    tx.send(Arc::clone(&phantom_view))
+        .expect("receiver still alive");
+    let part = phantom_view.owned_parts().next().expect("self owns parts");
+    let residency = Arc::new(ResidencySet::new());
+    residency.mark_cold(&[part]);
+
+    let cancel = CancellationToken::new();
+    let task = tokio::spawn(warm_up_task(
+        cluster.clone(),
+        empty_shard(),
+        tracker,
+        Arc::clone(&residency),
+        name.clone(),
+        Duration::from_millis(150),
+        4,
+        true,
+        cancel.clone(),
+    ));
+
+    // Passes of 150 ms a second apart put three, the attempt minimum, inside
+    // this wait on an idle machine; the assertions hold however many run.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(
+        !cluster.is_warm(&name),
+        "no give-up within two ae_intervals"
+    );
+    assert!(!task.is_finished(), "the warm-up keeps pulling");
+    assert!(
+        residency.is_cold(part),
+        "a part that did not land stays cold"
+    );
+
+    cancel.cancel();
+    task.await.expect("the task does not panic");
     cluster.shutdown().await;
 }

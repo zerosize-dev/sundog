@@ -491,18 +491,30 @@ back, the copy is dropped when the grace ends, and once every view agrees
 the key reads its current value. sundog keeps answering here rather than
 failing reads until membership settles. A part a node has just gained, or regained after losing it,
 counts as cold until its pull lands, so the node asks the other owners
-rather than answering a miss from an incomplete copy. A pull that runs out
-`state_transfer_budget` is retried every anti-entropy interval until it
-lands, and the part reads as cold until then. The same holds when
-the failure detector drops a key's other owners and leaves a node owning its
-part alone: an owner dropped that way can be stalled or across a partition
-and still hold the key, so the part stays cold and the node answers
-`FetchUnavailable` for up to `state_transfer_budget`, 20 seconds by default.
-An owner back within that bound hands the part over as a join does; past
-it, the node treats the owners as gone and serves what it holds. A regained part whose
-old copy is still here does not answer a hit locally either, since writes
-and deletes went to the other owners while the node did not own it. `get` reads only this node's
-copy and makes none of these promises off an owner that is still pulling.
+rather than answering a miss from an incomplete copy. A pull for a part
+gained after open that runs out `state_transfer_budget` is retried
+every anti-entropy interval until it lands, and the part reads as cold
+until then. The pull an `open` leaves unfinished runs again in the
+background. Such a pull misses when it runs out `state_transfer_budget`
+or cannot verify a warm-reloaded part, and the next one follows after a
+pause of one `state_transfer_budget` (at least a second, at most an
+anti-entropy interval). A background pull that misses makes the node
+serve what it holds once it is at least the third background pull and
+two anti-entropy intervals have passed since the first that missed.
+This is the exception to the rule above: a key that did not arrive
+reads as a miss there until anti-entropy brings it over, and a replayed
+record that was not verified is served. A part reads as cold, too, when
+the failure detector drops a key's other owners and leaves a node
+owning its part alone: an owner dropped that way can be stalled or
+across a partition and still hold the key, so the part stays cold and
+the node answers `FetchUnavailable` for up to `state_transfer_budget`,
+20 seconds by default. An owner back within that bound hands the part
+over as a join does; past it, the node treats the owners as gone and
+serves what it holds. A regained part whose old copy is still here does
+not answer a hit locally either, since writes and deletes went to the
+other owners while the node did not own it. `get` reads only this
+node's copy and makes none of these promises off an owner that is still
+pulling.
 The [churn oracle](verification.md) checks exactly this list.
 `Cache::explain` shows which of these cases a read of one key is in.
 

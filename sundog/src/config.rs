@@ -47,7 +47,11 @@ pub struct TlsConfig {
 #[non_exhaustive]
 pub struct ClusterConfig {
     /// Base interval between a node's anti-entropy rounds. The actual delay
-    /// is jittered around this value to avoid thundering-herd rounds.
+    /// is jittered around this value to avoid thundering-herd rounds. A cache
+    /// still cold from `open()` whose pulls keep timing out, or keep failing to
+    /// verify a warm-reloaded part, is marked warm with what it holds only
+    /// after two of these intervals; see
+    /// [`state_transfer_budget`](Self::state_transfer_budget).
     pub ae_interval: Duration,
     /// How long a tombstone is retained before garbage collection.
     /// At least `3 * ae_interval` so a lagging peer gets a few anti-entropy
@@ -294,16 +298,21 @@ pub struct ClusterConfig {
     /// donors before giving up and proceeding with whatever it has. A
     /// startup-latency bound, not a correctness one: anti-entropy repairs
     /// whatever the cut-off transfer didn't deliver. A fifth of it is the
-    /// grace a node with no peer in sight waits for gossip to show one
-    /// before it opens as the cluster's origin. A cache whose transfer times
-    /// out opens cold, declining to donate, and keeps pulling in the
-    /// background every `ae_interval`; after three timed-out pulls it opens
-    /// warm with what landed. Zero is honored: `open()` skips the transfer
-    /// entirely and the cache is warm with what it has. A [`Mode::Distributed`]
-    /// part this node gains after open is pulled under the same budget; a pull
-    /// that times out is retried every `ae_interval` until it lands, and the
-    /// part reads as cold, never from a possibly incomplete copy, until then.
-    /// A warm reopen's
+    /// grace a node with no peer in sight waits for gossip to show one before
+    /// it opens as the cluster's origin. A cache whose transfer times out opens
+    /// cold, declining to donate, and keeps pulling in the background, pausing
+    /// for one budget, at least a second and never longer than `ae_interval`,
+    /// after a background pull that misses: one that times out or cannot verify
+    /// a warm-reloaded part. A background pull that misses opens the cache warm
+    /// with what it holds, replayed records that are not verified included,
+    /// once it is at least the third background pull and two `ae_interval`s
+    /// have passed since the first that missed. A [`Mode::Distributed`] open
+    /// whose pull does not finish follows the same schedule. Zero is honored:
+    /// `open()` skips the transfer entirely and the cache is warm with what it
+    /// has. A [`Mode::Distributed`] part this node gains after open is pulled
+    /// under the same budget; a pull that times out is retried every
+    /// `ae_interval` until it lands, and the part reads as cold, never from a
+    /// possibly incomplete copy, until then. A warm reopen's
     /// reconciliation loop (see [`reconcile_byte_budget`](Self::reconcile_byte_budget))
     /// also runs on this bound, and so does the wait of a
     /// [`Mode::Distributed`] part this node owns alone because the failure

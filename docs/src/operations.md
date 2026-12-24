@@ -212,11 +212,19 @@ nothing. Give each node its own id, or leave `node_id` unset.
 
 A `Replicated` cache has not finished pulling its snapshot. Check
 `sundog_state_transfer_records_total` for progress and the logs for the
-chosen donor. A cache whose transfer exceeds `state_transfer_budget` opens
-cold and keeps pulling in the background, then opens warm after three
-timed-out pulls with what arrived; raise the budget for large caches. A
-`Distributed` part gained after open is pulled under the same budget, and a
-pull that times out is retried every `ae_interval` until it lands.
+chosen donor. A cache whose transfer exceeds `state_transfer_budget`
+opens cold and keeps pulling in the background, pausing for one budget
+(at least a second, at most `ae_interval`) after each background pull
+that misses: one that times out or, in a `Distributed` cache, cannot
+verify a warm-reloaded part. If the pulls keep missing, it opens warm
+with what it holds, unverified replayed records included, once at least
+three background pulls have run and two `ae_interval`s have passed
+since the first that missed; raise the budget for large caches. Each of
+those pulls asks for the whole cache, or for a `Distributed` cache
+every part the node owns, again, so a budget too small for the cache
+costs its donors repeated full pulls until then. A `Distributed` part
+gained after open is pulled under the same budget, and a pull that
+times out is retried every `ae_interval` until it lands.
 
 ### Writes slow down
 

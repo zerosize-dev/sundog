@@ -79,14 +79,41 @@ impl Outcome {
     }
 }
 
-/// Timed-out transfers [`warm_up_task`] (and `rebalance::warm_up_task`)
-/// retries before marking the cache warm with what has landed and leaving
-/// the rest to anti-entropy.
+/// The fewest passes [`warm_up_task`] (and `rebalance::warm_up_task`) runs
+/// before it may give up, marking the cache warm with what has landed and
+/// leaving the rest to anti-entropy. Giving up also takes misses that span
+/// two `ae_interval`s.
 pub(crate) const MAX_WARM_UP_ATTEMPTS: u32 = 3;
 
+/// The shortest pause between two warm-up pulls when `ae_interval` allows
+/// it, so a tiny `state_transfer_budget` does not pull back to back.
+const MIN_WARM_UP_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// How long a warm-up waits after a pull that timed out or stayed
+/// unverified: one `state_transfer_budget`, at least a second, and never
+/// longer than `ae_interval`.
+pub(crate) fn warm_up_retry_delay(ae_interval: Duration, budget: Duration) -> Duration {
+    ae_interval.min(budget.max(MIN_WARM_UP_RETRY_DELAY))
+}
+
+/// How long pulls have been missing at `now`, after one that ended
+/// `outcome`: since the first that timed out or stayed unverified, which
+/// `first_miss` records. Zero for any other outcome.
+pub(crate) fn missing_for(
+    first_miss: &mut Option<tokio::time::Instant>,
+    outcome: Outcome,
+    now: tokio::time::Instant,
+) -> Duration {
+    if matches!(outcome, Outcome::TimedOut | Outcome::Unverified) {
+        now.saturating_duration_since(*first_miss.get_or_insert(now))
+    } else {
+        Duration::ZERO
+    }
+}
+
 /// What [`warm_up_task`] does after one [`run`] that ended `outcome` on its
-/// `attempt`th try. Shared with `rebalance::warm_up_task`'s analogous
-/// bucket-scoped retry loop.
+/// `attempt`th try; [`next_warm_up_step`] decides it. Shared with
+/// `rebalance::warm_up_task`'s analogous bucket-scoped retry loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WarmUpStep {
     /// The cache is warm; the task ends.
@@ -94,22 +121,35 @@ pub(crate) enum WarmUpStep {
     /// Nobody to receive from yet; wait for a first peer, then run again.
     WaitForPeer,
     /// The transfer timed out, or found nothing warm to verify a replay
-    /// against; wait one `ae_interval`, then run again.
+    /// against; wait [`warm_up_retry_delay`], then run again.
     RetryLater,
     /// The ownership view moved mid-pull; run again at once against the
     /// current view.
     RetryNow,
-    /// Timed out or stayed unverified [`MAX_WARM_UP_ATTEMPTS`] times
-    /// running; mark the cache warm with what landed and end.
+    /// Timed out or stayed unverified, after at least
+    /// [`MAX_WARM_UP_ATTEMPTS`] passes and two `ae_interval`s of missing;
+    /// mark the cache warm with what landed and end.
     WarmAnyway,
 }
 
-pub(crate) fn next_warm_up_step(outcome: Outcome, attempt: u32) -> WarmUpStep {
+/// The step after a pass that ended `outcome`, the `attempt`th, with pulls
+/// missing for `missing_for` ([`missing_for`]). A miss gives up only once
+/// both [`MAX_WARM_UP_ATTEMPTS`] passes have run and the misses span two
+/// `ae_interval`s, so anti-entropy has had a turn before the cache serves a
+/// partial copy. Pure; unit tested directly.
+pub(crate) fn next_warm_up_step(
+    outcome: Outcome,
+    attempt: u32,
+    missing_for: Duration,
+    ae_interval: Duration,
+) -> WarmUpStep {
     match outcome {
         Outcome::Completed | Outcome::NoDonor | Outcome::Skipped => WarmUpStep::Done,
         Outcome::NoPeers => WarmUpStep::WaitForPeer,
         Outcome::Superseded => WarmUpStep::RetryNow,
-        Outcome::TimedOut | Outcome::Unverified if attempt >= MAX_WARM_UP_ATTEMPTS => {
+        Outcome::TimedOut | Outcome::Unverified
+            if attempt >= MAX_WARM_UP_ATTEMPTS && missing_for >= ae_interval.saturating_mul(2) =>
+        {
             WarmUpStep::WarmAnyway
         }
         Outcome::TimedOut | Outcome::Unverified => WarmUpStep::RetryLater,
@@ -267,8 +307,9 @@ async fn reconcile_with_every_peer(
 }
 
 /// Keeps pulling for `cache` after a [`run`] that landed no snapshot: waits
-/// for a first peer when there is none, then runs [`run`] again every
-/// `ae_interval` until a snapshot lands or no peer has one to give. An
+/// for a first peer when there is none, then runs [`run`] again, pausing
+/// [`warm_up_retry_delay`] after a timeout, until a snapshot lands, no peer
+/// has one to give, or the misses end in [`WarmUpStep::WarmAnyway`]. An
 /// origin node that later meets a peer with the cache receives it here.
 pub(crate) async fn warm_up_task(
     cluster: Cluster,
@@ -276,8 +317,10 @@ pub(crate) async fn warm_up_task(
     cache: SmolStr,
     cancel: tokio_util::sync::CancellationToken,
 ) {
-    let retry_interval = cluster.config().ae_interval;
+    let ae_interval = cluster.config().ae_interval;
+    let retry_delay = warm_up_retry_delay(ae_interval, cluster.config().state_transfer_budget);
     let mut attempt: u32 = 0;
+    let mut first_miss = None;
     loop {
         let mut peers = cluster.peers_watch();
         loop {
@@ -301,7 +344,8 @@ pub(crate) async fn warm_up_task(
             outcome = run(&cluster, &shard, &cache) => outcome,
         };
         attempt += 1;
-        let step = next_warm_up_step(outcome, attempt);
+        let missing = missing_for(&mut first_miss, outcome, tokio::time::Instant::now());
+        let step = next_warm_up_step(outcome, attempt, missing, ae_interval);
         tracing::debug!(
             cache = %cache,
             attempt,
@@ -319,7 +363,7 @@ pub(crate) async fn warm_up_task(
                 tokio::select! {
                     biased;
                     () = cancel.cancelled() => return,
-                    () = tokio::time::sleep(retry_interval) => {}
+                    () = tokio::time::sleep(retry_delay) => {}
                 }
             }
             WarmUpStep::WarmAnyway => {
@@ -590,6 +634,8 @@ async fn try_donor(
 #[cfg(all(test, not(feature = "sim")))]
 mod tests {
     use super::*;
+    use crate::cluster::test_support::{loopback_config, wait_for_peer_count};
+    use crate::config::ClusterConfig;
 
     #[test]
     fn per_donor_budget_keeps_the_twenty_second_default_ratio() {
@@ -618,38 +664,221 @@ mod tests {
 
     #[test]
     fn next_warm_up_step_ends_on_warm_outcomes_and_gives_up_after_repeated_timeouts() {
-        assert_eq!(next_warm_up_step(Outcome::Completed, 1), WarmUpStep::Done);
-        assert_eq!(next_warm_up_step(Outcome::NoDonor, 1), WarmUpStep::Done);
-        assert_eq!(next_warm_up_step(Outcome::Skipped, 1), WarmUpStep::Done);
+        let ae = Duration::from_secs(30);
+        let spent = ae * 2;
+        let step = |outcome, attempt| next_warm_up_step(outcome, attempt, spent, ae);
+        assert_eq!(step(Outcome::Completed, 1), WarmUpStep::Done);
+        assert_eq!(step(Outcome::NoDonor, 1), WarmUpStep::Done);
+        assert_eq!(step(Outcome::Skipped, 1), WarmUpStep::Done);
+        assert_eq!(step(Outcome::NoPeers, 5), WarmUpStep::WaitForPeer);
         assert_eq!(
-            next_warm_up_step(Outcome::NoPeers, 5),
-            WarmUpStep::WaitForPeer
-        );
-        assert_eq!(
-            next_warm_up_step(Outcome::Superseded, MAX_WARM_UP_ATTEMPTS + 1),
+            step(Outcome::Superseded, MAX_WARM_UP_ATTEMPTS + 1),
             WarmUpStep::RetryNow
         );
+        assert_eq!(step(Outcome::TimedOut, 1), WarmUpStep::RetryLater);
         assert_eq!(
-            next_warm_up_step(Outcome::TimedOut, 1),
+            step(Outcome::TimedOut, MAX_WARM_UP_ATTEMPTS - 1),
             WarmUpStep::RetryLater
         );
         assert_eq!(
-            next_warm_up_step(Outcome::TimedOut, MAX_WARM_UP_ATTEMPTS - 1),
-            WarmUpStep::RetryLater
-        );
-        assert_eq!(
-            next_warm_up_step(Outcome::TimedOut, MAX_WARM_UP_ATTEMPTS),
+            step(Outcome::TimedOut, MAX_WARM_UP_ATTEMPTS),
             WarmUpStep::WarmAnyway
         );
         assert_eq!(
-            next_warm_up_step(Outcome::Unverified, 1),
+            step(Outcome::Unverified, 1),
             WarmUpStep::RetryLater,
             "an unverified replay waits for a warm donor, as a timeout does"
         );
         assert_eq!(
-            next_warm_up_step(Outcome::Unverified, MAX_WARM_UP_ATTEMPTS),
+            step(Outcome::Unverified, MAX_WARM_UP_ATTEMPTS),
             WarmUpStep::WarmAnyway
         );
+    }
+
+    #[test]
+    fn next_warm_up_step_gives_up_only_once_pulls_have_missed_for_two_ae_intervals() {
+        let short = Duration::from_secs(30);
+        let long = Duration::from_hours(1);
+        // A millisecond under two of each.
+        let under_short = Duration::from_millis(59_999);
+        let under_long = Duration::from_millis(7_199_999);
+        let cases = [
+            (2, short * 10, short, WarmUpStep::RetryLater),
+            (3, Duration::ZERO, short, WarmUpStep::RetryLater),
+            (3, under_short, short, WarmUpStep::RetryLater),
+            (3, short * 2, short, WarmUpStep::WarmAnyway),
+            (50, under_short, short, WarmUpStep::RetryLater),
+            (3, under_long, long, WarmUpStep::RetryLater),
+            (3, long * 2, long, WarmUpStep::WarmAnyway),
+            (3, Duration::ZERO, Duration::ZERO, WarmUpStep::WarmAnyway),
+            (
+                u32::MAX,
+                long * 1_000,
+                Duration::MAX,
+                WarmUpStep::RetryLater,
+            ),
+        ];
+        for outcome in [Outcome::TimedOut, Outcome::Unverified] {
+            for (attempt, missing, ae, step) in cases {
+                assert_eq!(
+                    next_warm_up_step(outcome, attempt, missing, ae),
+                    step,
+                    "{outcome:?} attempt {attempt}, missing {missing:?}, ae_interval {ae:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn missing_for_counts_from_the_first_missed_pull() {
+        let t0 = tokio::time::Instant::now();
+        let at = |secs| t0 + Duration::from_secs(secs);
+        let mut first_miss = None;
+        for outcome in [Outcome::NoPeers, Outcome::Superseded, Outcome::Completed] {
+            assert_eq!(missing_for(&mut first_miss, outcome, at(1)), Duration::ZERO);
+            assert_eq!(first_miss, None, "{outcome:?} is no miss");
+        }
+        assert_eq!(
+            missing_for(&mut first_miss, Outcome::TimedOut, at(10)),
+            Duration::ZERO
+        );
+        assert_eq!(
+            missing_for(&mut first_miss, Outcome::Unverified, at(25)),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            missing_for(&mut first_miss, Outcome::NoPeers, at(30)),
+            Duration::ZERO
+        );
+        assert_eq!(
+            missing_for(&mut first_miss, Outcome::TimedOut, at(40)),
+            Duration::from_secs(30),
+            "a pass that is no miss does not restart the clock"
+        );
+    }
+
+    #[test]
+    fn warm_up_retry_delay_is_the_budget_floored_at_a_second_and_capped_at_the_ae_interval() {
+        let secs = Duration::from_secs;
+        let millis = Duration::from_millis;
+        let hour = Duration::from_hours(1);
+        let cases = [
+            (secs(30), secs(20), secs(20)),
+            (hour, secs(20), secs(20)),
+            (hour, secs(15), secs(15)),
+            (secs(5), secs(20), secs(5)),
+            (millis(200), secs(5), millis(200)),
+            (millis(500), millis(100), millis(500)),
+            (hour, millis(100), secs(1)),
+            (hour, Duration::ZERO, secs(1)),
+            (Duration::ZERO, secs(20), Duration::ZERO),
+            (Duration::MAX, secs(20), secs(20)),
+            (secs(30), Duration::MAX, secs(30)),
+            (Duration::MAX, Duration::MAX, Duration::MAX),
+        ];
+        for (ae_interval, budget, delay) in cases {
+            assert_eq!(
+                warm_up_retry_delay(ae_interval, budget),
+                delay,
+                "ae_interval {ae_interval:?}, budget {budget:?}"
+            );
+        }
+    }
+
+    /// The donor is gone and the failure detector keeps it listed, so every
+    /// transfer runs out its 150 ms budget; under an hour-long `ae_interval`
+    /// the warm-up keeps pulling and the cache stays cold.
+    #[tokio::test]
+    async fn warm_up_task_keeps_a_replicated_cache_cold_on_quick_timeouts_under_a_long_ae_interval()
+    {
+        let config = ClusterConfig {
+            ae_interval: Duration::from_hours(1),
+            tombstone_ttl: Duration::from_hours(8),
+            phi_threshold: 1_000.0,
+            state_transfer_budget: Duration::from_millis(150),
+            ..loopback_config()
+        };
+        let name = "state-transfer-warm-up-quick-timeouts";
+        let donor = Cluster::builder(name)
+            .seeds(std::iter::empty())
+            .config(config.clone())
+            .build()
+            .await
+            .expect("the donor builds");
+        let joiner = Cluster::builder(name)
+            .seeds([donor.local_gossip_addr()])
+            .config(config)
+            .build()
+            .await
+            .expect("the joiner builds");
+        wait_for_peer_count(&joiner, 1).await;
+        donor.crash().await;
+
+        let cache = SmolStr::new("nobody-home");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let task = tokio::spawn(warm_up_task(
+            joiner.clone(),
+            empty_shard(),
+            cache.clone(),
+            cancel.clone(),
+        ));
+
+        // Passes of 150 ms a second apart put three, the attempt minimum,
+        // inside this wait on an idle machine.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(
+            !joiner.is_warm(&cache),
+            "no give-up within two ae_intervals"
+        );
+        assert!(!task.is_finished(), "the warm-up keeps pulling");
+
+        cancel.cancel();
+        task.await.expect("the task does not panic");
+        joiner.shutdown().await;
+    }
+
+    /// The donor is gone and stays listed, so every transfer runs out its
+    /// 150 ms budget; under a 50 ms `ae_interval` the third pass comes more
+    /// than two intervals after the first miss, and the warm-up marks the
+    /// cache warm with what it holds.
+    #[tokio::test]
+    async fn warm_up_task_marks_a_replicated_cache_warm_once_misses_span_two_ae_intervals() {
+        let config = ClusterConfig {
+            ae_interval: Duration::from_millis(50),
+            phi_threshold: 1_000.0,
+            state_transfer_budget: Duration::from_millis(150),
+            ..loopback_config()
+        };
+        let name = "state-transfer-warm-up-gives-up";
+        let donor = Cluster::builder(name)
+            .seeds(std::iter::empty())
+            .config(config.clone())
+            .build()
+            .await
+            .expect("the donor builds");
+        let joiner = Cluster::builder(name)
+            .seeds([donor.local_gossip_addr()])
+            .config(config)
+            .build()
+            .await
+            .expect("the joiner builds");
+        wait_for_peer_count(&joiner, 1).await;
+        donor.crash().await;
+
+        let cache = SmolStr::new("nobody-home");
+        let task = tokio::spawn(warm_up_task(
+            joiner.clone(),
+            empty_shard(),
+            cache.clone(),
+            tokio_util::sync::CancellationToken::new(),
+        ));
+
+        tokio::time::timeout(Duration::from_secs(30), task)
+            .await
+            .expect("the warm-up gives up")
+            .expect("the task does not panic");
+        assert!(joiner.is_warm(&cache), "the give-up marks the cache warm");
+        joiner.shutdown().await;
     }
 
     #[test]

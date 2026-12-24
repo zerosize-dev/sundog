@@ -229,10 +229,10 @@ where
 /// [`warm_and_repair`]'s whole-cache transfer, then starts the
 /// ownership-refresh and rebalance loops. An initial pull that times out,
 /// or finds no co-owner because gossip has not shown a peer yet, leaves
-/// warming to [`crate::cluster::rebalance::warm_up_task`], the same
-/// "wait for a peer, retry a few times, then open warm with what landed"
-/// shape [`state_transfer::warm_up_task`] already has for
-/// `Mode::Replicated`. `membership_settled` is `open()`'s own
+/// warming to [`crate::cluster::rebalance::warm_up_task`], which, like
+/// [`state_transfer::warm_up_task`] for `Mode::Replicated`, waits for a
+/// peer, pauses after a missed pull, and gives up only once misses span two
+/// `ae_interval`s. `membership_settled` is `open()`'s own
 /// [`await_initial_peers`] outcome, fed into the initial pull's
 /// `trust_sole_owner`: a cold open trusts sole ownership regardless of
 /// it, but a warm reopen trusts it only once membership has settled, so
@@ -324,7 +324,7 @@ pub(super) async fn distributed_warm_and_rebalance(
         // See `trust_sole_owner_at_open`: a cold open trusts sole ownership
         // outright; a warm reopen trusts it only once membership_settled too,
         // else the part stays cold until `warm_up_task` observes a view change
-        // or one retry interval passes.
+        // or one `ae_interval` passes.
         trust_sole_owner,
     }
     .run()

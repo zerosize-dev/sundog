@@ -103,7 +103,9 @@ every resident entry to the tier and a snapshot of every live entry's key,
 version, expiry and disk location beside the region files. The next open
 against the same directory replays the snapshot instead of starting empty,
 reading no values into RAM. A replayed bucket answers `fetch` only after a
-live co-owner confirms it, or after the warm-up finds no co-owner to ask.
+live co-owner confirms it, after the warm-up finds no co-owner to ask, or
+after the warm-up gives up on [missed pulls](guarantees.md), which serves it
+unverified.
 
 A `Mode::Invalidation` cache opens cold whatever `warm_reopen` says, with
 fallback reason `mode`. It runs no anti-entropy, and an invalidation sent while
