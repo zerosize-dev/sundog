@@ -1,9 +1,11 @@
 //! Tests for capacity eviction: sampling, scans, batches, deferral to the flusher and the eviction helpers.
 
 use std::collections::HashSet;
+use std::sync::Barrier;
 
 #[cfg(feature = "spill")]
 use super::super::evict::should_retry_capacity;
+use super::super::evict::{VictimOutcome, released_total};
 use super::*;
 
 #[test]
@@ -342,7 +344,7 @@ fn a_batch_only_if_dense_spares_a_sparse_stripe() {
     let batch = |stripe, only_if_dense| {
         engine.evict_batch_sampled_with_reservation(
             stripe,
-            100,
+            0,
             None,
             &Written::default(),
             only_if_dense,
@@ -431,7 +433,7 @@ fn the_sample_and_the_scan_pass_over_the_written_entries() {
 
     assert!(
         engine
-            .evict_one_scanning_with_reservation(bucket, None, &both, OnRefusal::TierPolicy, 0)
+            .evict_one_scanning_with_reservation(bucket, 0, None, &both, OnRefusal::TierPolicy, 0)
             .is_none(),
         "a scan finds nothing but written entries to evict"
     );
@@ -439,6 +441,7 @@ fn the_sample_and_the_scan_pass_over_the_written_entries() {
         engine
             .evict_one_scanning_with_reservation(
                 bucket,
+                0,
                 None,
                 &Written::of(hash_of(first)),
                 OnRefusal::TierPolicy,
@@ -771,6 +774,7 @@ fn evict_outcome_made_no_progress_only_when_nothing_was_freed() {
             removed_weight: 1,
             deficit: 0,
             refused: false,
+            covered: false,
         }
         .made_no_progress()
     );
@@ -1046,20 +1050,348 @@ fn zero_weigher_entries_count_against_the_cap_and_evict() {
 #[cfg(feature = "spill")]
 #[test]
 fn should_retry_capacity_only_for_a_keep_resident_node_over_its_cap_with_queue_room() {
-    // keep_resident, cap, total, pending, room
-    assert!(should_retry_capacity(true, 10, 11, 0, true), "over the cap");
+    // keep_resident, cap, total, room
+    assert!(should_retry_capacity(true, 10, 11, true), "over the cap");
+    assert!(!should_retry_capacity(true, 10, 10, true), "at the cap");
     assert!(
-        should_retry_capacity(true, 10, 6, 5, true),
-        "weight plus pending is over the cap"
+        !should_retry_capacity(true, 10, 6, true),
+        "resident weight within the cap, whatever is in flight"
     );
-    assert!(!should_retry_capacity(true, 10, 10, 0, true), "at the cap");
+    assert!(!should_retry_capacity(false, 10, 99, true), "delete mode");
+    assert!(!should_retry_capacity(true, 10, 99, false), "no room");
     assert!(
-        !should_retry_capacity(false, 10, 99, 0, true),
-        "delete mode"
-    );
-    assert!(!should_retry_capacity(true, 10, 99, 0, false), "no room");
-    assert!(
-        !should_retry_capacity(true, u64::MAX, u64::MAX, 5, true),
+        !should_retry_capacity(true, u64::MAX, u64::MAX, true),
         "unbounded cap"
+    );
+}
+
+#[test]
+fn released_total_releases_a_weight_only_while_over_the_limit() {
+    // total, weight, limit, result
+    for (total, weight, limit, expected) in [
+        (0, 1, 0, None),
+        (9, 1, 10, None),
+        (10, 1, 10, None),
+        (11, 1, 10, Some(10)),
+        (11, 8, 10, Some(3)),
+        (3, 8, 0, Some(0)),
+        (u64::MAX, 1, u64::MAX, None),
+    ] {
+        assert_eq!(
+            released_total(total, weight, limit),
+            expected,
+            "total {total}, weight {weight}, limit {limit}"
+        );
+    }
+}
+
+#[test]
+fn concurrent_claims_for_one_unit_of_overage_release_it_once() {
+    const THREADS: usize = 8;
+    let engine = engine_u32_string(10, None);
+    for round in 0..200 {
+        engine.total_weight.store(11, Ordering::Relaxed);
+        let barrier = Barrier::new(THREADS);
+        let claimed = std::thread::scope(|scope| {
+            let claimants: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        engine.claim_release(1, 10)
+                    })
+                })
+                .collect();
+            claimants
+                .into_iter()
+                .filter_map(|claimant| claimant.join().expect("claimant runs").then_some(()))
+                .count()
+        });
+        assert_eq!(claimed, 1, "round {round}");
+        assert_eq!(engine.debug_totals().1, 10, "round {round}");
+    }
+}
+
+/// The stripe `key` lives in.
+fn stripe_of(key: u32) -> usize {
+    stripe_index_from_hash(hash_key_bytes(key_bytes(key).as_ref()))
+}
+
+/// The first key living in stripe `bucket`.
+fn key_in_stripe(bucket: usize) -> u32 {
+    (0..1_000_000u32)
+        .find(|&k| stripe_of(k) == bucket)
+        .expect("1024 stripes; every one is hit quickly")
+}
+
+/// Stores `key` the way [`put`] stores, which never enforces the cap.
+fn store(engine: &Engine<u32, String>, key: u32) {
+    let _ = put(
+        engine,
+        key,
+        key_bytes(key),
+        key.to_string(),
+        hlc(u64::from(key) + 1, 1),
+        None,
+        0,
+    );
+}
+
+/// Waits until `engine` has counted `count` eviction stripe locks. A pass
+/// counts its lock before it takes it, so a thread counted and not finished
+/// is waiting for a stripe the caller holds.
+fn wait_for_eviction_locks(engine: &Engine<u32, String>, count: u64) {
+    let start = std::time::Instant::now();
+    while engine.debug_eviction_lock_acquisitions() < count {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the eviction thread reaches lock {count}"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(engine.debug_eviction_lock_acquisitions(), count);
+}
+
+#[test]
+fn a_victim_with_no_overage_is_left() {
+    let engine = engine_u32_string(u64::MAX, None);
+    let key = 1u32;
+    store(&engine, key);
+    let kb = key_bytes(key);
+    let bucket = stripe_of(key);
+    let (_, total) = engine.debug_totals();
+    let evict = |limit| {
+        let mut stripe = engine.stripe_lock(bucket).write();
+        engine.evict_victim_locked(&mut stripe, bucket, &kb, None, OnRefusal::TierPolicy, limit)
+    };
+
+    assert!(matches!(evict(total), VictimOutcome::Covered));
+    assert_eq!(engine.debug_totals(), (1, total), "the total is unchanged");
+    assert_eq!(
+        engine.get(&key, 0),
+        Some(key.to_string()),
+        "the entry stays"
+    );
+
+    assert!(matches!(evict(total - 1), VictimOutcome::Removed(_)));
+    assert_eq!(engine.debug_totals().1, 0, "the claim lowers the total");
+    assert_eq!(engine.get(&key, 0), None);
+}
+
+#[test]
+fn an_evictor_that_waited_for_a_stripe_takes_nothing_once_another_cleared_the_overage() {
+    let weigher: Weigher<u32, String> = Box::new(|_k, _v| 1);
+    let engine = Engine::<u32, String>::new(1, None, Some(weigher), None);
+    let a = 1u32;
+    let b = (2..1_000_000u32)
+        .find(|&k| stripe_of(k) != stripe_of(a))
+        .expect("a key");
+    store(&engine, a);
+    store(&engine, b);
+
+    std::thread::scope(|scope| {
+        let guard = engine.stripe_lock(stripe_of(a)).write();
+        let waiter =
+            scope.spawn(|| engine.enforce_capacity(stripe_of(a), &mut Written::default(), 1));
+        wait_for_eviction_locks(&engine, 1);
+        engine.enforce_capacity(stripe_of(b), &mut Written::default(), 1);
+        drop(guard);
+        waiter.join().expect("the waiting evictor returns");
+    });
+
+    assert_eq!(
+        engine.get(&a, 1),
+        Some(a.to_string()),
+        "the waiter takes nothing"
+    );
+    assert_eq!(engine.get(&b, 1), None, "the other evictor cleared it");
+    assert_eq!(engine.debug_totals(), (1, 1));
+}
+
+#[test]
+fn a_scan_that_finds_the_overage_cleared_keeps_the_writes_own_entry() {
+    let weigher: Weigher<u32, String> = Box::new(|_k, _v| 1);
+    let engine = Engine::<u32, String>::new(1, None, Some(weigher), None);
+    let written_key = 1u32;
+    let written_stripe = stripe_of(written_key);
+    let other_stripe = (written_stripe + 1) % BUCKET_COUNT;
+    let other = key_in_stripe(other_stripe);
+    store(&engine, written_key);
+    store(&engine, other);
+    let hash_of = |k: u32| hash_key_bytes(key_bytes(k).as_ref());
+
+    let written = std::thread::scope(|scope| {
+        let mut guard = engine.stripe_lock(other_stripe).write();
+        let writer = scope.spawn(|| {
+            let mut written = Written::of(hash_of(written_key));
+            engine.enforce_capacity(written_stripe, &mut written, 1);
+            written
+        });
+        // The batch at the written stripe, then the scan there and here.
+        wait_for_eviction_locks(&engine, 3);
+        // What another evictor's hand-off of the other entry leaves behind.
+        let other_bytes = key_bytes(other);
+        guard
+            .live
+            .find_mut(hash_of(other), |l| {
+                record_key(&l.record) == other_bytes.as_ref()
+            })
+            .expect("stored above")
+            .weight = 0;
+        engine.total_weight.fetch_sub(1, Ordering::Relaxed);
+        #[cfg(feature = "spill")]
+        engine.pending_spill_weight.fetch_add(1, Ordering::Relaxed);
+        drop(guard);
+        writer.join().expect("the writer's eviction returns")
+    });
+
+    assert_eq!(
+        engine.get(&written_key, 1),
+        Some(written_key.to_string()),
+        "the write keeps its own entry"
+    );
+    assert_eq!(engine.debug_totals().1, 1);
+    assert!(!written.is_empty(), "its protection is never dropped");
+}
+
+#[test]
+fn a_scan_stops_at_the_first_candidate_once_no_overage_remains() {
+    let engine = engine_u32_string(u64::MAX, None);
+    let key = 1u32;
+    store(&engine, key);
+    let bucket = stripe_of(key);
+    let (_, total) = engine.debug_totals();
+
+    let outcome = engine.evict_one_scanning_with_reservation(
+        bucket,
+        total,
+        None,
+        &Written::default(),
+        OnRefusal::TierPolicy,
+        0,
+    );
+
+    assert_eq!(
+        outcome,
+        Some((
+            bucket,
+            EvictOutcome {
+                covered: true,
+                ..EvictOutcome::default()
+            }
+        ))
+    );
+    assert_eq!(engine.debug_eviction_lock_acquisitions(), 1);
+    assert_eq!(engine.debug_totals(), (1, total), "nothing is removed");
+}
+
+#[test]
+fn concurrent_writers_leave_the_cache_exactly_at_its_cap() {
+    const THREADS: u32 = 8;
+    const PER_THREAD: u32 = 500;
+    for round in 0..5 {
+        let weigher: Weigher<u32, String> = Box::new(|_k, _v| 1);
+        let engine = Engine::<u32, String>::new(64, None, Some(weigher), None);
+        std::thread::scope(|scope| {
+            for writer in 0..THREADS {
+                let engine = &engine;
+                scope.spawn(move || {
+                    for key in (writer * PER_THREAD)..((writer + 1) * PER_THREAD) {
+                        store(engine, key);
+                        let hash = hash_key_bytes(key_bytes(key).as_ref());
+                        engine.enforce_capacity(stripe_of(key), &mut Written::of(hash), 0);
+                    }
+                });
+            }
+        });
+        assert_eq!(engine.debug_totals(), (64, 64), "round {round}");
+    }
+}
+
+/// The rounds each contended-eviction test runs.
+const CONTENDED_ROUNDS: u32 = 2_000;
+
+/// [`CONTENDED_ROUNDS`] rounds of one unit entry in each of eight stripes
+/// under a cap one below their count, with a thread per stripe running
+/// `pass(engine, stripe, limit)` once at the same moment. Each round asserts
+/// that exactly one victim goes, and hands `check` what each pass answered
+/// along with the round.
+fn contend_for_one_unit_of_overage<R: Send>(
+    pass: impl Fn(&Engine<u32, String>, usize, u64) -> R + Sync,
+    check: impl Fn(&[R], u32),
+) {
+    const THREADS: usize = 8;
+    let limit = THREADS as u64 - 1;
+    let weigher: Weigher<u32, String> = Box::new(|_k, _v| 1);
+    let engine = Engine::<u32, String>::new(limit, None, Some(weigher), None);
+    let keys = keys_in_distinct_stripes(THREADS, &mut HashSet::new());
+    for round in 0..CONTENDED_ROUNDS {
+        for &key in &keys {
+            if engine.get(&key, 0).is_none() {
+                store(&engine, key);
+            }
+        }
+        let barrier = Barrier::new(THREADS);
+        let answers: Vec<R> = std::thread::scope(|scope| {
+            let evictors: Vec<_> = keys
+                .iter()
+                .map(|&key| {
+                    let (engine, barrier, pass) = (&engine, &barrier, &pass);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        pass(engine, stripe_of(key), limit)
+                    })
+                })
+                .collect();
+            evictors
+                .into_iter()
+                .map(|evictor| evictor.join().expect("the pass returns"))
+                .collect()
+        });
+        assert_eq!(engine.debug_totals(), (limit, limit), "round {round}");
+        check(&answers, round);
+    }
+}
+
+#[test]
+fn contending_single_victim_passes_take_one_victim_and_the_rest_report_covered() {
+    contend_for_one_unit_of_overage(
+        |engine, bucket, limit| {
+            engine.evict_one_sampled_with_reservation(
+                bucket,
+                limit,
+                None,
+                &Written::default(),
+                OnRefusal::TierPolicy,
+                0,
+            )
+        },
+        |outcomes, round| {
+            let took = outcomes.iter().filter(|o| o.removed_weight == 1).count();
+            assert_eq!(took, 1, "round {round}");
+            for outcome in outcomes.iter().filter(|o| o.removed_weight == 0) {
+                assert!(outcome.covered, "round {round}: {outcome:?}");
+            }
+        },
+    );
+}
+
+#[test]
+fn contending_batch_passes_take_one_victim_between_them() {
+    contend_for_one_unit_of_overage(
+        |engine, bucket, limit| {
+            engine.evict_batch_sampled_with_reservation(
+                bucket,
+                limit,
+                None,
+                &Written::default(),
+                false,
+                OnRefusal::TierPolicy,
+                0,
+            )
+        },
+        |outcomes, round| {
+            let freed: u64 = outcomes.iter().map(|o| o.removed_weight).sum();
+            assert_eq!(freed, 1, "round {round}");
+        },
     );
 }

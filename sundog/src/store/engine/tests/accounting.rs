@@ -366,3 +366,47 @@ fn compact_replace_moves_resident_bytes_by_the_heap_delta() {
         Some(engine.recount_resident_bytes())
     );
 }
+
+#[test]
+fn an_overwrite_moves_total_weight_by_the_difference() {
+    let weigher: Weigher<u32, String> =
+        Box::new(|_k, v| u32::try_from(v.len()).unwrap_or(u32::MAX));
+    let engine = Engine::<u32, String>::new(u64::MAX, None, Some(weigher), None);
+    let key = 1u32;
+    for (wall_ms, len) in [(1u64, 3usize), (2, 5), (3, 2)] {
+        let _ = put(
+            &engine,
+            key,
+            key_bytes(key),
+            "x".repeat(len),
+            hlc(wall_ms, 1),
+            None,
+            0,
+        );
+        assert_eq!(engine.debug_totals(), (1, len as u64), "length {len}");
+    }
+}
+
+#[test]
+fn a_compaction_moves_total_weight_by_the_difference() {
+    let weigher: Weigher<u32, String> =
+        Box::new(|_k, v| u32::try_from(v.len()).unwrap_or(u32::MAX));
+    let engine = Engine::<u32, String>::new(u64::MAX, None, Some(weigher), None);
+    let key = 7u32;
+    let kb = key_bytes(key);
+    let hash = hash_key_bytes(kb.as_ref());
+    let _ = put(&engine, key, kb.clone(), "a".repeat(80), hlc(1, 1), None, 0);
+    for (wall_ms, len) in [(2u64, 30usize), (3, 80)] {
+        let compacted = "a".repeat(len);
+        assert!(engine.compact_replace_if_current(CompactReplace {
+            key: &key,
+            key_bytes: kb.as_ref(),
+            hash,
+            expected_ver: hlc(wall_ms - 1, 1),
+            new_ver: hlc(wall_ms, 1),
+            value: compacted.clone(),
+            encoded: Bytes::from(postcard::to_stdvec(&compacted).expect("encode")),
+        }));
+        assert_eq!(engine.debug_totals(), (1, len as u64), "length {len}");
+    }
+}

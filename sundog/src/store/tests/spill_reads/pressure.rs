@@ -291,9 +291,10 @@ async fn retry_reservation_deficit_deletes_the_leftover_victim_once_its_own_budg
 
 /// `retry_reservation_deficit` leaves the batch's own entries for
 /// last: its closing pass starts in stripe 0, where the batch wrote
-/// a key, and evicts an older key there instead. The flusher stays
-/// paused and the flush queue holds one record, so the batch's
-/// reservation covers one hand-off and the retry times out.
+/// a key, and evicts an older key elsewhere instead. Three writes
+/// over the cap need three victims, while the paused flusher takes at
+/// most one job and the flush queue holds one record, so the retry
+/// times out and the closing pass deletes a victim.
 #[tokio::test]
 async fn retry_reservation_deficit_keeps_the_batchs_own_entries() {
     let dir = temp_dir("retry-deficit-keeps-the-batch");
@@ -308,11 +309,13 @@ async fn retry_reservation_deficit_keeps_the_batchs_own_entries() {
         .expect("a key in stripe 0");
     let others: Vec<u32> = (128..16_384u32)
         .filter(|&k| stripe(k) != 0)
-        .take(3)
+        .take(5)
         .collect();
-    let [older_a, older_b, elsewhere] = others[..] else {
-        panic!("three keys outside stripe 0");
+    let [older_a, older_b, older_c, batch_a, batch_b] = others[..] else {
+        panic!("five keys outside stripe 0");
     };
+    let older = [older_a, older_b, older_c];
+    let batch = [in_stripe_zero, batch_a, batch_b];
     let record_len = spill::spill_record_len(key_bytes(&in_stripe_zero).len(), encoded_len);
     let cfg = SpillConfig::new(&dir, 1 << 20)
         .region_bytes(4096)
@@ -322,7 +325,7 @@ async fn retry_reservation_deficit_keeps_the_batchs_own_entries() {
         SmolStr::new("retry-deficit-keeps-the-batch"),
         Mode::Local,
         NodeId::from(1u64),
-        40,
+        60,
         None,
         None,
     )
@@ -331,17 +334,120 @@ async fn retry_reservation_deficit_keeps_the_batchs_own_entries() {
     .expect("tier opens");
     let tier = Arc::clone(shard.engine.spill().expect("with_spill attaches a tier"));
     tier.pause_flusher();
-    for k in [older_a, older_b] {
+    for k in older {
         shard.insert(k, value.clone()).await.expect("insert");
     }
 
     shard
-        .insert_many([(in_stripe_zero, value.clone()), (elsewhere, value.clone())])
+        .insert_many(batch.map(|k| (k, value.clone())))
         .await
         .expect("insert_many");
 
-    assert_eq!(shard.get_sync(&in_stripe_zero), Some(value.clone()));
-    assert_eq!(shard.get_sync(&elsewhere), Some(value.clone()));
+    for k in batch {
+        assert_eq!(shard.get_sync(&k), Some(value.clone()), "batch key {k}");
+    }
+    let (live, _) = shard.engine.debug_totals();
+    assert!(
+        live < 6,
+        "the closing pass deletes an older entry: {live} live"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Three remote writes into room for one leave one entry resident: the
+/// writes' eviction and the flusher's capacity retry take one victim
+/// for each unit over the cap between them. Runs 100 rounds, or as many
+/// as `SUNDOG_SPILL_STRESS_ROUNDS` names.
+#[tokio::test]
+async fn three_writes_into_room_for_one_leave_one_entry_resident() {
+    let rounds: u32 = std::env::var("SUNDOG_SPILL_STRESS_ROUNDS")
+        .map_or(100, |rounds| rounds.parse().expect("a round count"));
+    let dir = temp_dir("three-writes-room-for-one");
+    let cfg = SpillConfig::new(&dir, 1 << 20).region_bytes(4096);
+    for round in 0..rounds {
+        let shard = Shard::<u32, String>::new(
+            SmolStr::new("three-writes-room-for-one"),
+            Mode::distributed(),
+            NodeId::from(1u64),
+            1,
+            None,
+            None,
+        )
+        .with_spill(&cfg)
+        .expect("tier opens");
+        let records = (1..=3u32)
+            .map(|k| wire_record(k, "value", hlc(u64::from(k), 2)))
+            .collect();
+        ShardOps::apply_remote_batch(&shard, records).await;
+        assert!(
+            poll_until(POLL_TIMEOUT, || {
+                shard.engine.debug_pending_spill_weight() == 0
+            })
+            .await,
+            "round {round}: every hand-off resolves"
+        );
+        let resident = (1..=3u32).filter(|k| shard.get_sync(k).is_some()).count();
+        assert_eq!(resident, 1, "round {round}: resident keys");
+        drop(shard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// One write over a cache holding two entries in every stripe spills one
+/// entry. The flusher is parked while the write evicts, so no install lands
+/// to end the eviction early.
+#[tokio::test]
+async fn a_write_over_a_populated_shard_spills_only_the_overage() {
+    let dir = temp_dir("populated-shard-overage");
+    let cfg = SpillConfig::new(&dir, 1 << 22)
+        .region_bytes(1 << 20)
+        .flush_queue_bytes(1 << 20);
+    let mut per_stripe = vec![0u8; BUCKET_COUNT];
+    let mut keys = Vec::with_capacity(2 * BUCKET_COUNT);
+    let mut extra = 0u32;
+    while keys.len() < 2 * BUCKET_COUNT {
+        let stripe =
+            engine::stripe_index_from_hash(engine::hash_key_bytes(key_bytes(&extra).as_ref()));
+        if per_stripe[stripe] < 2 {
+            per_stripe[stripe] += 1;
+            keys.push(extra);
+        }
+        extra += 1;
+    }
+    let shard = Shard::<u32, String>::new(
+        SmolStr::new("populated-shard-overage"),
+        Mode::Local,
+        NodeId::from(1u64),
+        keys.len() as u64,
+        None,
+        None,
+    )
+    .with_spill(&cfg)
+    .expect("tier opens");
+    // A flusher already waiting for a job takes one before it parks.
+    shard.debug_pause_spill_flusher();
+    shard
+        .insert_many(keys.iter().map(|&k| (k, "value".to_string())))
+        .await
+        .expect("insert_many");
+    keys.push(extra);
+    shard
+        .insert(extra, "value".to_string())
+        .await
+        .expect("insert");
+
+    shard.debug_resume_spill_flusher();
+    assert!(
+        poll_until(POLL_TIMEOUT, || {
+            shard.engine.debug_pending_spill_weight() == 0
+        })
+        .await,
+        "every hand-off resolves"
+    );
+    let spilled = keys.iter().filter(|k| shard.get_sync(k).is_none()).count();
+    assert_eq!(spilled, 1, "one entry over the cap, one spilled");
+    assert_eq!(shard.engine.debug_spill_entries_count(), 1);
+    drop(shard);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

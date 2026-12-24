@@ -439,7 +439,7 @@ where
         } = replace;
         let bucket = stripe_index_from_hash(hash);
         let part = part_index_from_hash(hash);
-        let (old_weight, new_weight) = {
+        {
             let mut guard = self.stripes[bucket].write();
             // One explicit reborrow, as in `sweep`, so the fields below
             // borrow disjointly.
@@ -482,12 +482,13 @@ where
                 entry_fingerprint(key_bytes, expected_ver) ^ entry_fingerprint(key_bytes, new_ver),
                 Ordering::Relaxed,
             );
-            (old_weight, new_weight)
-        };
-        self.total_weight
-            .fetch_add(u64::from(new_weight), Ordering::Relaxed);
-        self.total_weight
-            .fetch_sub(u64::from(old_weight), Ordering::Relaxed);
+            // One wrapping add of the difference, under the stripe lock: the
+            // total never shows both weights or neither.
+            self.total_weight.fetch_add(
+                u64::from(new_weight).wrapping_sub(u64::from(old_weight)),
+                Ordering::Relaxed,
+            );
+        }
         true
     }
 

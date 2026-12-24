@@ -109,6 +109,7 @@ async fn a_sufficient_reservation_never_falls_back_to_the_global_admit_check() {
 
     let outcome = engine.evict_one_sampled_with_reservation(
         bucket,
+        0,
         Some(&mut reservation),
         &Written::default(),
         OnRefusal::TierPolicy,
@@ -201,6 +202,7 @@ async fn committed_bytes_returned_match_the_sum_of_admitted_job_lengths() {
 
     let first = engine.evict_one_sampled_with_reservation(
         bucket,
+        0,
         Some(&mut reservation),
         &Written::default(),
         OnRefusal::TierPolicy,
@@ -213,6 +215,7 @@ async fn committed_bytes_returned_match_the_sum_of_admitted_job_lengths() {
     );
     let second = engine.evict_one_sampled_with_reservation(
         bucket,
+        0,
         Some(&mut reservation),
         &Written::default(),
         OnRefusal::TierPolicy,
@@ -444,9 +447,7 @@ async fn enforce_capacity_deletes_a_deficit_left_victim_once_reservation_retries
          physically delete the leftover victim, not leave max_capacity exceeded \
          forever because a reservation retry gave up on it"
     );
-    // The fallback stops once keys[0]'s pending hand-off is all
-    // that holds the engine over its cap, or nothing is left to
-    // evict.
+    // The closing pass stops once resident weight is within the cap.
     let (_, total_after_fallback) = engine.debug_totals();
     assert!(
         total_after_fallback < 60,

@@ -697,7 +697,7 @@ where
 
     /// Test-only: the weight of the eviction hand-offs the flusher has not
     /// resolved yet, `0` once every one is installed or abandoned.
-    #[cfg(all(feature = "spill", test))]
+    #[cfg(all(feature = "spill", test, not(feature = "sim")))]
     pub(crate) fn debug_pending_spill_weight(&self) -> u64 {
         self.engine.debug_pending_spill_weight()
     }

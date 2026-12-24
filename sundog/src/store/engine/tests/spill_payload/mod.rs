@@ -1188,7 +1188,7 @@ fn abandon_releases_pending_weight_even_when_a_tombstone_displaced_the_key() {
 }
 
 #[test]
-fn enforce_capacity_counts_pending_spill_weight_toward_the_cap_and_defers_to_the_flusher() {
+fn enforce_capacity_leaves_weight_in_flight_to_the_flusher() {
     let weigher: Weigher<u32, String> =
         Box::new(|_k, v| u32::try_from(v.len()).unwrap_or(u32::MAX));
     let engine = Engine::<u32, String>::new(50, None, Some(weigher), None);
@@ -1198,9 +1198,8 @@ fn enforce_capacity_counts_pending_spill_weight_toward_the_cap_and_defers_to_the
     let bucket = stripe_index_from_hash(hash);
     let _ = put(&engine, key, kb.clone(), "x".repeat(80), hlc(1, 1), None, 0);
     simulate_pending_handoff(&engine, bucket, hash, &kb, 80);
-    // total_weight alone (0) already fits the 50-unit cap; only
-    // adding pending_spill_weight (80) back in shows this bucket is
-    // still, in effect, 30 units over.
+    // The 80 units in flight are past the 50-unit cap, and the resident
+    // weight no hand-off covers is 0.
     assert_eq!(engine.debug_totals().1, 0);
     assert_eq!(engine.debug_pending_spill_weight(), 80);
 
@@ -1208,9 +1207,8 @@ fn enforce_capacity_counts_pending_spill_weight_toward_the_cap_and_defers_to_the
 
     assert_eq!(
         engine.debug_eviction_lock_acquisitions(),
-        1,
-        "one batch pass finds nothing else to evict in this bucket; the stop rule \
-         returns immediately rather than paying for a full-stripe scan"
+        0,
+        "resident weight is within the cap, so no pass takes a stripe lock"
     );
     assert_eq!(
         engine.get(&key, 0),

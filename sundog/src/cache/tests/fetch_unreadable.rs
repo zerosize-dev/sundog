@@ -22,7 +22,7 @@ fn spill_dir(label: &str) -> PathBuf {
 }
 
 fn value_of(key: u32) -> String {
-    format!("the value written for key {key}")
+    format!("the value written for key {key}.")
 }
 
 /// Flips one byte of `value`'s encoding in the only file under `dir` that
@@ -72,13 +72,8 @@ async fn hold_spilled(cache: &Cache<u32, String>, node: NodeId, keys: &[u32]) ->
     leave_one_resident(cache, keys).await
 }
 
-/// Waits until `cache`'s shard has no eviction hand-off in flight and at
-/// most one of `keys` resident, and reads the last key back when none is.
-/// Returns the spilled keys, ascending: all of `keys` but one.
-///
-/// A write's eviction and the flusher's capacity retry each evict for the
-/// overage they read, so writes into room for one entry can leave every key
-/// on disk and that room free. A disk read then promotes its key into it.
+/// Waits until `cache`'s shard has no eviction hand-off in flight and all
+/// of `keys` but one spilled. Returns the spilled keys, ascending.
 async fn leave_one_resident(cache: &Cache<u32, String>, keys: &[u32]) -> Vec<u32> {
     let spilled = || -> Vec<u32> {
         keys.iter()
@@ -90,27 +85,10 @@ async fn leave_one_resident(cache: &Cache<u32, String>, keys: &[u32]) -> Vec<u32
     wait_until(
         SPILL_WAIT,
         "every hand-off resolves and all keys but one spill",
-        async || settled() && spilled().len() >= keys.len() - 1,
+        async || settled() && spilled().len() == keys.len() - 1,
     )
     .await;
-    if spilled().len() == keys.len() {
-        let back = *keys.last().expect("at least one key");
-        wait_until(
-            SPILL_WAIT,
-            "a disk read promotes the last key",
-            async || cache.get(&back).await.is_some() && cache.get_sync(&back).is_some(),
-        )
-        .await;
-        wait_until(
-            SPILL_WAIT,
-            "the promotion's hand-offs resolve",
-            async || settled(),
-        )
-        .await;
-    }
-    let spilled = sorted(spilled());
-    assert_eq!(spilled.len(), keys.len() - 1, "exactly one key is resident");
-    spilled
+    sorted(spilled())
 }
 
 /// The first `n` keys whose part this node owns with `other` under `view`.
@@ -281,44 +259,6 @@ async fn a_fetch_of_a_spilled_key_this_owner_cannot_read_is_answered_by_the_othe
     cache_a.close().await;
     b.shutdown().await;
     a.shutdown().await;
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn leave_one_resident_reads_a_key_back_when_every_key_spilled() {
-    let label = "every-key-spilled";
-    let cluster = Cluster::builder(label)
-        .seeds(std::iter::empty())
-        .config(loopback_config())
-        .build()
-        .await
-        .expect("node builds");
-    let me = cluster.node_id();
-    let view = view_of(me, &[0xb], 2);
-    let keys = keys_shared_with(&view, node(0xb), 4);
-    let (held, extra) = keys.split_at(3);
-    let dir = spill_dir(label);
-    let shard = spilling_shard(label, me, &dir);
-    let (cache, _residency, _views) = cache_over(&cluster, shard, &view);
-    hold_spilled(&cache, me, held).await;
-    // One more write takes the only room, so every key of `held` is on disk.
-    let record = test_record(extra[0], &value_of(extra[0]), me);
-    ShardOps::apply_remote_batch(cache.shard.as_ref(), vec![record]).await;
-    wait_until(
-        SPILL_WAIT,
-        "the write spills the resident key",
-        async || held.iter().all(|key| cache.get_sync(key).is_none()),
-    )
-    .await;
-
-    let spilled = leave_one_resident(&cache, held).await;
-
-    assert_eq!(spilled, &held[..2]);
-    assert_eq!(cache.get_sync(&held[2]), Some(value_of(held[2])));
-    for key in &spilled {
-        assert_eq!(cache.get_sync(key), None, "key {key} stays on disk");
-    }
-    cluster.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
 

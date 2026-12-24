@@ -51,6 +51,17 @@ All notable changes to this project are documented in this file. Format follows
   link, are counted too and mark the peer for repair. The peer may have
   received those last writes, so a departure under write load can move the
   counter with nothing lost.
+- **Capacity eviction spills only the overage.** With a spill tier, one write
+  over `max_capacity` could hand many more entries to disk than it needed to,
+  down to an empty RAM tier at small capacities, and a `Local` or
+  `Invalidation` cache behind a full flush queue could delete further entries
+  to cover values still waiting to be written. Eviction measures the weight no
+  hand-off covers, and concurrent evictions share one overage. A value waiting
+  for the flusher stays in RAM beyond `max_capacity`, bounded by the flush
+  queue and the batch being written. A value whose disk write fails stays
+  resident: a `Local` or `Invalidation` cache holds it past `max_capacity`
+  until a later write evicts, and `Replicated` and `Distributed` evict again
+  once the flusher has resolved the batch.
 
 ## [0.6.15] – 2026-12-23
 

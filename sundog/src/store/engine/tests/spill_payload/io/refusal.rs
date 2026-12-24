@@ -290,10 +290,10 @@ fn the_batch_and_single_passes_apply_the_on_refusal_policy_to_a_refused_victim()
             let written = Written::default();
             let outcome = if batch {
                 engine.evict_batch_sampled_with_reservation(
-                    bucket, 150, None, &written, false, on_refusal, 3,
+                    bucket, 0, None, &written, false, on_refusal, 3,
                 )
             } else {
-                engine.evict_one_sampled_with_reservation(bucket, None, &written, on_refusal, 3)
+                engine.evict_one_sampled_with_reservation(bucket, 0, None, &written, on_refusal, 3)
             };
             let what = format!("{pass} pass, {on_refusal:?}");
             assert_eq!(outcome.refused, kept, "{what}");
@@ -334,7 +334,7 @@ fn a_refused_capacity_retry_leaves_the_victim_resident_and_counts_no_drop() {
             let outcome = if batch {
                 engine.evict_batch_sampled_with_reservation(
                     bucket,
-                    150,
+                    0,
                     None,
                     &written,
                     false,
@@ -344,6 +344,7 @@ fn a_refused_capacity_retry_leaves_the_victim_resident_and_counts_no_drop() {
             } else {
                 engine.evict_one_sampled_with_reservation(
                     bucket,
+                    0,
                     None,
                     &written,
                     OnRefusal::Retry,
@@ -461,6 +462,7 @@ fn a_hand_off_failing_at_the_channel_records_the_reason_of_the_pass() {
         );
         let _ = engine.evict_one_sampled_with_reservation(
             bucket,
+            0,
             None,
             &Written::default(),
             on_refusal,
@@ -649,4 +651,31 @@ fn concurrent_promotions_never_claim_the_same_room_twice() {
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// A tier that deletes on refusal loses nothing to weight already in flight:
+/// with resident weight within the cap, a full flush queue is not reached.
+#[test]
+fn a_full_queue_deletes_nothing_once_resident_weight_is_within_the_cap() {
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let label = "full-queue-within-cap";
+    let (engine, tier, dir, stuck) = engine_with_a_full_queue_on(label, 250, false);
+    let bucket = stripe_index_from_hash(hash_key_bytes(key_bytes(stuck).as_ref()));
+    let _ = crate::store::spill::dropped_since_last_snapshot(&snapshotter, label);
+    let locks = engine.debug_eviction_lock_acquisitions();
+
+    engine.enforce_capacity(bucket, &mut Written::default(), 2);
+
+    assert_eq!(engine.debug_eviction_lock_acquisitions(), locks);
+    assert_eq!(engine.get(&stuck, 2), Some("y".repeat(200)), "stays");
+    assert_eq!(
+        crate::store::spill::dropped_since_last_snapshot(&snapshotter, label),
+        std::collections::BTreeMap::new()
+    );
+
+    tier.resume_flusher();
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -290,14 +290,6 @@ where
     F: Fn(&Live<K, V>) -> u64,
 {
     /// A reference to this slot's entry.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "every production read site goes through Slab::find; kept for symmetry \
-                      with SlabOccupiedEntry::get_mut and hashbrown's own OccupiedEntry API"
-        )
-    )]
     pub(super) fn get(&self) -> &Live<K, V> {
         &self.slab.entries[self.slot]
     }

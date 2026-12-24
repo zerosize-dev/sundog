@@ -7,11 +7,12 @@
 //! semaphore against real disk and channel throughput instead.
 //!
 //! The larger, multi-tens-of-MB pacing scenarios live in
-//! `spill_replication.rs` instead of here: running them in the same
-//! binary as this file's small, tightly-margined scenario measurably
-//! raised this test's flake rate under real disk contention, since their
-//! writes could delay this scenario's flusher long enough for
-//! `pending_spill_weight` to outgrow one chunk's reservation.
+//! `spill_replication.rs` instead of here: in the same binary, their
+//! writes compete for the disk with this file's small, tightly-margined
+//! scenario and delay its flusher. A delayed flusher keeps the flush
+//! queue's permits taken, so a chunk's reservation waits, and one that
+//! waits out `spill_wait_timeout` leaves its evictions to a queue with no
+//! room.
 //!
 //! `sundog_spill_waiters` bumps on every `reserve()` call before the
 //! acquire is awaited and drops on exit, so a nonzero reading only proves

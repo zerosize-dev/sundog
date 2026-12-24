@@ -7,6 +7,7 @@ use crate::store::spill::{SpillReadAt, Unreadable};
 
 mod flush_slots;
 mod held_only;
+mod overage;
 mod refusal;
 mod reservation;
 mod tombstone_arrival;
@@ -521,10 +522,8 @@ fn enforce_capacity_via_real_hand_off_bounds_ram_and_falls_back_to_queue_full() 
         "combined weight never exceeds the cap by more than one victim's worth"
     );
 
-    // The public entry point sees the same combined accounting
-    // and returns immediately: nothing left to evict in this
-    // bucket, and total_weight alone is within the cap, so the
-    // pending hand-off's install is all that is left.
+    // The public entry point returns at once: total_weight is within
+    // the cap, so the pending hand-off's install is all that is left.
     engine.enforce_capacity(bucket, &mut Written::default(), 2);
 
     // Once the flusher is allowed to run, the one queued job
@@ -646,7 +645,7 @@ fn enforce_capacity_leaves_a_refused_victim_resident_and_retries_once_the_queue_
         assert_eq!(live.weight, 200, "its own weight field is untouched too");
     }
 
-    // The public entry point sees the same combined accounting,
+    // The public entry point sees total_weight over the cap,
     // finds its victim refused by the full queue while a
     // hand-off is pending, and returns after that one stripe
     // rather than scan every other stripe for a victim the

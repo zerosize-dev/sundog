@@ -656,10 +656,10 @@ pub(crate) struct Engine<K, V> {
     /// resolved: the entry stays fully resident in RAM until
     /// [`SpillSink::install`] flips it to [`EntryState::Spilled`], which
     /// subtracts its share back out, or [`SpillSink::abandon`] restores it
-    /// to `total_weight` instead. `Engine::enforce_capacity`'s over-cap
-    /// check adds this to `total_weight`, so RAM a lagging flusher hasn't
-    /// caught up on still counts against the cap; see the doc on that
-    /// method. Always `0` in a non-`spill` build, which never creates a
+    /// to `total_weight` instead. Eviction does not count it as
+    /// overage: the install frees it, and the flush queue and the batch being
+    /// written bound it.
+    /// Always `0` in a non-`spill` build, which never creates a
     /// hand-off in the first place. Every job carries its own weight, and
     /// `install` and `abandon` release exactly that amount whether or not
     /// the entry still matches, so a write, tombstone, or expiry that
@@ -899,11 +899,10 @@ where
     }
 
     /// `pending_spill_weight`'s current value, for
-    /// [`Engine::enforce_capacity`]'s over-cap check: RAM a spill hand-off
-    /// has already zeroed out of `total_weight` but that a lagging flusher
-    /// has not yet freed. Always `0` in a non-`spill` build, which never
-    /// creates a hand-off, so `enforce_capacity`'s behavior there is
-    /// unaffected.
+    /// [`defer_to_flusher`](evict::defer_to_flusher): whether a hand-off is in
+    /// flight. It is RAM a spill hand-off has taken out of `total_weight`
+    /// but that the flusher has not yet freed. Always `0` in a non-`spill`
+    /// build, which never creates a hand-off.
     #[cfg_attr(
         not(feature = "spill"),
         allow(

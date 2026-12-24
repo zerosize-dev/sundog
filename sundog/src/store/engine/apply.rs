@@ -631,11 +631,16 @@ where
     if let Some(exp) = expires_at_ms {
         stripe.next_expiry_ms = stripe.next_expiry_ms.min(exp);
     }
-    ctx.total_weight
-        .fetch_add(u64::from(weight), Ordering::Relaxed);
     if let Some(ow) = old_weight {
-        ctx.total_weight.fetch_sub(u64::from(ow), Ordering::Relaxed);
+        // One wrapping add of the difference, so the total never shows both
+        // weights or neither, and a shrink subtracts.
+        ctx.total_weight.fetch_add(
+            u64::from(weight).wrapping_sub(u64::from(ow)),
+            Ordering::Relaxed,
+        );
     } else {
+        ctx.total_weight
+            .fetch_add(u64::from(weight), Ordering::Relaxed);
         ctx.live_count.fetch_add(1, Ordering::Relaxed);
     }
     (

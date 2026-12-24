@@ -37,6 +37,14 @@ pub(super) const EVICTION_BATCH_SAMPLE: usize = 32;
 
 pub(super) const EVICTION_BATCH: usize = 8;
 
+#[cfg(all(test, not(feature = "sim"), feature = "spill"))]
+thread_local! {
+    /// `(total_weight, pending_spill_weight)` as this thread's last hand-off
+    /// read them just before its send.
+    pub(super) static WEIGHTS_AT_SEND: std::cell::Cell<Option<(u64, u64)>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// [`Engine::enforce_capacity`]'s stop rule once one pass evicted nothing:
 /// whether to return immediately, rather than pay for
 /// [`Engine::evict_one_scanning`]'s scan across stripes, and leave the rest
@@ -60,26 +68,29 @@ pub(super) fn defer_to_flusher(
     pending_spill_weight > 0 && (refused || total_weight <= limit)
 }
 
+/// The resident weight left once a victim of `weight` gives its share up, or
+/// `None` while `total_weight` is within `limit` and no victim owes anything.
+/// The last victim may take the total below `limit`. Pure; unit tested
+/// directly.
+pub(super) fn released_total(total_weight: u64, weight: u32, limit: u64) -> Option<u64> {
+    (total_weight > limit).then(|| total_weight.saturating_sub(u64::from(weight)))
+}
+
 /// Whether the flusher, having resolved a batch, should run eviction again:
 /// the tier keeps a refused victim resident (`keep_resident`, the
 /// `Replicated` and `Distributed` policy), a finite `max_capacity` is
-/// exceeded by `total_weight` plus the `pending_spill_weight` still in
-/// flight, and the flush queue has room (`queue_has_room`) for a hand-off a
-/// pass would try. Nothing else runs eviction on an idle node, so without
-/// this its refused victims stay resident until the next write. Pure; unit
-/// tested directly.
+/// exceeded by `total_weight`, and the flush queue has room
+/// (`queue_has_room`) for a hand-off a pass would try. Nothing else runs
+/// eviction on an idle node, so without this its refused victims stay
+/// resident until the next write. Pure; unit tested directly.
 #[cfg(feature = "spill")]
 pub(super) fn should_retry_capacity(
     keep_resident: bool,
     max_capacity: u64,
     total_weight: u64,
-    pending_spill_weight: u64,
     queue_has_room: bool,
 ) -> bool {
-    keep_resident
-        && queue_has_room
-        && max_capacity != u64::MAX
-        && total_weight.saturating_add(pending_spill_weight) > max_capacity
+    keep_resident && queue_has_room && max_capacity != u64::MAX && total_weight > max_capacity
 }
 
 /// The eviction progress a spill hand-off earns: the victim's `weight` once
@@ -96,8 +107,8 @@ pub(super) fn handoff_progress(weight: u32, taken: bool) -> u64 {
 /// [`Engine::evict_down_to`]'s stop rule after a batch reports a nonzero
 /// [`EvictOutcome::deficit`]: `0` once `current` (weight read fresh after
 /// the batch) has already dropped to `limit` or under, `deficit` unchanged
-/// otherwise. A concurrent flusher install or another victim's success can
-/// already satisfy `current` even though `deficit` alone still looks owed.
+/// otherwise. Another evictor or a removal can already satisfy `current` even
+/// though `deficit` alone still looks owed.
 /// Pure; unit tested directly.
 pub(super) fn deficit_once_still_over_capacity(current: u64, limit: u64, deficit: u64) -> u64 {
     if current <= limit { 0 } else { deficit }
@@ -123,8 +134,7 @@ pub(super) fn eviction_batch_size(over_by: u64, sampled_weights: &[u32]) -> usiz
 /// lock hold accomplished, for [`Engine::enforce_capacity`]'s loop. A
 /// spill hand-off frees its victim's weight at the same moment a physical
 /// removal does, [`Engine::evict_victim_locked`]'s doc has the details, so
-/// this carries only the one number either kind of victim contributes to;
-/// nothing here needs to tell them apart.
+/// `removed_weight` counts both kinds of victim alike.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct EvictOutcome {
     /// Weight freed this pass, physically removed or handed to a spill
@@ -142,6 +152,9 @@ pub(super) struct EvictOutcome {
     /// queue, a record larger than a region or than the queue's free bytes,
     /// or a closed tier.
     pub(super) refused: bool,
+    /// Whether a single-victim pass found a victim and left it because the
+    /// resident weight is within the limit. The scan stops on it.
+    pub(super) covered: bool,
 }
 
 impl EvictOutcome {
@@ -153,17 +166,18 @@ impl EvictOutcome {
 
 /// What handing one victim to [`Engine::evict_victim_locked`] accomplished.
 pub(super) enum VictimOutcome {
-    /// Physically removed from `live`: frees `weight` and one live entry,
-    /// both the caller's job to fold into `total_weight`/`live_count`.
+    /// Physically removed from `live`: frees `weight`, already claimed out
+    /// of `total_weight` under the stripe lock, and one live entry, the
+    /// caller's job to take out of `live_count`.
     Removed(u32),
     /// Committed to a configured spill tier: still `Resident` in `live`, at
     /// weight `0`, the entry's fate already decided under the stripe lock
     /// via [`SpillTier::would_accept_under`], but the channel send itself,
     /// [`SpillTier::enqueue`], deliberately deferred until the lock is
     /// released; see [`Engine::try_spill_victim`]. `weight` is what the
-    /// entry carried right before hand-off, already zeroed on the entry
-    /// itself, so it is the caller's to fold into `total_weight` exactly
-    /// like `Removed`'s; only `live_count` differs between the two. The
+    /// entry carried right before hand-off: zeroed on the entry itself,
+    /// claimed out of `total_weight` and entered into
+    /// `pending_spill_weight`, all under the stripe lock. The
     /// caller finishes the hand-off with [`Engine::finish_spill_handoff`]
     /// once the lock is dropped: on a full queue that restores the weight
     /// through [`SpillSink::abandon`] exactly as a downstream write or
@@ -194,6 +208,9 @@ pub(super) enum VictimOutcome {
     /// Vanished between sampling and this call, a race with another
     /// writer on the same stripe; nothing to do.
     Vanished,
+    /// The resident weight is within the limit
+    /// ([`Engine::claim_release`] claimed nothing): the victim is untouched.
+    Covered,
 }
 
 /// What [`Engine::try_spill_victim`] found for a resident victim.
@@ -209,6 +226,9 @@ enum SpillAttempt {
     /// [`SpillTier::would_accept_under`] returned [`Admission::RefusedPending`].
     /// `deficit` is how many more reserved bytes would have covered it.
     Pending { deficit: u32 },
+    /// The tier admitted the victim and the resident weight is within the
+    /// limit: the admission is returned and the victim is untouched.
+    Covered,
     /// No tier configured, or the victim raced away, removed or not
     /// resident anymore, between sampling and this call. The ordinary
     /// remove-and-XOR path runs exactly as without this policy.
@@ -237,7 +257,6 @@ where
             tier.keep_resident_when_refused(),
             self.max_capacity,
             self.total_weight.load(Ordering::Relaxed),
-            self.pending_spill_weight_or_zero(),
             tier.has_queue_room(),
         ) {
             return;
@@ -250,6 +269,29 @@ where
             OnRefusal::Retry,
             now_ms,
         );
+    }
+
+    /// Takes a victim's `weight` out of `total_weight` iff the total is over
+    /// `limit` ([`released_total`]), as one atomic step, so concurrent
+    /// evictors never clear the same overage twice. The only way eviction
+    /// lowers `total_weight`; called under the victim's stripe lock. Returns
+    /// whether it claimed.
+    pub(super) fn claim_release(&self, weight: u32, limit: u64) -> bool {
+        let mut total = self.total_weight.load(Ordering::Relaxed);
+        loop {
+            let Some(released) = released_total(total, weight, limit) else {
+                return false;
+            };
+            match self.total_weight.compare_exchange_weak(
+                total,
+                released,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => total = actual,
+            }
+        }
     }
 
     /// xorshift64: fast and allocation-free for choosing which stripe to look
@@ -295,13 +337,22 @@ where
     /// full), leaving [`Engine::evict_victim_locked`] to decide the
     /// victim's fate from `keep_resident`; `on_refusal` is the pass's
     /// policy, which also picks the reason [`SpillTier::would_accept_under`]
-    /// records the refusal under. On [`SpillAttempt::Committed`], the
-    /// weight returned is already zeroed on the entry in place, and the job
-    /// is the caller's to hand to [`Engine::finish_spill_handoff`] once the
-    /// stripe lock is released; [`SpillTier::enqueue`] itself runs later,
-    /// off this lock, and a full queue found there is handled like any
-    /// downstream write failure via [`SpillSink::abandon`].
+    /// records the refusal under. An admitted victim then claims its weight
+    /// against `limit` ([`Engine::claim_release`]); a claim that finds no
+    /// overage returns the admission and reports [`SpillAttempt::Covered`].
+    /// On [`SpillAttempt::Committed`], the weight returned is zeroed on the
+    /// entry in place, out of `total_weight` and in `pending_spill_weight`,
+    /// all under the stripe lock, and the job is the caller's to hand to
+    /// [`Engine::finish_spill_handoff`] once the stripe lock is released;
+    /// [`SpillTier::enqueue`] itself runs later, off this lock, and a full
+    /// queue found there is handled like any downstream write failure via
+    /// [`SpillSink::abandon`].
     #[cfg(feature = "spill")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one caller; the victim, the pass's budget, policy and limit are all \
+                  per-victim inputs"
+    )]
     fn try_spill_victim(
         &self,
         stripe: &mut Stripe<K, V>,
@@ -310,6 +361,7 @@ where
         victim_bytes: &Bytes,
         reservation: Option<&mut Reservation<'_>>,
         on_refusal: OnRefusal,
+        limit: u64,
     ) -> SpillAttempt {
         let Some(tier) = self.spill() else {
             return SpillAttempt::NotApplicable;
@@ -342,6 +394,12 @@ where
         }
         let weight = live.weight;
         let admitted_bytes = tier.admit_charge(victim_bytes.len(), encoded.len());
+        if !self.claim_release(weight, limit) {
+            tier.release(admitted_bytes);
+            return SpillAttempt::Covered;
+        }
+        self.pending_spill_weight
+            .fetch_add(u64::from(weight), Ordering::Relaxed);
         let job = SpillJob {
             stripe_idx: bucket,
             hash,
@@ -384,6 +442,11 @@ where
         let ver = job.ver;
         let weight = job.weight;
         let admitted_bytes = job.admitted_bytes;
+        #[cfg(all(test, not(feature = "sim")))]
+        WEIGHTS_AT_SEND.set(Some((
+            self.total_weight.load(Ordering::Relaxed),
+            self.pending_spill_weight.load(Ordering::Relaxed),
+        )));
         if let Err(job) = tier.enqueue(on_refusal, job) {
             // A job that never reaches the flusher must not permanently
             // shrink `admit`'s total, so release its bytes before abandon.
@@ -406,8 +469,11 @@ where
     /// [`VictimOutcome::Deferred`] (victim stays resident, untouched
     /// weight) and the ordinary remove-and-XOR path,
     /// [`VictimOutcome::Removed`]; a vanished entry reports
-    /// [`VictimOutcome::Vanished`]. Total weight and `live_count` stay the
-    /// caller's job; a [`VictimOutcome::PendingSpill`] job still needs
+    /// [`VictimOutcome::Vanished`]. A hand-off and a removal each claim the
+    /// victim's weight from `total_weight` against `limit` before the entry
+    /// is touched, and a claim that finds no overage reports
+    /// [`VictimOutcome::Covered`]. `live_count` stays the caller's job; a
+    /// [`VictimOutcome::PendingSpill`] job still needs
     /// [`Engine::finish_spill_handoff`] once `stripe` is dropped.
     /// `reservation`, forwarded to [`Engine::try_spill_victim`], is the
     /// pre-lock budget a caller carried in; unused once `spill` is off, as
@@ -422,17 +488,27 @@ where
                       signature across both builds"
         )
     )]
-    fn evict_victim_locked(
+    pub(super) fn evict_victim_locked(
         &self,
         stripe: &mut Stripe<K, V>,
         bucket: usize,
         victim_bytes: &Bytes,
         reservation: Option<&mut Reservation<'_>>,
         on_refusal: OnRefusal,
+        limit: u64,
     ) -> VictimOutcome {
         let hash = hash_key_bytes(victim_bytes.as_ref());
         #[cfg(feature = "spill")]
-        match self.try_spill_victim(stripe, bucket, hash, victim_bytes, reservation, on_refusal) {
+        match self.try_spill_victim(
+            stripe,
+            bucket,
+            hash,
+            victim_bytes,
+            reservation,
+            on_refusal,
+            limit,
+        ) {
+            SpillAttempt::Covered => return VictimOutcome::Covered,
             SpillAttempt::Committed(weight, job) => {
                 return VictimOutcome::PendingSpill(weight, job);
             }
@@ -453,6 +529,9 @@ where
         ) else {
             return VictimOutcome::Vanished;
         };
+        if !self.claim_release(occ.get().weight, limit) {
+            return VictimOutcome::Covered;
+        }
         let (removed, _vacant) = occ.remove();
         stripe.long_ttl.remove(victim_bytes.as_ref());
         let part = part_index_from_hash(hash);
@@ -508,6 +587,7 @@ where
     pub(super) fn evict_one_sampled(&self, bucket: usize, now_ms: u64) -> EvictOutcome {
         self.evict_one_sampled_with_reservation(
             bucket,
+            0,
             None,
             &Written::default(),
             OnRefusal::TierPolicy,
@@ -515,12 +595,15 @@ where
         )
     }
 
-    /// [`Engine::evict_one_sampled`], threading `reservation` and
+    /// [`Engine::evict_one_sampled`], threading `limit`, `reservation` and
     /// `on_refusal` through to [`Engine::evict_victim_locked`] and passing
-    /// over the entries `written` holds.
+    /// over the entries `written` holds. A victim sampled while the resident
+    /// weight is within `limit` is left, and the outcome says
+    /// [`EvictOutcome::covered`].
     pub(super) fn evict_one_sampled_with_reservation(
         &self,
         bucket: usize,
+        limit: u64,
         reservation: Option<&mut Reservation<'_>>,
         written: &Written,
         on_refusal: OnRefusal,
@@ -535,31 +618,39 @@ where
         else {
             return EvictOutcome::default();
         };
-        let outcome =
-            self.evict_victim_locked(&mut stripe, bucket, &victim_bytes, reservation, on_refusal);
+        let covered = EvictOutcome {
+            covered: true,
+            ..EvictOutcome::default()
+        };
+        // Checked before the tier is asked, so a visit with nothing owed
+        // neither takes admission nor counts a refusal.
+        if self.total_weight.load(Ordering::Relaxed) <= limit {
+            return covered;
+        }
+        let outcome = self.evict_victim_locked(
+            &mut stripe,
+            bucket,
+            &victim_bytes,
+            reservation,
+            on_refusal,
+            limit,
+        );
         drop(stripe);
         match outcome {
             VictimOutcome::Removed(weight) => {
-                self.total_weight
-                    .fetch_sub(u64::from(weight), Ordering::Relaxed);
                 self.live_count.fetch_sub(1, Ordering::Relaxed);
                 EvictOutcome {
                     removed_weight: u64::from(weight),
-                    deficit: 0,
-                    refused: false,
+                    ..EvictOutcome::default()
                 }
             }
             #[cfg(feature = "spill")]
             VictimOutcome::PendingSpill(weight, job) => {
-                self.total_weight
-                    .fetch_sub(u64::from(weight), Ordering::Relaxed);
-                self.pending_spill_weight
-                    .fetch_add(u64::from(weight), Ordering::Relaxed);
                 let taken = self.finish_spill_handoff(on_refusal, job);
                 EvictOutcome {
                     removed_weight: handoff_progress(weight, taken),
-                    deficit: 0,
                     refused: !taken,
+                    ..EvictOutcome::default()
                 }
             }
             #[cfg(feature = "spill")]
@@ -569,11 +660,11 @@ where
             },
             #[cfg(feature = "spill")]
             VictimOutcome::PendingReservation(deficit) => EvictOutcome {
-                removed_weight: 0,
                 deficit: u64::from(deficit),
-                refused: false,
+                ..EvictOutcome::default()
             },
             VictimOutcome::Vanished => EvictOutcome::default(),
+            VictimOutcome::Covered => covered,
         }
     }
 
@@ -592,6 +683,7 @@ where
     pub(super) fn evict_one_scanning(&self, bucket: usize, now_ms: u64) -> Option<EvictOutcome> {
         self.evict_one_scanning_with_reservation(
             bucket,
+            0,
             None,
             &Written::default(),
             OnRefusal::TierPolicy,
@@ -606,13 +698,16 @@ where
     /// reports [`EvictOutcome::deficit`]: one reservation covers every
     /// stripe, so a deficit in one is a deficit in all. Stops early too,
     /// `Some` with no progress, at a victim refused while a hand-off is in
-    /// flight, the case [`defer_to_flusher`] leaves to the flusher. Passes
+    /// flight, the case [`defer_to_flusher`] leaves to the flusher, and at
+    /// the first victim left because the resident weight is within `limit`
+    /// ([`EvictOutcome::covered`]). Passes
     /// over the entries `written` holds, so `None` means every stripe holds
     /// nothing else to evict. `Some` carries the stripe it stopped at.
     /// `on_refusal` applies to every victim the scan tries.
     pub(super) fn evict_one_scanning_with_reservation(
         &self,
         bucket: usize,
+        limit: u64,
         mut reservation: Option<&mut Reservation<'_>>,
         written: &Written,
         on_refusal: OnRefusal,
@@ -623,23 +718,29 @@ where
             .find_map(|candidate| {
                 let outcome = self.evict_one_sampled_with_reservation(
                     candidate,
+                    limit,
                     reservation.as_deref_mut(),
                     written,
                     on_refusal,
                     now_ms,
                 );
                 let refused_while_busy = outcome.refused && self.pending_spill_weight_or_zero() > 0;
-                (!outcome.made_no_progress() || outcome.deficit > 0 || refused_while_busy)
+                (!outcome.made_no_progress()
+                    || outcome.deficit > 0
+                    || outcome.covered
+                    || refused_while_busy)
                     .then_some((candidate, outcome))
             })
     }
 
     /// Evicts the coldest of up to [`EVICTION_BATCH_SAMPLE`] resident
     /// entries in `bucket` under one lock hold, as many as
-    /// [`eviction_batch_size`] allows for `over_by`. Each victim is removed
+    /// [`eviction_batch_size`] allows for `over_by`. A thin wrapper over the
+    /// `_with_reservation` form, whose limit is `over_by` below the total at
+    /// the call. Each victim is removed
     /// or, with a spill tier configured and room in its queue, handed off
-    /// instead; see [`Engine::evict_victim_locked`]. A thin wrapper,
-    /// `reservation: None`, over
+    /// instead; see [`Engine::evict_victim_locked`]. It passes
+    /// `reservation: None` to
     /// [`Engine::evict_batch_sampled_with_reservation`].
     #[cfg_attr(
         not(test),
@@ -657,7 +758,9 @@ where
     ) -> EvictOutcome {
         self.evict_batch_sampled_with_reservation(
             bucket,
-            over_by,
+            self.total_weight
+                .load(Ordering::Relaxed)
+                .saturating_sub(over_by),
             None,
             &Written::default(),
             false,
@@ -675,6 +778,8 @@ where
     /// to `MAX_TTI_MS` (~48.7 days) of idle. With
     /// `only_if_dense`, a sample of fewer than [`EVICTION_SAMPLE`]
     /// candidates gives up nothing, so a sparse stripe is never drained.
+    /// The batch is sized to the weight over `limit`, read under the stripe
+    /// lock, and ends at the first victim that finds no overage left.
     /// `on_refusal` applies to every victim of the batch.
     #[allow(
         clippy::too_many_arguments,
@@ -684,7 +789,7 @@ where
     pub(super) fn evict_batch_sampled_with_reservation(
         &self,
         bucket: usize,
-        over_by: u64,
+        limit: u64,
         mut reservation: Option<&mut Reservation<'_>>,
         written: &Written,
         only_if_dense: bool,
@@ -708,6 +813,10 @@ where
         }
         sampled.sort_unstable_by_key(|&(_, idle, _)| std::cmp::Reverse(idle));
         let weights: Vec<u32> = sampled.iter().map(|&(_, _, w)| w).collect();
+        let over_by = self
+            .total_weight
+            .load(Ordering::Relaxed)
+            .saturating_sub(limit);
         let victims = eviction_batch_size(over_by, &weights);
 
         let mut removed_weight = 0u64;
@@ -730,8 +839,6 @@ where
         let mut refused = false;
         #[cfg(feature = "spill")]
         let mut pending_spills: Vec<(u32, SpillJob)> = Vec::new();
-        #[cfg(feature = "spill")]
-        let mut pending_weight_added = 0u64;
         for (key_bytes, _, _) in sampled.into_iter().take(victims) {
             match self.evict_victim_locked(
                 &mut stripe,
@@ -739,6 +846,7 @@ where
                 &key_bytes,
                 reservation.as_deref_mut(),
                 on_refusal,
+                limit,
             ) {
                 VictimOutcome::Removed(weight) => {
                     removed_weight += u64::from(weight);
@@ -747,7 +855,6 @@ where
                 #[cfg(feature = "spill")]
                 VictimOutcome::PendingSpill(weight, job) => {
                     removed_weight += u64::from(weight);
-                    pending_weight_added += u64::from(weight);
                     pending_spills.push((weight, job));
                 }
                 #[cfg(feature = "spill")]
@@ -757,23 +864,18 @@ where
                     deficit += u64::from(bytes);
                 }
                 VictimOutcome::Vanished => {}
+                VictimOutcome::Covered => break,
             }
         }
         drop(stripe);
-        #[cfg(feature = "spill")]
-        if pending_weight_added > 0 {
-            self.pending_spill_weight
-                .fetch_add(pending_weight_added, Ordering::Relaxed);
-        }
         // Every victim's channel send waits until here, past the stripe
         // lock this whole batch shared: cloning a victim's bytes and
         // deciding its fate needs that lock, but handing the job to the
         // flusher's channel does not, so this is the one point per batch
         // where that per-victim cost, rather than per-eviction-pass, comes
         // off the lock.
-        // The weight an abandoned hand-off restores is still folded out of
-        // `total_weight` below, which `abandon` has just added back; only the
-        // progress this pass reports leaves it out.
+        // Each victim's weight leaves `total_weight` under the stripe lock,
+        // before its job is sent, and `abandon` adds it back.
         #[cfg(feature = "spill")]
         let mut progress_weight = removed_weight;
         #[cfg(feature = "spill")]
@@ -784,10 +886,6 @@ where
         }
         #[cfg(not(feature = "spill"))]
         let progress_weight = removed_weight;
-        if removed_weight > 0 {
-            self.total_weight
-                .fetch_sub(removed_weight, Ordering::Relaxed);
-        }
         if removed_count > 0 {
             self.live_count.fetch_sub(removed_count, Ordering::Relaxed);
         }
@@ -795,6 +893,7 @@ where
             removed_weight: progress_weight,
             deficit,
             refused,
+            covered: false,
         }
     }
 
@@ -813,14 +912,17 @@ where
     /// two stripe locks at once; a no-op when `max_capacity` is
     /// [`u64::MAX`].
     ///
-    /// The over-cap check weighs `total_weight` plus `pending_spill_weight`:
-    /// a spill hand-off zeroes and frees its victim's weight from
-    /// `total_weight` the instant it commits, but the victim stays fully
-    /// resident until the flusher's install resolves it, so
-    /// `pending_spill_weight` is what keeps that still-resident RAM
-    /// counting against the cap in the meantime. When a pass evicts nothing
-    /// while some hand-off is still pending, [`defer_to_flusher`] has this
-    /// return rather than pay for [`Engine::evict_one_scanning`]'s scan
+    /// The over-cap check weighs `total_weight`, the resident weight no
+    /// hand-off covers. A victim's weight leaves it under the victim's stripe
+    /// lock, in one atomic step taken only while the total is over the cap,
+    /// so concurrent passes never clear the same overage twice. A handed-off
+    /// value stays in RAM, counted in `pending_spill_weight`, until the
+    /// flusher installs it; the flush queue and the batch being written bound
+    /// those values. Another hand-off frees them no sooner.
+    ///
+    /// When a pass evicts nothing while some hand-off is still pending,
+    /// [`defer_to_flusher`] has this return rather than pay for
+    /// [`Engine::evict_one_scanning`]'s scan
     /// across stripes, if the tier refused the pass's victim, most often
     /// for a full flush queue, or `total_weight` alone is within the cap.
     /// Otherwise the scan runs, spill tier configured or not, and stops
@@ -889,13 +991,14 @@ where
     }
 
     /// [`Engine::enforce_capacity_with_reservation`]'s loop, evicting until
-    /// `total_weight` plus `pending_spill_weight` is within `limit`, at
+    /// `total_weight` is within `limit`, at
     /// most `max_capacity`. [`Engine::promote_locked`] passes the cap less
     /// the weight it is about to reinstall, to make that room first. A
     /// no-op when `max_capacity` is [`u64::MAX`]. Passes over the entries
     /// `written` holds until a scan finds nothing else to evict, then
     /// clears `written` and goes back to `start_bucket`, where the write
-    /// that triggered this call landed.
+    /// that triggered this call landed; it does so only while the total is
+    /// still over `limit`.
     ///
     /// `on_refusal` is what every victim the tier refuses meets. Under
     /// [`OnRefusal::KeepResident`] a refused victim is never deleted, so the
@@ -945,16 +1048,12 @@ where
         // sample.
         let mut after_scan = false;
         loop {
-            let total = self.total_weight.load(Ordering::Relaxed);
-            let pending = self.pending_spill_weight_or_zero();
-            let current = total.saturating_add(pending);
-            if current <= limit {
+            if self.total_weight.load(Ordering::Relaxed) <= limit {
                 return (0, freed);
             }
-            let over_by = current - limit;
             let batch_outcome = self.evict_batch_sampled_with_reservation(
                 bucket,
-                over_by,
+                limit,
                 reservation.as_deref_mut(),
                 written,
                 after_scan,
@@ -963,11 +1062,12 @@ where
             );
             freed += batch_outcome.removed_weight;
             if batch_outcome.deficit > 0 {
-                let total = self.total_weight.load(Ordering::Relaxed);
-                let pending = self.pending_spill_weight_or_zero();
-                let current = total.saturating_add(pending);
                 return (
-                    deficit_once_still_over_capacity(current, limit, batch_outcome.deficit),
+                    deficit_once_still_over_capacity(
+                        self.total_weight.load(Ordering::Relaxed),
+                        limit,
+                        batch_outcome.deficit,
+                    ),
                     freed,
                 );
             }
@@ -982,6 +1082,7 @@ where
                 }
                 match self.evict_one_scanning_with_reservation(
                     bucket,
+                    limit,
                     reservation.as_deref_mut(),
                     written,
                     on_refusal,
@@ -989,7 +1090,9 @@ where
                 ) {
                     // Only the writes' own entries are left: they go too,
                     // so the cap holds.
-                    None if !written.is_empty() => {
+                    None if !written.is_empty()
+                        && self.total_weight.load(Ordering::Relaxed) > limit =>
+                    {
                         written.clear();
                         bucket = start_bucket;
                         continue;
@@ -999,7 +1102,8 @@ where
                         return (outcome.deficit, freed + outcome.removed_weight);
                     }
                     // The scan stopped at a victim refused while a hand-off
-                    // is in flight.
+                    // is in flight, or left because the total is within
+                    // `limit`.
                     Some((_, outcome)) if outcome.made_no_progress() => return (0, freed),
                     Some((found, outcome)) => {
                         freed += outcome.removed_weight;

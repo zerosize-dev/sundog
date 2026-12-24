@@ -166,29 +166,24 @@ where
     /// `pending_spill_weight` unconditionally, and goes back onto the entry
     /// and `total_weight` only while the entry is still the pending one.
     fn abandon(&self, stripe_idx: usize, key_bytes: &Bytes, hash: u64, ver: Hlc, weight: u32) {
-        let restored = {
+        {
             let mut stripe = self.stripes[stripe_idx].write();
-            match stripe
+            if let Some(live) = stripe
                 .live
                 .find_mut(hash, |l| record_key(&l.record) == key_bytes.as_ref())
+                && live.ver() == ver
+                && live.weight == 0
+                && matches!(live.state, EntryState::Resident)
             {
-                Some(live)
-                    if live.ver() == ver
-                        && live.weight == 0
-                        && matches!(live.state, EntryState::Resident) =>
-                {
-                    live.weight = weight;
-                    true
-                }
-                _ => false,
+                live.weight = weight;
+                // Under the stripe lock, so a claim on this entry finds its
+                // weight already in the total.
+                self.total_weight
+                    .fetch_add(u64::from(weight), Ordering::Relaxed);
             }
-        };
+        }
         self.pending_spill_weight
             .fetch_sub(u64::from(weight), Ordering::Relaxed);
-        if restored {
-            self.total_weight
-                .fetch_add(u64::from(weight), Ordering::Relaxed);
-        }
     }
 
     fn reclaim(&self, region: u32, generation: u32, rows: &[ReclaimRef]) -> usize {
