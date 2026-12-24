@@ -37,6 +37,13 @@ All notable changes to this project are documented in this file. Format follows
   undecodable entry is declined by the fetch that finds it; once it is
   dropped, the node answers as for a key it does not hold until a peer
   supplies it again.
+- **Frames queued for a peer that leaves are always counted.** When the
+  failure detector dropped a peer, `sundog_backlog_dropped_total{peer}`
+  sometimes missed the frames still queued for it, and the peer then came
+  back without the mark that sends the next anti-entropy round to it first,
+  so its repair waited for the regular rounds. The node stopped the peer's
+  writer before it counted the writer's outbox, and a stopped writer empties
+  it. The count is taken first.
 
 ## [0.6.15] – 2026-12-23
 

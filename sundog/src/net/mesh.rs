@@ -167,13 +167,11 @@ impl Mesh {
         let now = Instant::now();
         table.retain(|node, handle| {
             let Some(&(data_addr, protocol)) = incoming.get(node) else {
-                handle.cancel.cancel();
-                self.inner.note_handle_removed(*node, handle, now);
+                self.inner.retire_handle(*node, handle, now);
                 return false;
             };
             if data_addr != handle.data_addr {
-                handle.cancel.cancel();
-                self.inner.note_handle_removed(*node, handle, now);
+                self.inner.retire_handle(*node, handle, now);
                 return false;
             }
             // The peer is unchanged; its gossiped protocol may still have

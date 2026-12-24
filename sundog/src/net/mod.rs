@@ -618,6 +618,16 @@ impl MeshInner {
             .contains_key(&node)
     }
 
+    /// Retires `handle`, which [`Mesh::update_peers`] removes from the table
+    /// for `peer`: accounts for it ([`MeshInner::note_handle_removed`]) and
+    /// then cancels its writer. The order matters: a cancelled writer drops
+    /// its end of the replicate outbox, which empties the outbox, so frames
+    /// counted after the cancel can already be gone.
+    fn retire_handle(&self, peer: NodeId, handle: &PeerHandle, now: Instant) {
+        self.note_handle_removed(peer, handle, now);
+        handle.cancel.cancel();
+    }
+
     /// Accounts for `handle`, which [`Mesh::update_peers`] removes from the
     /// table for `peer`: the frames still queued in its outboxes go with it
     /// and are added to `sundog_backlog_dropped_total{peer}`, and the peer's

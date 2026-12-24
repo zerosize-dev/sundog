@@ -1474,3 +1474,76 @@ async fn a_cache_marks_leave_with_a_departed_peer_and_its_next_handle_starts_dir
     );
     assert_eq!(mesh.take_dirty_peers_for("b"), vec![NodeId::from(2)]);
 }
+
+#[tokio::test]
+async fn retire_handle_counts_the_queued_frames_and_cancels_the_writer() {
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let (mesh, _inbound) = spawn_mesh(NodeId::from(1), empty_handler()).await;
+    let dead_peer: SocketAddr = "127.0.0.1:1".parse().expect("valid unroutable addr");
+    mesh.update_peers(vec![peer_at(NodeId::from(2), dead_peer)]);
+    queue_five_frames_for(&mesh, NodeId::from(2));
+
+    let table = mesh.inner.peers.read().expect("lock");
+    let handle = table.get(&NodeId::from(2)).expect("the peer has a handle");
+    mesh.inner
+        .retire_handle(NodeId::from(2), handle, Instant::now());
+
+    assert_eq!(backlog_dropped(&snapshotter, NodeId::from(2)), 5);
+    assert!(handle.cancel.is_cancelled(), "its writer is told to stop");
+    assert_eq!(
+        mesh.inner.departed_dirty.lock().expect("lock").len(),
+        1,
+        "the departure owes the peer's next handle a round"
+    );
+}
+
+/// A cancelled writer drops its end of the replicate outbox and empties it,
+/// on another worker, a moment after the cancel. Every round counts its three
+/// queued frames all the same, since the count is taken first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn frames_queued_for_a_removed_peer_are_counted_however_soon_its_writer_ends() {
+    const ROUNDS: u32 = 8_000;
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let (mesh, _inbound) = spawn_mesh(NodeId::from(1), empty_handler()).await;
+    let dead_peer: SocketAddr = "127.0.0.1:1".parse().expect("valid unroutable addr");
+    // Workers that stay awake pick a cancelled writer up at once.
+    let busy: Vec<_> = (0..3)
+        .map(|_| {
+            tokio::spawn(async {
+                loop {
+                    tokio::task::yield_now().await;
+                }
+            })
+        })
+        .collect();
+    let replicate = |n: u8| Msg::Replicate {
+        cache: SmolStr::new("users"),
+        rec: sample_record(n),
+    };
+    for round in 0..ROUNDS {
+        mesh.update_peers(vec![peer_at(NodeId::from(2), dead_peer)]);
+        if round % 4 == 0 {
+            // On some rounds the writer has reached its redial wait.
+            tokio::time::sleep(Duration::from_micros(200)).await;
+        }
+        mesh.send_many(
+            NodeId::from(2),
+            MsgClass::Replicate,
+            [replicate(1), replicate(2), replicate(3)],
+        );
+        let before = backlog_dropped(&snapshotter, NodeId::from(2));
+        mesh.update_peers(Vec::new());
+        assert_eq!(
+            backlog_dropped(&snapshotter, NodeId::from(2)) - before,
+            3,
+            "round {round}"
+        );
+    }
+    for task in busy {
+        task.abort();
+    }
+}

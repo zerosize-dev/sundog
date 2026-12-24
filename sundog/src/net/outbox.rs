@@ -495,6 +495,21 @@ mod tests {
     /// The frames of a burst give their bytes back and count as taken once,
     /// when the writer settles them, and not before.
     #[test]
+    fn a_replicate_outbox_whose_receiver_is_gone_reports_nothing_queued() {
+        let (tx, rx) = replicate_outbox(8, 1 << 20);
+        for _ in 0..3 {
+            tx.try_send(frame_of(10)).expect("room");
+        }
+        assert_eq!(tx.queued(), 3);
+        drop(rx);
+        assert_eq!(
+            tx.queued(),
+            0,
+            "the frames go with the receiver, so they are counted before the writer ends"
+        );
+    }
+
+    #[test]
     fn a_burst_settles_its_frames_bytes_and_count_at_once() {
         let len = frame_of(1_000).resident_bytes();
         let (tx, mut rx) = replicate_outbox(100, len * 3);
