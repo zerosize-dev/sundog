@@ -278,7 +278,9 @@ fn settle_all_cold(
 /// and the pull answers [`GroupPull::Superseded`] for the caller to
 /// replan against the current view. A group every donor keeps declining
 /// as cold settles by [`settle_all_cold`] once
-/// [`converge_with_cold_donors`] reaches every donor.
+/// [`converge_with_cold_donors`] reaches every donor. That settle rests on
+/// the planned view's donors, so it marks its parts only while that view is
+/// the published one, and otherwise answers [`GroupPull::Superseded`].
 #[expect(
     clippy::too_many_arguments,
     reason = "each parameter is independent context one donor-group retry loop needs; grouping any subset into a struct would only rename the same eight pieces of state"
@@ -373,7 +375,12 @@ async fn pull_one_group(
                 if converge_with_cold_donors(shard, mesh, cache, &donors, &parts, per_donor).await {
                     let (settled, pull) =
                         settle_all_cold(&parts, |part| ticket.residency().is_replayed(part));
-                    ticket.mark_serving(&settled);
+                    // Cold donors under the planned view say nothing
+                    // about an owner a newer published view adds.
+                    if !ticket.mark_serving_under(&settled, view_hash) {
+                        tracing::debug!(cache = %cache, "ownership view moved before the group settled; this pull is superseded");
+                        return GroupPull::Superseded;
+                    }
                     return pull;
                 }
                 // A donor this node never reached can hold the only copy of
@@ -426,6 +433,11 @@ impl PullRequest<'_> {
     /// no live co-owner anywhere;
     /// otherwise races `budget`, answering [`Outcome::TimedOut`] or
     /// [`Outcome::Superseded`] if it runs out or the view moves on first.
+    ///
+    /// The parts owned alone are marked serving only while the planned view
+    /// is the published one; a pull that finds a different view published
+    /// there marks none of them and answers [`Outcome::Superseded`], or
+    /// [`Outcome::TimedOut`] when a donor group outruns `budget`.
     pub(crate) async fn run(self) -> Outcome {
         let Self {
             cluster,
@@ -458,12 +470,25 @@ impl PullRequest<'_> {
         // unverified marks, and the pull answers Outcome::NoPeers when no
         // part has a donor; `warm_up_task` then pulls again, trusting the
         // view once it observes a view change or one `ae_interval` passes.
+        //
+        // The parts owned alone are marked only while the planned view is
+        // the published one: under another, a part can have a co-owner and
+        // a pull of its own that the mark would cut short. A part this node
+        // owns alone here can gain a co-owner under another view, while this
+        // node still owns it, only with two or more owners per part and a
+        // planned view in which this node is the only eligible owner.
         let alone: Vec<PartId> = no_donor.into_iter().flat_map(|(_, p)| p).collect();
-        if !alone.is_empty() && trust_sole_owner {
+        let overtaken = if !alone.is_empty() && trust_sole_owner {
             let absent = cluster.away_within(budget);
-            ticket.mark_serving(&sole_owned(&view, alone, &absent));
-        }
+            !ticket.mark_serving_under(&sole_owned(&view, alone, &absent), view.view_hash())
+        } else {
+            false
+        };
         if groups.is_empty() {
+            if overtaken {
+                tracing::debug!(cache = %cache, "ownership view moved before the parts owned alone were served; this pull is superseded");
+                return Outcome::Superseded;
+            }
             tracing::debug!(cache = %cache, "no live co-owner for any gained part; nothing to pull");
             return Outcome::NoPeers;
         }
@@ -503,7 +528,7 @@ impl PullRequest<'_> {
             // sundog_rebalance_parts_total{direction="in"} is already
             // credited per part inside pull_one_group/try_donor_parts;
             // this loop only folds each group's end into the Outcome.
-            let (mut superseded, mut unverified) = (false, false);
+            let (mut superseded, mut unverified) = (overtaken, false);
             while let Some(result) = set.join_next().await {
                 match result {
                     Ok(GroupPull::Landed(_)) => {}
@@ -1216,6 +1241,10 @@ fn owners_needing_confirmation(
 /// one with no other owner as [`sole_owned`] allows ([`tick_wanted`]). Every
 /// timed-out view-change pull and retry counts under
 /// `sundog_rebalance_pull_timeouts_total{cache}` ([`count_pull_timeout`]).
+///
+/// A view change and a tick each serve the parts their view finds owned
+/// alone only while that view is the published one
+/// ([`ResidencySet::mark_serving_under`]).
 #[expect(
     clippy::too_many_arguments,
     reason = "a long-running per-cache background task carries this cache's full context for its whole lifetime; a struct would only rename these same eight fields"
@@ -1297,8 +1326,12 @@ pub(crate) async fn rebalance_task(
                         .filter(|&part| new_view.owners_of(part).len() == 1),
                     &cluster.away_within(budget),
                 );
+                // Refused only under a different published view, which
+                // `refresh_task` records inside its send on `view_rx`, so a
+                // later turn of this loop takes that view and finds the
+                // parts it owns alone.
                 if !alone.is_empty() {
-                    residency.mark_serving(&alone);
+                    residency.mark_serving_under(&alone, new_view.view_hash());
                 }
                 if !plan.lost.is_empty() {
                     residency.mark_releasing(&plan.lost);
@@ -1382,8 +1415,11 @@ pub(crate) async fn rebalance_task(
                             held,
                             &cluster.away_within(budget),
                         );
-                        if !serving.is_empty() {
-                            residency.mark_serving(&serving);
+                        // Under a different published view the parts stay
+                        // cold and unfinished for the view change to plan.
+                        if !serving.is_empty()
+                            && residency.mark_serving_under(&serving, view.view_hash())
+                        {
                             for part in serving {
                                 unfinished.remove(part);
                             }

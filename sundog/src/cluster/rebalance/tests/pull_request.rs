@@ -106,6 +106,56 @@ async fn pull_buckets_reports_no_peers_when_every_bucket_has_no_other_owner() {
     cluster.shutdown().await;
 }
 
+/// A run that read its view just ahead of a publish: the residency set holds
+/// the newer view, under which this node has a co-owner, while the tracker
+/// still answers the one in which it owns every part alone. The test records
+/// the newer view as published without sending it on the watch, which stands
+/// in for a publish that lands after the run reads its view.
+#[tokio::test]
+async fn a_sole_owner_pull_overtaken_by_a_publish_answers_superseded_and_keeps_the_marks() {
+    let cluster = solo_cluster("rebalance-unit-test-solo-overtaken").await;
+    let name = SmolStr::new("prices");
+    let k = NonZeroU8::new(2).expect("nonzero");
+    let (tracker, _tx) = OwnershipTracker::seed(
+        cluster.node_id(),
+        &cluster.peers(),
+        &cluster.advertised_cache_modes(),
+        &name,
+        k,
+    );
+    let newer = view(
+        cluster.node_id(),
+        vec![cluster.node_id(), NodeId::from(u64::MAX)],
+        2,
+    );
+    let part = PartId::new(3, 0);
+    let residency = Arc::new(ResidencySet::new());
+    residency.mark_cold(&[part]);
+    residency.mark_stale(&[part]);
+    residency.record_published(&tracker.current(), &newer);
+
+    let outcome = PullRequest {
+        cluster: &cluster,
+        shard: &empty_shard(),
+        ownership: &tracker,
+        residency: &residency,
+        cache: &name,
+        parts: vec![part],
+        budget: Duration::from_secs(1),
+        concurrency: 4,
+        trust_sole_owner: true,
+    }
+    .run()
+    .await;
+    assert_eq!(outcome, Outcome::Superseded);
+    assert!(
+        residency.is_cold(part) && residency.is_unverified(part),
+        "the part waits for the pull the newer view plans"
+    );
+
+    cluster.shutdown().await;
+}
+
 #[tokio::test]
 async fn warm_up_task_waits_for_a_co_owner_and_warms_once_its_pulls_give_up() {
     let cluster = crate::cluster::Cluster::builder("rebalance-unit-test-warm-up")

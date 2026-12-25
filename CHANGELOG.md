@@ -32,6 +32,14 @@ All notable changes to this project are documented in this file. Format follows
   receives. A damaged record left on disk that way is found by the next read
   of it: a `get`, a re-arm, a fetch answer, anti-entropy or a state transfer.
   No wire change.
+- **A part serves on the strength of a view only while that view is
+  published.** A rebalance pull marked the parts it owned alone, and the parts
+  whose donors were all cold, serving even when a newer view had been
+  published since it planned, and so did the rebalance task with the parts a
+  view change or a tick found owned alone. That could clear the cold mark of a
+  part that had gained a co-owner and awaited a pull. Nothing is marked there
+  under a view that is no longer published, and the newer view is planned
+  instead. No wire change.
 
 ## [0.6.16] – 2026-12-25
 

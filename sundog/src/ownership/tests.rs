@@ -1341,6 +1341,79 @@ fn a_pull_ticket_never_vouches_for_a_part_dropped_and_owned_again_while_it_ran()
     );
 }
 
+#[test]
+fn plan_still_published_rejects_only_a_view_moved_past() {
+    assert!(plan_still_published(None, 7), "nothing is published");
+    assert!(plan_still_published(Some(7), 7), "the planned view stands");
+    assert!(
+        !plan_still_published(Some(8), 7),
+        "a different view is published"
+    );
+}
+
+#[test]
+fn a_pull_ticket_marks_nothing_under_a_view_a_publish_moved_past() {
+    let k = NonZeroU8::new(2).expect("nonzero");
+    let (me, other) = (NodeId::from(1), NodeId::from(2));
+    let alone = OwnershipView::compute(me, vec![me], k);
+    let joined = OwnershipView::compute(me, vec![me, other], k);
+    let part = p(1);
+
+    let unpublished = Arc::new(ResidencySet::new());
+    unpublished.mark_cold(&[part]);
+    assert!(
+        unpublished
+            .open_pull()
+            .mark_serving_under(&[part], alone.view_hash())
+    );
+    assert!(!unpublished.is_cold(part));
+
+    let set = Arc::new(ResidencySet::new());
+    set.settle(&alone);
+    set.mark_cold(&[part]);
+    set.mark_stale(&[part]);
+    let ticket = set.open_pull();
+    set.record_published(&alone, &joined);
+
+    assert!(!ticket.mark_serving_under(&[part], alone.view_hash()));
+    assert!(
+        set.is_cold(part) && set.is_unverified(part),
+        "the part has a co-owner under the published view"
+    );
+
+    assert!(ticket.mark_serving_under(&[part], joined.view_hash()));
+    assert!(!set.is_cold(part) && !set.is_unverified(part));
+}
+
+#[test]
+fn residency_set_mark_serving_under_marks_nothing_under_a_view_a_publish_moved_past() {
+    let k = NonZeroU8::new(2).expect("nonzero");
+    let (me, other) = (NodeId::from(1), NodeId::from(2));
+    let alone = OwnershipView::compute(me, vec![me], k);
+    let joined = OwnershipView::compute(me, vec![me, other], k);
+    let part = p(1);
+
+    let unpublished = ResidencySet::new();
+    unpublished.mark_cold(&[part]);
+    assert!(unpublished.mark_serving_under(&[part], alone.view_hash()));
+    assert!(!unpublished.is_cold(part));
+
+    let set = ResidencySet::new();
+    set.settle(&alone);
+    set.mark_cold(&[part]);
+    set.mark_stale(&[part]);
+    set.record_published(&alone, &joined);
+
+    assert!(!set.mark_serving_under(&[part], alone.view_hash()));
+    assert!(
+        set.is_cold(part) && set.is_unverified(part),
+        "the part has a co-owner under the published view"
+    );
+
+    assert!(set.mark_serving_under(&[part], joined.view_hash()));
+    assert!(!set.is_cold(part) && !set.is_unverified(part));
+}
+
 /// Every part, for a `mark_planned_serving` that plans the whole space.
 fn every_part() -> PartSet {
     PartId::all().collect()

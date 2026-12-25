@@ -178,6 +178,58 @@ async fn pull_one_group_serves_a_stale_part_once_every_donor_is_cold() {
     requester.shutdown().await;
 }
 
+/// Every donor of the planned view is cold, but a newer view is published
+/// before the group settles: it can name an owner this pull never asked, so
+/// the group serves nothing and the pull is replanned.
+#[tokio::test]
+async fn pull_one_group_settles_nothing_under_a_view_a_publish_moved_past() {
+    use crate::net::test_support::{BucketPullHandler, peer_at, spawn_mesh};
+
+    let cache = SmolStr::new("prices");
+    let (donor_node, requester_node) = (NodeId::from(151), NodeId::from(152));
+    let modes: crate::membership::CacheModes = std::collections::HashMap::new();
+    let k = NonZeroU8::new(2).expect("nonzero");
+    let (ownership, _tx) = OwnershipTracker::seed(requester_node, &[], &modes, &cache, k);
+    let view_hash = ownership.current().view_hash();
+    let donor_handler = Arc::new(BucketPullHandler {
+        view_hash,
+        cold: true,
+        ..Default::default()
+    });
+    let (donor, _donor_inbound) = spawn_mesh(donor_node, donor_handler).await;
+    let (requester, _requester_inbound) =
+        spawn_mesh(requester_node, Arc::new(BucketPullHandler::default())).await;
+    requester.update_peers(vec![peer_at(donor_node, donor.local_addr())]);
+
+    let part = PartId::new(3, 0);
+    let residency = Arc::new(ResidencySet::new());
+    residency.mark_cold(&[part]);
+    let ticket = residency.open_pull();
+    let newer = view(requester_node, vec![requester_node, donor_node], 2);
+    residency.record_published(&ownership.current(), &newer);
+
+    let pull = pull_one_group(
+        &owned_shard(&ownership, &residency),
+        &requester,
+        &cache,
+        &ownership,
+        &ticket,
+        vec![donor_node],
+        vec![part],
+        (Granularity::Part, view_hash),
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(pull, GroupPull::Superseded);
+    assert!(
+        residency.is_cold(part),
+        "reads keep asking the other owners"
+    );
+
+    donor.shutdown().await;
+    requester.shutdown().await;
+}
+
 /// A donor that declines a group as cold can still hold the group's
 /// keys, so a group whose converge never reaches it keeps its parts
 /// cold rather than serving what landed here.

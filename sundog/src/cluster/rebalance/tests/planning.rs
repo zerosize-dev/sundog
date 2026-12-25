@@ -890,3 +890,154 @@ async fn a_lost_part_held_past_the_hand_off_cutoff_is_released_without_a_round()
     );
     assert!(!releasing, "and the part leaves residency");
 }
+
+/// A view change finds parts owned alone, but a newer view is published
+/// before they are marked: it can name a co-owner, so they stay cold. The
+/// test records the newer view as published without sending it on the watch,
+/// which stands in for a publish that lands after the task takes its view.
+#[tokio::test]
+async fn rebalance_task_serves_nothing_at_a_view_change_a_publish_moved_past() {
+    let cluster = solo_cluster("rebalance-unit-test-change-overtaken").await;
+    let name = SmolStr::new("prices");
+    let k = NonZeroU8::new(1).expect("nonzero");
+    let (tracker, tx) = OwnershipTracker::seed(
+        cluster.node_id(),
+        &cluster.peers(),
+        &cluster.advertised_cache_modes(),
+        &name,
+        k,
+    );
+    let (me, ghost) = (cluster.node_id(), NodeId::from(u64::MAX));
+    let seeded = tracker.current();
+    let planned = Arc::new(view(me, vec![me, ghost], 1));
+    let newer = view(me, vec![me, NodeId::from(u64::MAX - 1)], 2);
+    let kept = planned.owned_parts().next().expect("this node keeps parts");
+    let lost = PartId::all()
+        .find(|&part| !planned.owns(part))
+        .expect("a two-node, k=1 split gives the ghost parts");
+    let residency = Arc::new(ResidencySet::new());
+    residency.mark_cold(&[kept]);
+    residency.record_published(&seeded, &newer);
+    let cancel = CancellationToken::new();
+    let task = tokio::spawn(rebalance_task(
+        cluster.clone(),
+        empty_shard(),
+        tracker,
+        Arc::clone(&residency),
+        name.clone(),
+        Duration::from_secs(3600),
+        4,
+        cancel.clone(),
+    ));
+
+    tx.send(Arc::clone(&planned))
+        .expect("tracker keeps the channel");
+    // The change marks its lost parts in the same stretch as the parts it
+    // owns alone.
+    poll_until("the view change is handled", || {
+        residency.is_releasing(lost)
+    })
+    .await;
+    assert!(residency.is_cold(kept), "the planned view is not published");
+
+    residency.record_published(&newer, &planned);
+    tx.send(Arc::clone(&planned))
+        .expect("tracker keeps the channel");
+    poll_until("the published view serves the part", || {
+        !residency.is_cold(kept)
+    })
+    .await;
+
+    cancel.cancel();
+    let _ = task.await;
+    cluster.shutdown().await;
+}
+
+/// A part held cold for an absent co-owner serves on a tick once the absence
+/// outlasts the budget, but not under a view a publish moved past: it stays
+/// cold and unfinished, and a later tick serves it once that view is the
+/// published one. The newer view is recorded as published without being sent
+/// on the watch, which stands in for a publish that lands after the tick
+/// reads its view.
+#[tokio::test]
+async fn rebalance_task_tick_serves_nothing_under_a_view_a_publish_moved_past() {
+    let budget = Duration::from_secs(3);
+    let cluster = crate::cluster::Cluster::builder("rebalance-unit-test-tick-overtaken")
+        .seeds(std::iter::empty())
+        .config(crate::config::ClusterConfig {
+            gossip_bind_addr: std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)),
+            data_bind_addr: std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)),
+            ae_interval: Duration::from_millis(50),
+            state_transfer_budget: budget,
+            ..crate::config::ClusterConfig::default()
+        })
+        .build()
+        .await
+        .expect("a builds");
+    let name = SmolStr::new("prices");
+    let k = NonZeroU8::new(2).expect("nonzero");
+    let (tracker, tx) = OwnershipTracker::seed(
+        cluster.node_id(),
+        &cluster.peers(),
+        &cluster.advertised_cache_modes(),
+        &name,
+        k,
+    );
+    let (me, ghost) = (cluster.node_id(), NodeId::from(u64::MAX));
+    let split = Arc::new(view(me, vec![me, ghost], 1));
+    let alone = Arc::new(view(me, vec![me], 2));
+    let newer = view(me, vec![me, NodeId::from(u64::MAX - 1)], 2);
+    let part = PartId::all()
+        .find(|&part| !split.owns(part))
+        .expect("a two-node, k=1 split gives the ghost parts");
+    let residency = Arc::new(ResidencySet::new());
+    let cancel = CancellationToken::new();
+    let task = tokio::spawn(rebalance_task(
+        cluster.clone(),
+        empty_shard(),
+        tracker,
+        Arc::clone(&residency),
+        name.clone(),
+        Duration::from_secs(3600),
+        4,
+        cancel.clone(),
+    ));
+    tx.send(Arc::clone(&split))
+        .expect("tracker keeps the channel");
+    poll_until("the part is lost", || residency.is_releasing(part)).await;
+
+    // The ghost crashes, then the part comes back with no donor: the pull
+    // leaves it cold for the absent co-owner.
+    let absence = cluster.absence_tracker();
+    absence.observe(&std::collections::HashMap::from([(
+        ghost,
+        crate::membership::LiveFlags::default(),
+    )]));
+    absence.observe(&std::collections::HashMap::new());
+    let absent_since = tokio::time::Instant::now();
+    tx.send(Arc::clone(&alone))
+        .expect("tracker keeps the channel");
+    poll_until("the part is gained again, cold", || {
+        !residency.is_releasing(part) && residency.is_cold(part)
+    })
+    .await;
+    residency.record_published(&alone, &newer);
+
+    // Ticks run past the end of the absence's hold.
+    tokio::time::sleep_until(absent_since + budget + Duration::from_millis(500)).await;
+    assert_eq!(cluster.away_within(budget), Vec::<NodeId>::new());
+    assert!(
+        residency.is_cold(part),
+        "a tick serves nothing under a view that is not published"
+    );
+
+    residency.record_published(&newer, &alone);
+    poll_until("a tick serves the unfinished part", || {
+        !residency.is_cold(part)
+    })
+    .await;
+
+    cancel.cancel();
+    let _ = task.await;
+    cluster.shutdown().await;
+}

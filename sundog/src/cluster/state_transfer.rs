@@ -56,9 +56,9 @@ pub(crate) enum Outcome {
     /// and keeps trying.
     TimedOut,
     /// The ownership view a bucket-scoped pull planned against moves on
-    /// before every group lands: the pull is stale and a fresh one against
-    /// the current view runs at once. Never answered by a whole-cache
-    /// transfer, which has no view to move.
+    /// before every group lands or the parts owned alone are served: the
+    /// pull is stale and a fresh one against the current view runs at once.
+    /// Never answered by a whole-cache transfer, which has no view to move.
     Superseded,
     /// Every donor of a part this node warm-reloaded and has not verified
     /// stayed cold: nothing vouches for the replay yet, so the part stays

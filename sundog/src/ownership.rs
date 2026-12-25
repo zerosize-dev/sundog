@@ -707,6 +707,9 @@ struct Settlement {
     /// a newer one drops its parts: the inbound guard forwards those records
     /// instead of applying them, so the part is marked nothing.
     owned: Option<PartSet>,
+    /// The view hash of the latest published view, or `None` before
+    /// `refresh_task` publishes one; see [`plan_still_published`].
+    published: Option<u64>,
     /// Each open [`PullTicket`]'s held parts: those every published view
     /// has owned, and that have dropped no damaged record
     /// (`ResidencySet::mark_damaged`), since the ticket opened. A pull that
@@ -746,11 +749,19 @@ impl Settlement {
     }
 }
 
+/// Whether a plan made against the view hashing to `planned` still stands:
+/// no view is published, or the latest published one hashes to `planned`.
+fn plan_still_published(published: Option<u64>, planned: u64) -> bool {
+    published.is_none_or(|latest| latest == planned)
+}
+
 /// One in-flight pull's hold on a [`ResidencySet`], from
 /// [`ResidencySet::open_pull`]: its [`PullTicket::mark_serving`] vouches
 /// only for parts every published view has owned, and that have dropped no
-/// damaged record, since the ticket opened. Dropping the ticket, including
-/// when its pull is cancelled, releases the hold.
+/// damaged record, since the ticket opened;
+/// [`PullTicket::mark_serving_under`] vouches for nothing unless the view it
+/// planned against is the published one. Dropping the ticket, including when
+/// its pull is cancelled, releases the hold.
 pub(crate) struct PullTicket {
     residency: Arc<ResidencySet>,
     id: u64,
@@ -767,6 +778,17 @@ impl PullTicket {
     /// since this ticket opened.
     pub(crate) fn mark_serving(&self, parts: &[PartId]) {
         self.residency.mark_serving_for(Some(self.id), parts);
+    }
+
+    /// [`PullTicket::mark_serving`], only while the view hashing to
+    /// `planned` is the published one, for parts whose readiness rests on
+    /// that view alone rather than on a donor's records. Answers `false`,
+    /// marking nothing, once a different view is published. The check and
+    /// the marks share the lock [`ResidencySet::record_published`] takes, so
+    /// a view published afterward finds the marks already made.
+    pub(crate) fn mark_serving_under(&self, parts: &[PartId], planned: u64) -> bool {
+        self.residency
+            .mark_serving_gated(Some(self.id), parts, planned)
     }
 }
 
@@ -848,6 +870,7 @@ impl ResidencySet {
             served,
             lost,
             owned,
+            published,
             pulls,
             ..
         } = &mut *settlement;
@@ -862,6 +885,7 @@ impl ResidencySet {
             }
         }
         *owned = Some(new.owned_parts().collect());
+        *published = Some(new.view_hash());
     }
 
     /// Opens a [`PullTicket`] for a pull about to start.
@@ -966,9 +990,9 @@ impl ResidencySet {
     }
 
     /// Clears the cold mark from each of `parts`: their pull landed.
-    /// Production call sites use [`ResidencySet::mark_serving`] instead,
-    /// which clears this and `unverified` together; kept separate since the
-    /// two marks are independent state.
+    /// Every serving decision clears this and `unverified` together, as
+    /// [`ResidencySet::mark_serving`] does; kept separate since the two
+    /// marks are independent state.
     pub(crate) fn clear_cold(&self, parts: &[PartId]) {
         let mut cold = self.cold.write();
         for &part in parts {
@@ -978,21 +1002,62 @@ impl ResidencySet {
 
     /// Clears the cold and unverified marks from `parts` together: the
     /// single point where this node starts trusting both a local miss and a
-    /// local hit in these parts. Called from every site that decides a part
-    /// is ready to serve -- a donor pull landing, an eager verification
-    /// round, or every donor turning out cold or unreachable. A part the
+    /// local hit in these parts. Every site that decides a part is ready to
+    /// serve makes these marks: through [`PullTicket::mark_serving`] where a
+    /// donor's records vouch for the part, and through
+    /// [`ResidencySet::mark_serving_under`] or
+    /// [`PullTicket::mark_serving_under`] where a view alone does. A part the
     /// latest published view does not own keeps its marks: whatever landed
     /// for it went through the inbound guard to its current owners, and a
     /// view that owns it again pulls it again. A part declared serving
     /// leaves [`ResidencySet::damaged_parts`] as well.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "every production mark goes through a pull ticket or a view's gate; tests mark parts serving directly"
+        )
+    )]
     pub(crate) fn mark_serving(&self, parts: &[PartId]) {
         self.mark_serving_for(None, parts);
+    }
+
+    /// [`ResidencySet::mark_serving`], only while the view hashing to
+    /// `planned` is the published one, for parts whose readiness rests on
+    /// that view alone rather than on a donor's records. Answers `false`,
+    /// marking nothing, once a different view is published. The check and
+    /// the marks share the lock [`ResidencySet::record_published`] takes, so
+    /// a view published afterward finds the marks already made.
+    pub(crate) fn mark_serving_under(&self, parts: &[PartId], planned: u64) -> bool {
+        self.mark_serving_gated(None, parts, planned)
+    }
+
+    /// [`ResidencySet::mark_serving_under`], restricted as well to the parts
+    /// `pull`'s ticket still holds, where one is given.
+    fn mark_serving_gated(&self, pull: Option<u64>, parts: &[PartId], planned: u64) -> bool {
+        let mut settlement = self.settlement.write();
+        if !plan_still_published(settlement.published, planned) {
+            return false;
+        }
+        self.mark_serving_locked(&mut settlement, pull, parts);
+        true
     }
 
     /// [`ResidencySet::mark_serving`], restricted as well to the parts
     /// `pull`'s ticket still holds.
     fn mark_serving_for(&self, pull: Option<u64>, parts: &[PartId]) {
         let mut settlement = self.settlement.write();
+        self.mark_serving_locked(&mut settlement, pull, parts);
+    }
+
+    /// [`ResidencySet::mark_serving_for`] under a settlement lock the caller
+    /// holds.
+    fn mark_serving_locked(
+        &self,
+        settlement: &mut Settlement,
+        pull: Option<u64>,
+        parts: &[PartId],
+    ) {
         let held = pull.and_then(|id| settlement.pulls.get(&id));
         let owned: Vec<PartId> = parts
             .iter()
