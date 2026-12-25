@@ -238,9 +238,10 @@ pub(crate) enum LocalRearm {
     /// No live entry, and this shard holds the key's part warm: the key is
     /// absent.
     Absent,
-    /// A `Mode::Distributed` shard that does not own the key's part, or
-    /// owns it but has not yet pulled or verified it: only an owner's
-    /// copy answers.
+    /// A `Mode::Distributed` shard that does not own the key's part or has
+    /// not verified its copy of it, or that holds no live entry for the key
+    /// in a part it has not yet pulled or awaits a pull of after dropping a
+    /// damaged record: only an owner's copy answers.
     NotHeld,
     /// A live entry is spilled here and its value cannot be read: only
     /// another owner's copy answers.

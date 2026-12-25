@@ -933,13 +933,16 @@ impl ResidencySet {
         }
     }
 
-    /// Marks each of `parts` cold: owned here, not yet pulled.
+    /// Marks each of `parts` cold: a miss there is not an answer until the
+    /// part is declared serving, by [`ResidencySet::mark_serving`] or by
+    /// [`ResidencySet::mark_planned_serving`] at a warm-up's give-up.
     pub(crate) fn mark_cold(&self, parts: &[PartId]) {
         self.cold.write().extend(parts.iter().copied());
     }
 
     /// Marks `part` cold and damaged: a damaged record was dropped from it,
-    /// so a miss there is not an answer until a co-owner's copy is pulled.
+    /// so a miss there is not an answer until [`ResidencySet::mark_serving`]
+    /// declares the part serving.
     /// Every open [`PullTicket`] gives the part up, since its pull can have
     /// read the donor before the drop, and every open [`DamageWatch`]
     /// records it.
@@ -1029,7 +1032,8 @@ impl ResidencySet {
         }
     }
 
-    /// Whether `part` is owned here but not yet pulled.
+    /// Whether `part` is cold: owned here and not yet pulled, or awaiting a
+    /// pull after it dropped a damaged record.
     pub(crate) fn is_cold(&self, part: PartId) -> bool {
         self.cold.read().contains(part)
     }

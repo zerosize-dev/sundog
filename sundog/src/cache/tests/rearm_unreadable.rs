@@ -117,7 +117,16 @@ struct HandFed {
 
 impl HandFed {
     async fn start(name: &'static str) -> Self {
-        let config = without_repair(patient_config());
+        Self::start_with(name, without_repair(patient_config()), |shard| shard).await
+    }
+
+    /// [`HandFed::start`] with both nodes under `config`, and `a`'s shard
+    /// passed through `shape` before the cache is built over it.
+    async fn start_with(
+        name: &'static str,
+        config: ClusterConfig,
+        shape: impl FnOnce(Shard<u32, String>) -> Shard<u32, String>,
+    ) -> Self {
         let a = Cluster::builder(name)
             .seeds(std::iter::empty())
             .config(config.clone())
@@ -146,7 +155,7 @@ impl HandFed {
         ));
         let keys = keys_shared_with(&view, peer_b.node, 4);
         let dir = spill_dir(name);
-        let shard = spilling_shard(name, a.node_id(), &dir);
+        let shard = shape(spilling_shard(name, a.node_id(), &dir));
         let (cache_a, residency_a, views_a) = cache_over(&a, shard, &view);
         let spilled = hold_spilled(&cache_a, a.node_id(), &keys).await;
         for &key in &keys {
@@ -312,6 +321,131 @@ async fn a_rearm_answers_from_the_copy_a_moved_view_lets_it_read() {
     assert!(got.expect("a's own copy answers"));
     assert_eq!(queued(cache_a), [key]);
     assert!(matches!(cache_a.ttl_of(&key), Some(Ttl::Remaining(_))));
+    pair.down().await;
+}
+
+/// Whether `cache`'s shard holds `key` live with its value on disk, read
+/// without touching the entry.
+fn is_spilled(cache: &Cache<u32, String>, key: u32) -> bool {
+    let key_bytes = encode_key(&key).expect("u32 encodes");
+    matches!(
+        cache.shard.local_record(&key_bytes).1,
+        LocalRecord::Live { spilled: true, .. }
+    )
+}
+
+/// The owner ask answers from this node's copy under a view that moved, and
+/// the copy is spilled behind a failing disk by the time the re-arm reads it:
+/// the other owner is asked, with no further read of this node's copy.
+#[tokio::test]
+async fn a_rearm_whose_copy_turns_unreadable_after_it_answers_asks_the_other_owner() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    // The owner ask is left unpolled while `a`'s copy is arranged, so its
+    // attempt has as long as that can take.
+    let config = without_repair(patient_config().with(|c| c.fetch_timeout = CONVERGE));
+    // One queued write fills `a`'s fan-out queue, and a re-arm waits for room
+    // in it before it reads.
+    let pair = HandFed::start_with("cache-it-rearm-turns-unreadable", config, |shard| {
+        shard
+            .with_fan_out_backlog_capacity(1)
+            .with_fan_out_wait_timeout(CONVERGE)
+    })
+    .await;
+    let (cache_a, cache_b) = (&pair.cache_a, &pair.cache_b);
+    let me = pair.a.node_id();
+    let wider = Arc::new(OwnershipView::compute(
+        me,
+        vec![me, pair.b.node_id(), NodeId::from(u64::MAX)],
+        Mode::DEFAULT_OWNERS,
+    ));
+    // Keys `a` and `b` own under both views, which neither holds.
+    let [key, filler, other] = keys_shared_with(&wider, pair.b.node_id(), pair.keys.len() + 3)
+        .into_iter()
+        .filter(|key| !pair.keys.contains(key))
+        .take(3)
+        .collect::<Vec<_>>()[..]
+    else {
+        panic!("three keys neither holds");
+    };
+    let settled = async || cache_a.shard.debug_pending_spill_weight() == 0;
+    pair.residency_a.mark_cold(&[part_of(key)]);
+    assert_eq!(queued(cache_a), Vec::<u32>::new());
+
+    let got = {
+        let mut rearm = std::pin::pin!(cache_a.expire(&key, LIFE));
+        assert!(
+            futures::poll!(rearm.as_mut()).is_pending(),
+            "the owner ask waits for b"
+        );
+        cache_a
+            .insert(filler, value_of(filler))
+            .await
+            .expect("a writes into the empty queue");
+        // The last key written stays in RAM.
+        ShardOps::apply_remote_batch(
+            cache_a.shard.as_ref(),
+            vec![test_record(key, &value_of(key), me)],
+        )
+        .await;
+        wait_until(CONVERGE, "the key is resident on a", async || {
+            settled().await && cache_a.get_sync(&key).is_some()
+        })
+        .await;
+        pair.residency_a.mark_serving(&[part_of(key)]);
+        pair.views_a.send(wider).expect("receiver alive");
+        let _ = read_counters(&snapshotter);
+
+        // `b` answers `Stale`, the view has moved, and `a`'s copy answers:
+        // the re-arm that follows waits for room in the fan-out queue.
+        let mut read = Vec::new();
+        let deadline = Instant::now() + CONVERGE;
+        while read.is_empty() {
+            assert!(Instant::now() < deadline, "a's copy never answers");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            assert!(
+                futures::poll!(rearm.as_mut()).is_pending(),
+                "the re-arm waits for room in the fan-out queue"
+            );
+            read = read_counters(&snapshotter);
+        }
+        assert_eq!(
+            read,
+            [("sundog_cache_hits_total".to_string(), String::new(), 1)],
+            "the owner ask reads a's copy"
+        );
+
+        ShardOps::apply_remote_batch(
+            cache_a.shard.as_ref(),
+            vec![test_record(other, &value_of(other), me)],
+        )
+        .await;
+        wait_until(CONVERGE, "the key spills on a", async || {
+            settled().await && is_spilled(cache_a, key)
+        })
+        .await;
+        cache_a.shard.debug_fail_spill_reads(true);
+        cache_b
+            .insert_with_ttl(key, held_by_b(key), Duration::from_secs(600))
+            .await
+            .expect("b inserts");
+        let _ = read_counters(&snapshotter);
+        assert_eq!(queued(cache_a), [filler], "draining makes room");
+        rearm.await
+    };
+
+    assert!(got.expect("b answers"));
+    // Two looks by the re-arm, and no read by the owner ask that follows.
+    assert_eq!(read_counters(&snapshotter), spill_reads("io_error", 2));
+    assert_eq!(queued(cache_a), [key]);
+    assert!(
+        matches!(cache_a.ttl_of(&key), Some(Ttl::Remaining(left)) if left <= LIFE),
+        "{:?}",
+        cache_a.ttl_of(&key)
+    );
+    cache_a.shard.debug_fail_spill_reads(false);
+    assert_eq!(cache_a.get(&key).await, Some(held_by_b(key)));
     pair.down().await;
 }
 

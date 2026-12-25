@@ -502,12 +502,15 @@ fn drain_ready_acks(
 /// An id the stream's `turned_cold` names when the stream would report it
 /// done, as it does once a read drops a damaged record from one of the id's
 /// parts, gets no [`Msg::StBucketDone`]. A stream holding any such id still
-/// sends every
-/// chunk and every other id, then closes the connection without the final
-/// `done: true` chunk and counts no part served, so the requester reads a
-/// broken transfer and asks another donor for what is left. A requester
-/// below [`wire::PROTOCOL_ST_BUCKET_DONE_ACK`] learns of no id until the
-/// final chunk, so for it the whole transfer reads as broken.
+/// writes every chunk and every other id's [`Msg::StBucketDone`], then closes
+/// the connection without the final `done: true` chunk and counts no part
+/// served, so the requester reads a broken transfer and asks another donor
+/// for what is left. The close reads no further ack, so an ack still in
+/// flight can reset the connection before the requester has read the
+/// stream's last frames; an id whose frames are lost that way goes to the
+/// next donor too. A requester below [`wire::PROTOCOL_ST_BUCKET_DONE_ACK`]
+/// learns of no id until the final chunk, so for it the whole transfer reads
+/// as broken.
 #[allow(
     clippy::too_many_arguments,
     reason = "the bucket-done/ack wiring needs the serving peer's identity and protocol alongside every parameter serve_st_buckets already took"
@@ -550,8 +553,8 @@ pub(super) async fn serve_st_buckets(
                 .await;
             }
             crate::net::StServe::Cold => {
-                // Owned but not yet pulled: not a source. The requester tries
-                // its next donor.
+                // Not yet pulled, or awaiting a pull after dropping a damaged
+                // record: not a source. The requester tries its next donor.
                 tracing::debug!(
                     cache = %cache,
                     requested,

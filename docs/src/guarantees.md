@@ -479,9 +479,9 @@ declines a peer's fetch of it. `get` and `get_many` ask no other node and
 have no error to return, so such a key is a miss to them until this node
 holds a copy it can read. A damaged record is dropped by the read that finds
 it, and the node counts the key's part as cold until it pulls the part from a
-co-owner, which it attempts every anti-entropy interval: meanwhile its
-`fetch`, `fetch_many`, `expire`, `touch` and `persist` ask the other owners
-and it declines a peer's miss. A warm-up that gives up on missed pulls
+co-owner, which it attempts every anti-entropy interval: meanwhile, for a key
+of the part it does not hold, its `fetch`, `fetch_many`, `expire`, `touch`
+and `persist` ask the other owners and it declines a peer's miss. A warm-up that gives up on missed pulls
 (below) does not serve such a part. A part with no other owner serves again
 within an anti-entropy interval, or, where the failure detector dropped a
 member that would co-own it, once that member has been gone for

@@ -180,8 +180,9 @@ pub(crate) enum BucketPull {
     Stream(BoxStream<'static, Result<BucketStreamItem, CodecError>>),
     /// The donor's own view hash differs from the request's.
     Stale,
-    /// The donor owns a requested bucket but has not pulled it yet, so its
-    /// copy is not a source; the requester tries its next donor.
+    /// The donor owns a requested bucket but has not pulled it yet, or
+    /// awaits a pull of it after dropping a damaged record, so its copy is
+    /// not a source; the requester tries its next donor.
     Cold,
 }
 
@@ -284,7 +285,8 @@ pub(crate) enum AeServeOutcome<T> {
 pub(crate) enum StServe {
     /// The responder's own view hash differs from the requester's.
     Stale { responder_view_hash: u64 },
-    /// The responder owns a requested id but has not pulled it yet.
+    /// The responder owns a requested id but has not pulled it yet, or
+    /// awaits a pull of it after dropping a damaged record.
     Cold,
     /// The responder donates: each requested id's chunks tagged with the
     /// id, the order the stream finishes ids in, how many parts they cover,
