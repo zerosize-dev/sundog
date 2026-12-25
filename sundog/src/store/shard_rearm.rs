@@ -8,15 +8,33 @@ use bytes::Bytes;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+#[cfg(feature = "spill")]
+use super::shard_spill::{SPILL_READ_ROUNDS, SpilledRead};
 use super::{
     Incoming, Lifetime, LocalRearm, Origin, PartId, Shard, ShardOps, Ttl, encode_key, engine,
     rearmed_version,
 };
 use crate::error::{CacheError, CodecError};
-use crate::explain::LocalRead;
+use crate::explain::{LocalRead, Residency};
 use crate::hlc::Hlc;
-use crate::verdict;
+use crate::verdict::{self, CopyRead};
 use crate::wire::WireRecord;
+
+/// What a re-arm answers when this node has no value to work from: a key
+/// spilled here that cannot be read (`unreadable`) is
+/// [`LocalRearm::Unreadable`] under every residency, and otherwise the
+/// [`verdict::local_verdict`] of a miss decides between
+/// [`LocalRearm::Absent`] and [`LocalRearm::NotHeld`]. Pure; unit tested
+/// directly.
+pub(super) const fn rearm_without_base(residency: &Residency, unreadable: bool) -> LocalRearm {
+    if unreadable {
+        return LocalRearm::Unreadable;
+    }
+    match verdict::local_verdict(residency, false) {
+        LocalRead::Miss => LocalRearm::Absent,
+        _ => LocalRearm::NotHeld,
+    }
+}
 
 #[allow(
     clippy::unused_async,
@@ -32,9 +50,12 @@ where
     /// value. The write re-puts the value this shard holds, stamped as its
     /// successor: a write or remove stamped in a later millisecond than that
     /// value supersedes it. A spilled entry's value is read back from disk
-    /// first. Returns whether a live entry was here. A `Mode::Distributed`
-    /// shard answers `false` for a key in a part it does not hold warm, as
-    /// [`Shard::get`] misses there; `Cache::expire` asks the owners instead.
+    /// first, with one more look if the read fails. Returns whether a live
+    /// entry this shard can read was here: an unreadable one answers `false`.
+    /// A `Mode::Distributed` shard also answers `false` for a key in a part it
+    /// does not own or does not trust, even if it holds a copy. In these
+    /// cases, for a key a cold part does not hold and for an unreadable entry,
+    /// `Cache::expire` on a `Mode::Distributed` cache asks the other owners.
     /// Under a merging resolver the resolver sets the re-put record's
     /// expiry: the shipped `crdt` resolvers keep the later of the two
     /// deadlines, so `expire` extends a deadline and never shortens it.
@@ -99,7 +120,9 @@ where
     /// deadline at [`rearmed_version`], only while the entry is still at
     /// the version read. An entry that moves on in between has taken a
     /// write stamped after the read, which supersedes the re-arm anyway, so
-    /// that still counts as [`LocalRearm::Rearmed`].
+    /// that still counts as [`LocalRearm::Rearmed`]. A spilled entry whose
+    /// read fails is looked at once more, and the second look is judged by
+    /// [`verdict::after_unreadable`].
     pub(crate) async fn rearm_local(
         &self,
         key: &K,
@@ -119,25 +142,20 @@ where
         if !verdict::reads_local(&residency) {
             return Ok(LocalRearm::NotHeld);
         }
-        let resident = self
-            .engine
-            .record_for(key_bytes.as_ref(), self.now_ms())
-            .and_then(|rec| rec.value.map(|encoded| (rec.ver, encoded)));
-        let base = match resident {
-            Some((ver, encoded)) => {
-                let value: V = postcard::from_bytes(&encoded).map_err(CodecError::from)?;
-                Some((ver, value, encoded))
+        let mut read = self.look_for_rearm(key_bytes.as_ref(), hash).await?;
+        if matches!(read, CopyRead::Unreadable) {
+            let again = self.look_for_rearm(key_bytes.as_ref(), hash).await?;
+            read = verdict::after_unreadable(again, &self.local_record(key_bytes.as_ref()).1);
+        }
+        let (base_ver, value, encoded) = match read {
+            CopyRead::Value(found) => found,
+            CopyRead::Nothing => {
+                // The cold mark is read again after the read that found
+                // nothing: an entry can leave the part while it runs.
+                let since = verdict::cold_since(residency, ShardOps::is_cold_part(self, part));
+                return Ok(rearm_without_base(&since, false));
             }
-            None => self.read_spilled_for_rearm(key_bytes.as_ref(), hash).await,
-        };
-        let Some((base_ver, value, encoded)) = base else {
-            // The cold mark is read again after the read that found nothing:
-            // an entry can leave the part while it runs.
-            let since = verdict::cold_since(residency, ShardOps::is_cold_part(self, part));
-            return Ok(match verdict::local_verdict(&since, false) {
-                LocalRead::Miss => LocalRearm::Absent,
-                _ => LocalRearm::NotHeld,
-            });
+            CopyRead::Unreadable => return Ok(rearm_without_base(&residency, true)),
         };
         let expires_at_ms = self.deadline_for(base_ver.wall_ms, lifetime);
         let ver = rearmed_version(base_ver, expires_at_ms);
@@ -166,8 +184,34 @@ where
         Ok(LocalRearm::Rearmed)
     }
 
-    /// The key's spilled value, read back for a re-arm. Always `None`
-    /// without the `spill` feature.
+    /// The key's live value in RAM, with the version and bytes a re-arm
+    /// needs. `None` for a key with no resident live entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CacheError::Codec`] if the stored value fails to decode.
+    fn resident_for_rearm(&self, key_bytes: &[u8]) -> Result<Option<(Hlc, V, Bytes)>, CacheError> {
+        let Some((ver, encoded)) = self
+            .engine
+            .record_for(key_bytes, self.now_ms())
+            .and_then(|rec| rec.value.map(|encoded| (rec.ver, encoded)))
+        else {
+            return Ok(None);
+        };
+        let value: V = postcard::from_bytes(&encoded).map_err(CodecError::from)?;
+        Ok(Some((ver, value, encoded)))
+    }
+
+    /// One look at what a re-arm works from: the value in RAM, or the spilled
+    /// one read back off disk. Promotes nothing and counts no hit or miss. A
+    /// key that turns resident between the two is read from RAM on the next
+    /// of at most `SPILL_READ_ROUNDS` rounds, and one that stays out of reach
+    /// through all of them is [`CopyRead::Unreadable`], since it is present
+    /// in each.
+    ///
+    /// # Errors
+    ///
+    /// As [`Shard::resident_for_rearm`].
     #[cfg_attr(
         not(feature = "spill"),
         allow(
@@ -176,20 +220,39 @@ where
             reason = "the spill build reads the value off disk here"
         )
     )]
-    async fn read_spilled_for_rearm(&self, key_bytes: &[u8], hash: u64) -> Option<(Hlc, V, Bytes)> {
+    async fn look_for_rearm(
+        &self,
+        key_bytes: &[u8],
+        hash: u64,
+    ) -> Result<CopyRead<(Hlc, V, Bytes)>, CacheError> {
         #[cfg(feature = "spill")]
         {
-            self.read_spilled_by_bytes(key_bytes, hash).await
+            for _ in 0..SPILL_READ_ROUNDS {
+                if let Some(found) = self.resident_for_rearm(key_bytes)? {
+                    return Ok(CopyRead::Value(found));
+                }
+                match self.read_spilled_outcome(key_bytes, hash).await {
+                    SpilledRead::Read(ver, value, encoded) => {
+                        return Ok(CopyRead::Value((ver, value, encoded)));
+                    }
+                    SpilledRead::Resident => {}
+                    SpilledRead::Absent => return Ok(CopyRead::Nothing),
+                    SpilledRead::Unreadable => return Ok(CopyRead::Unreadable),
+                }
+            }
+            Ok(CopyRead::Unreadable)
         }
         #[cfg(not(feature = "spill"))]
         {
-            let _ = (key_bytes, hash);
-            None
+            let _ = hash;
+            Ok(self
+                .resident_for_rearm(key_bytes)?
+                .map_or(CopyRead::Nothing, CopyRead::Value))
         }
     }
 
     /// Re-arms `key` from `base`, a record an owner answered with, when
-    /// this shard holds no warm copy of its own: the same write
+    /// this shard holds no copy it can answer from: the same write
     /// [`Shard::rearm_local`] makes, applied here if this shard owns the
     /// key's part and forwarded to the owners otherwise. Returns `false`
     /// for a tombstone or an expired record, which has nothing to re-arm.

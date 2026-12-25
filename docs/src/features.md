@@ -69,23 +69,24 @@ the refusal follows the policy above, never a stalled writer. A budget of
 take because the tier closed or its flusher stopped counts as no eviction
 progress: the victim stays resident and the pass ends.
 
-A read that finds a spilled record unreadable drops the entry: its bytes
-fail their checksum, lie past the end of a region file cut short, or no
-longer decode as the cache's value type, as after a value type change across
-a warm reopen. A `get` drops it, and so do the reads a `fetch` or
-`fetch_many` makes of this node's copy, anti-entropy, state transfer and a
-fetch answer. The node stops counting and advertising the key. A conflict
-resolution whose resolver reads values drops it too, and the incoming write
-meets no stored side; an entry that has expired or gone idle keeps its version
-instead, as a readable one does. A read that fails with any other I/O error
-keeps the entry, and the next read tries again.
+A read that finds a spilled record unreadable drops the entry: its bytes fail
+their checksum, lie past the end of a region file cut short, or no longer
+decode as the cache's value type, as after a value type change across a warm
+reopen. A `get` drops it, and so do the reads a `fetch`, `fetch_many`,
+`expire`, `touch` or `persist` makes of this node's copy, anti-entropy, state
+transfer and a fetch answer. The node stops counting and advertising the key.
+A conflict resolution whose resolver reads values drops it too, and the
+incoming write meets no stored side; an entry that has expired or gone idle
+keeps its version instead, as a readable one does. A read that fails with any
+other I/O error keeps the entry, and the next read tries again.
 
 What the node answers for a dropped key depends on the mode:
 
 - `Distributed`: the key's part counts as cold until the node pulls it from a
-  co-owner, so `fetch` and `fetch_many` ask the other owners and the node
-  declines a peer's miss. A part with no other owner serves again as
-  [Guarantees](guarantees.md#reads-while-ownership-moves) describes.
+  co-owner, so `fetch`, `fetch_many`, `expire`, `touch` and `persist` ask the
+  other owners and the node declines a peer's miss. A part with no other owner
+  serves again as [Guarantees](guarantees.md#reads-while-ownership-moves)
+  describes.
 - `Replicated`: a miss until anti-entropy supplies the key, since a read asks
   no other node.
 - `Local` and `Invalidation`: a plain miss.
@@ -98,13 +99,15 @@ through its pull of the part.
 read as a miss. `get_or_load` on an owner of the key takes it as a miss as
 well, so the loader runs. A `fetch` or `fetch_many` on a `Distributed` node
 never answers from such an entry: it looks once more and then asks the key's
-other owners, and returns
-`CacheError::FetchUnavailable` when none of them can answer. A peer's fetch of
-an entry kept after an I/O error is declined every time, and one that finds
-the damage is declined, so the peer asks the next owner.
-`sundog_spill_reads_total` counts a damaged or undecodable record as
-`corrupt` and any other failed read as `io_error`, a conflict resolution's
-reads aside, and the first drop in a cache logs a warning.
+other owners, and returns `CacheError::FetchUnavailable` when none of them can
+answer. `expire`, `touch` and `persist` on a `Distributed` cache do the same,
+and re-arm the record an owner answers with. `Shard`'s three methods, and all
+three on a cache that is not `Distributed`, return `false` for such an entry.
+A peer's fetch of an entry kept after an I/O error is declined every time, and
+one that finds the damage is declined, so the peer asks the next owner.
+`sundog_spill_reads_total` counts a damaged or undecodable record as `corrupt`
+and any other failed read as `io_error`, a conflict resolution's reads aside,
+and the first drop in a cache logs a warning.
 
 ### Warm reopen
 

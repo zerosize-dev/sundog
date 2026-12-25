@@ -684,3 +684,35 @@ fn without_repair_sets_the_interval_budget_and_tombstone_ttl_and_nothing_else() 
     };
     assert_eq!(without_repair(given), expected);
 }
+
+#[test]
+fn rearm_next_asks_the_owners_only_for_a_copy_it_cannot_answer_from() {
+    let rows = [
+        (LocalRearm::Rearmed, ControlFlow::Break(true)),
+        (LocalRearm::Absent, ControlFlow::Break(false)),
+        (
+            LocalRearm::NotHeld,
+            ControlFlow::Continue(LocalCopy::Consult),
+        ),
+        (
+            LocalRearm::Unreadable,
+            ControlFlow::Continue(LocalCopy::Skip),
+        ),
+    ];
+    for (found, next) in rows {
+        assert_eq!(rearm_next(found), next, "{found:?}");
+    }
+}
+
+#[test]
+fn rearm_after_local_asks_the_other_owners_only_for_a_copy_it_cannot_read() {
+    let rows = [
+        (LocalRearm::Rearmed, ControlFlow::Break(true)),
+        (LocalRearm::Absent, ControlFlow::Break(false)),
+        (LocalRearm::NotHeld, ControlFlow::Break(false)),
+        (LocalRearm::Unreadable, ControlFlow::Continue(())),
+    ];
+    for (found, next) in rows {
+        assert_eq!(rearm_after_local(found), next, "{found:?}");
+    }
+}

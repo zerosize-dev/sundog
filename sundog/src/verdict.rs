@@ -9,7 +9,9 @@
 //! through [`copy_answers`], which is [`local_verdict`] with the one more
 //! outcome a read of a value has: an entry that cannot be read. A read that
 //! finds nothing is judged by the part's cold mark on both sides of it,
-//! through [`cold_since`].
+//! through [`cold_since`]. The read that follows one that finds an entry
+//! unreadable, a fetch's or `Shard::rearm_local`'s, is judged through
+//! [`after_unreadable`].
 
 use crate::explain::{
     LocalRead, LocalRecord, OwnerProbe, ProbeAnswer, ReadSource, Reads, Residency, ServeVerdict,
@@ -52,7 +54,7 @@ pub(crate) const fn cold_since(before: Residency, marked_after: bool) -> Residen
     }
 }
 
-/// What a fetch's read of this node's copy of a key found.
+/// What a fetch's or a re-arm's read of this node's copy of a key found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CopyRead<V> {
     /// A live value.

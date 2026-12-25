@@ -1,6 +1,7 @@
 //! Per-entry TTLs, `expire`, `touch`, `persist` and the local rearm rule.
 
 use super::*;
+use crate::store::shard_rearm::rearm_without_base;
 
 #[tokio::test]
 async fn absolute_ttl_on_the_wire_expires_a_shard_configured_with_no_ttl_of_its_own() {
@@ -330,6 +331,42 @@ async fn a_rearm_never_outvotes_a_remove_stamped_after_the_value_it_read() {
         Some(Ttl::Remaining(Duration::from_secs(60))),
         "a replica still holding the value takes the new lifetime"
     );
+}
+
+/// Every combination of residency marks, with and without an unreadable
+/// entry: an unreadable one is reported as such whatever the marks say, and
+/// otherwise only an owned, trusted, warm part calls the key absent.
+#[test]
+fn rearm_without_base_reports_an_unreadable_entry_before_the_miss_verdict() {
+    let mut seen = HashSet::new();
+    for bits in 0u8..32 {
+        for releasing_for in [None, Some(Duration::from_millis(5))] {
+            let residency = Residency {
+                owns: bits & 1 != 0,
+                releasing_for,
+                cold_marked: bits & 2 != 0,
+                unsettled: bits & 4 != 0,
+                unverified: bits & 8 != 0,
+                stale: bits & 16 != 0,
+            };
+            let warm_and_trusted = residency.owns
+                && !residency.cold_marked
+                && !residency.unsettled
+                && !residency.unverified
+                && !residency.stale;
+            for unreadable in [false, true] {
+                let expected = match (unreadable, warm_and_trusted) {
+                    (true, _) => LocalRearm::Unreadable,
+                    (false, true) => LocalRearm::Absent,
+                    (false, false) => LocalRearm::NotHeld,
+                };
+                let found = rearm_without_base(&residency, unreadable);
+                assert_eq!(found, expected, "{residency:?} unreadable={unreadable}");
+                seen.insert(format!("{found:?}"));
+            }
+        }
+    }
+    assert_eq!(seen.len(), 3, "every outcome occurs: {seen:?}");
 }
 
 /// `rearm_local` over every residency state a read tells apart: the

@@ -255,10 +255,14 @@ pub enum CacheError {
         /// The cache's name.
         cache: SmolStr,
     },
-    /// A `Cache::fetch` on a [`crate::store::Mode::Distributed`] cache found
-    /// no reachable owner of the key's bucket within
-    /// [`crate::config::ClusterConfig::fetch_timeout`], across every
-    /// candidate. Distinct from a genuine miss, which returns `Ok(None)`.
+    /// A `Cache::fetch`, `fetch_many`, `expire`, `touch` or `persist` on a
+    /// [`crate::store::Mode::Distributed`] cache needs another owner's copy
+    /// of a key and no owner answers: every candidate is unreachable,
+    /// declines, gives no answer within
+    /// [`crate::config::ClusterConfig::fetch_timeout`] or stays on a
+    /// different ownership view for that long, or, for `fetch_many`, the key
+    /// does not fit a request frame. Distinct from a genuine miss, which
+    /// `fetch` returns as `Ok(None)`.
     #[error("cache {cache:?} found no reachable owner for the requested key")]
     FetchUnavailable {
         /// The cache's name.

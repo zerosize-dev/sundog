@@ -11,7 +11,7 @@ use super::fetch_many_driver::{
 use super::*;
 
 /// A fresh spill directory.
-fn spill_dir(label: &str) -> PathBuf {
+pub(super) fn spill_dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "sundog-cache-fetch-unreadable-{label}-{}-{}",
         std::process::id(),
@@ -21,13 +21,13 @@ fn spill_dir(label: &str) -> PathBuf {
     dir
 }
 
-fn value_of(key: u32) -> String {
+pub(super) fn value_of(key: u32) -> String {
     format!("the value written for key {key}.")
 }
 
 /// Flips one byte of `value`'s encoding in the only file under `dir` that
 /// holds it, so its record fails its checksum.
-fn corrupt_on_disk(dir: &Path, value: &str) {
+pub(super) fn corrupt_on_disk(dir: &Path, value: &str) {
     let needle = value.as_bytes();
     let mut flipped = 0;
     let mut stack = vec![dir.to_path_buf()];
@@ -51,7 +51,7 @@ fn corrupt_on_disk(dir: &Path, value: &str) {
 
 /// A `Mode::Distributed` shard of `node`'s named `name`, holding one entry in
 /// RAM and spilling the rest under `dir`.
-fn spilling_shard(name: &str, node: NodeId, dir: &Path) -> Shard<u32, String> {
+pub(super) fn spilling_shard(name: &str, node: NodeId, dir: &Path) -> Shard<u32, String> {
     Shard::<u32, String>::new(SmolStr::new(name), Mode::distributed(), node, 1, None, None)
         .with_spill(&SpillConfig::new(dir, 1 << 20).region_bytes(4096))
         .expect("tier opens")
@@ -63,7 +63,11 @@ const SPILL_WAIT: Duration = Duration::from_secs(10);
 
 /// Stores `keys` in `cache`'s shard as records of `node`, and leaves exactly
 /// one of them resident. Returns the spilled ones, ascending.
-async fn hold_spilled(cache: &Cache<u32, String>, node: NodeId, keys: &[u32]) -> Vec<u32> {
+pub(super) async fn hold_spilled(
+    cache: &Cache<u32, String>,
+    node: NodeId,
+    keys: &[u32],
+) -> Vec<u32> {
     let records = keys
         .iter()
         .map(|&key| test_record(key, &value_of(key), node))
@@ -74,7 +78,7 @@ async fn hold_spilled(cache: &Cache<u32, String>, node: NodeId, keys: &[u32]) ->
 
 /// Waits until `cache`'s shard has no eviction hand-off in flight and all
 /// of `keys` but one spilled. Returns the spilled keys, ascending.
-async fn leave_one_resident(cache: &Cache<u32, String>, keys: &[u32]) -> Vec<u32> {
+pub(super) async fn leave_one_resident(cache: &Cache<u32, String>, keys: &[u32]) -> Vec<u32> {
     let spilled = || -> Vec<u32> {
         keys.iter()
             .copied()
@@ -92,7 +96,7 @@ async fn leave_one_resident(cache: &Cache<u32, String>, keys: &[u32]) -> Vec<u32
 }
 
 /// The first `n` keys whose part this node owns with `other` under `view`.
-fn keys_shared_with(view: &OwnershipView, other: NodeId, n: usize) -> Vec<u32> {
+pub(super) fn keys_shared_with(view: &OwnershipView, other: NodeId, n: usize) -> Vec<u32> {
     (0..2_000_000u32)
         .filter(|&key| view.owns(part_of(key)) && view.owners_of(part_of(key)).contains(&other))
         .take(n)
@@ -101,7 +105,7 @@ fn keys_shared_with(view: &OwnershipView, other: NodeId, n: usize) -> Vec<u32> {
 
 /// A rig whose cache holds `count` keys, all of them owned by this node and
 /// `0xb`, and all but one spilled. The clock is paused once they are.
-async fn spilling_rig(
+pub(super) async fn spilling_rig(
     label: &str,
     count: usize,
     others: &[u64],
@@ -316,6 +320,7 @@ async fn a_fetch_does_not_answer_from_a_damaged_entry_it_dropped_when_the_view_m
             &encode_key(&key).expect("u32 encodes"),
             old,
             &tracing::Span::none(),
+            LocalCopy::Consult,
             &mut attempts,
         )
         .await;
@@ -507,11 +512,14 @@ async fn a_fetch_does_not_miss_in_a_part_that_turns_cold_while_it_reads() {
         let held = rig.cache.shard.debug_hold_spill_reads().await;
         let key_bytes = encode_key(&key).expect("u32 encodes");
         let span = tracing::Span::none();
-        let mut read =
-            std::pin::pin!(
-                rig.cache
-                    .owner_answer(&key, &key_bytes, view, &span, &mut attempts)
-            );
+        let mut read = std::pin::pin!(rig.cache.owner_answer(
+            &key,
+            &key_bytes,
+            view,
+            &span,
+            LocalCopy::Consult,
+            &mut attempts,
+        ));
         assert!(
             futures::poll!(read.as_mut()).is_pending(),
             "the disk read waits for a permit"
@@ -534,16 +542,16 @@ async fn a_fetch_does_not_miss_in_a_part_that_turns_cold_while_it_reads() {
 /// Two nodes of one cluster under `config`, both warm and owning every part
 /// of their `Mode::Distributed` cache. `a` holds keys 1 and 2 with one of
 /// them spilled under `dir`, and `b` holds both in RAM.
-struct Pair {
-    a: Cluster,
-    b: Cluster,
-    cache_a: Cache<u32, String>,
-    cache_b: Cache<u32, String>,
-    dir: PathBuf,
+pub(super) struct Pair {
+    pub(super) a: Cluster,
+    pub(super) b: Cluster,
+    pub(super) cache_a: Cache<u32, String>,
+    pub(super) cache_b: Cache<u32, String>,
+    pub(super) dir: PathBuf,
 }
 
 impl Pair {
-    async fn start(name: &'static str, config: ClusterConfig) -> Self {
+    pub(super) async fn start(name: &'static str, config: ClusterConfig) -> Self {
         let dir = spill_dir(name);
         let a = Cluster::builder(name)
             .seeds(std::iter::empty())
@@ -612,7 +620,7 @@ impl Pair {
         key
     }
 
-    async fn down(self) {
+    pub(super) async fn down(self) {
         self.cache_b.close().await;
         self.cache_a.close().await;
         self.b.shutdown().await;

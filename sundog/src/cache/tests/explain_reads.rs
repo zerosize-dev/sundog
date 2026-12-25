@@ -471,6 +471,7 @@ async fn the_owner_loop_reads_locally_by_the_read_rule_over_every_residency_stat
                 &built.key_bytes,
                 Arc::clone(&built.view),
                 &tracing::Span::none(),
+                LocalCopy::Consult,
                 &mut attempts,
             )
             .await;

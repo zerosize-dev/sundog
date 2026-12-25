@@ -30,6 +30,15 @@ pub(super) enum OwnerAnswer<V> {
     Remote(Option<WireRecord>),
 }
 
+/// Whether an owner ask reads this node's copy of the key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LocalCopy {
+    /// The copy answers when [`verdict::copy_answers`] says it does.
+    Consult,
+    /// Only another owner's copy answers.
+    Skip,
+}
+
 /// `part`'s owners under `view` other than `self_node`: the candidates a
 /// [`Cache::fetch`] asks, in rendezvous order.
 pub(super) fn other_owners(view: &OwnershipView, part: PartId, self_node: NodeId) -> Vec<NodeId> {
@@ -168,7 +177,14 @@ where
         let key_bytes = encode_key(key)?;
         let mut attempts = 0u32;
         let answer = self
-            .owner_answer(key, &key_bytes, view, span, &mut attempts)
+            .owner_answer(
+                key,
+                &key_bytes,
+                view,
+                span,
+                LocalCopy::Consult,
+                &mut attempts,
+            )
             .await;
         let (outcome, fetched) = match answer {
             Ok(OwnerAnswer::Local(value)) => ("local", Ok(value)),
@@ -204,6 +220,10 @@ where
     /// request in `attempts` and records it, and the owner asked, on
     /// `span`.
     ///
+    /// [`LocalCopy::Skip`] is for a caller that has already found this
+    /// node's copy unreadable: it reads no local copy, counts no hit or
+    /// miss, and never answers [`OwnerAnswer::Local`].
+    ///
     /// # Errors
     ///
     /// Returns [`CacheError::FetchUnavailable`] when no owner answers.
@@ -213,6 +233,7 @@ where
         key_bytes: &bytes::Bytes,
         view: Arc<OwnershipView>,
         span: &tracing::Span,
+        local: LocalCopy,
         attempts: &mut u32,
     ) -> Result<OwnerAnswer<V>, CacheError> {
         let part = PartId::of_key(key_bytes);
@@ -220,9 +241,10 @@ where
         // Set by a read of this node's copy that cannot read the key, and
         // kept for this fetch's later reads of it.
         let mut unreadable = false;
-        if let Some(value) = self
-            .local_answer(key, key_bytes, &view, part, &mut unreadable)
-            .await
+        if local == LocalCopy::Consult
+            && let Some(value) = self
+                .local_answer(key, key_bytes, &view, part, &mut unreadable)
+                .await
         {
             span.record("owner", tracing::field::display(self_node));
             return Ok(OwnerAnswer::Local(value));
@@ -261,9 +283,10 @@ where
                         && fresh.view_hash() != view.view_hash()
                     {
                         view = fresh;
-                        if let Some(value) = self
-                            .local_answer(key, key_bytes, &view, part, &mut unreadable)
-                            .await
+                        if local == LocalCopy::Consult
+                            && let Some(value) = self
+                                .local_answer(key, key_bytes, &view, part, &mut unreadable)
+                                .await
                         {
                             span.record("owner", tracing::field::display(self_node));
                             return Ok(OwnerAnswer::Local(value));

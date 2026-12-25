@@ -27,6 +27,7 @@ mod tasks;
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::marker::PhantomData;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -52,7 +53,7 @@ use crate::store::{
 };
 use crate::verdict;
 
-use fetch::{OwnerAnswer, other_owners};
+use fetch::{LocalCopy, OwnerAnswer, other_owners};
 use load::routes_loads;
 #[cfg(feature = "spill")]
 use open::attach_spill_and_record_warm;
@@ -1351,18 +1352,27 @@ where
     /// value, replicating like [`Cache::insert_with_ttl`]. Returns whether
     /// the key was live.
     ///
-    /// The write re-puts the value this node reads, stamped as that value's
-    /// successor. A write or remove stamped after the value supersedes it,
-    /// so `expire` never brings back a key removed, or a value replaced, in
-    /// a later millisecond on any node. In `Mode::Distributed`, a node that
-    /// does not own the key's part warm asks an owner for the record, as
-    /// [`Cache::fetch`] does, and forwards the write to the owners. Under a
+    /// The write re-puts the value this node reads, or an owner answers with,
+    /// stamped as that value's successor. A write or remove stamped after the
+    /// value supersedes it, so `expire` never brings back a key removed, or a
+    /// value replaced, in a later millisecond on any node. A value whose only
+    /// copy is a damaged spilled record is lost, and a new lifetime then takes
+    /// the older value an owner holds. In `Mode::Distributed`, a node that does
+    /// not own or trust the key's part, does not hold the key in a part it owns
+    /// cold, or cannot read the copy it spilled to disk, asks the other owners
+    /// for the record, as [`Cache::fetch`] does, and writes it to the owners.
+    /// An entry kept here after an I/O error supersedes a re-arm made from an
+    /// older record, as any later write does: the call returns `true` and the
+    /// entry is as it was. Other modes have no owner to ask and return `false`
+    /// for an entry spilled here that cannot be read. Under a
     /// merging [`CacheBuilder::resolver`], the resolver sets the merged
     /// record's expiry: the `crate::crdt` resolvers keep the later of the two
     /// deadlines, an unset side deferring to the other, so `expire` extends a
     /// deadline and never shortens it, [`Cache::touch`] moves it to the
     /// default TTL from now when that is later, and [`Cache::persist`] leaves
-    /// it.
+    /// it. An entry this node cannot read is not merged with the re-armed
+    /// record, so this node takes the re-arm's deadline, a shorter or an unset
+    /// one included, until it merges another owner's copy of the key.
     ///
     /// # Errors
     ///
@@ -1404,28 +1414,35 @@ where
     }
 
     /// [`Cache::expire`]'s body for any `lifetime`: this node's own copy
-    /// when it holds the key's part warm, an owner's record otherwise.
+    /// when it can answer for the key, an owner's record otherwise, by
+    /// [`rearm_next`] and, after an ask this node's copy answered, by
+    /// [`rearm_after_local`]. The owners are asked at most twice.
     async fn rearm(&self, key: &K, lifetime: Lifetime) -> Result<bool, CacheError> {
-        match self.shard.rearm_local(key, lifetime).await? {
-            LocalRearm::Rearmed => return Ok(true),
-            LocalRearm::Absent => return Ok(false),
-            LocalRearm::NotHeld => {}
-        }
-        let Some(view) = self.shard.ownership_view() else {
-            return Ok(false);
+        let mut local = match rearm_next(self.shard.rearm_local(key, lifetime).await?) {
+            ControlFlow::Break(done) => return Ok(done),
+            ControlFlow::Continue(local) => local,
         };
         let key_bytes = encode_key(key)?;
-        let answer = self
-            .owner_answer(key, &key_bytes, view, &tracing::Span::none(), &mut 0)
-            .await?;
-        match answer {
-            // The view moved to one that owns the part warm meanwhile.
-            OwnerAnswer::Local(_) => {
-                Ok(self.shard.rearm_local(key, lifetime).await? == LocalRearm::Rearmed)
-            }
-            OwnerAnswer::Remote(None) => Ok(false),
-            OwnerAnswer::Remote(Some(base)) => {
-                self.shard.forward_rearm(key.clone(), base, lifetime).await
+        loop {
+            let Some(view) = self.shard.ownership_view() else {
+                return Ok(false);
+            };
+            let answer = self
+                .owner_answer(key, &key_bytes, view, &tracing::Span::none(), local, &mut 0)
+                .await?;
+            match answer {
+                // This node's copy answers under a view that moved meanwhile.
+                OwnerAnswer::Local(_) => {
+                    match rearm_after_local(self.shard.rearm_local(key, lifetime).await?) {
+                        ControlFlow::Break(done) => return Ok(done),
+                        // This copy cannot be read: only another owner's answers.
+                        ControlFlow::Continue(()) => local = LocalCopy::Skip,
+                    }
+                }
+                OwnerAnswer::Remote(None) => return Ok(false),
+                OwnerAnswer::Remote(Some(base)) => {
+                    return self.shard.forward_rearm(key.clone(), base, lifetime).await;
+                }
             }
         }
     }
@@ -1533,6 +1550,32 @@ where
     /// still has its spill tier closed by `Cluster::shutdown`.
     pub async fn close(self) {
         tear_down(&self.cluster, &self.shard, &self.cancel, &self.tasks).await;
+    }
+}
+
+/// Where a re-arm goes after this node's own copy came to `found`:
+/// `Break` with the call's answer, or `Continue` to the key's owners,
+/// reading this node's copy under `Consult` only. Pure; unit tested
+/// directly.
+fn rearm_next(found: LocalRearm) -> ControlFlow<bool, LocalCopy> {
+    match found {
+        LocalRearm::Rearmed => ControlFlow::Break(true),
+        LocalRearm::Absent => ControlFlow::Break(false),
+        LocalRearm::NotHeld => ControlFlow::Continue(LocalCopy::Consult),
+        LocalRearm::Unreadable => ControlFlow::Continue(LocalCopy::Skip),
+    }
+}
+
+/// Where a re-arm goes after an owner ask that this node's own copy
+/// answered, once the re-arm of that copy came to `found`: `Break` with the
+/// call's answer, `false` for a copy that answers no more by then, or
+/// `Continue` to the key's other owners for a copy that cannot be read.
+/// Pure; unit tested directly.
+fn rearm_after_local(found: LocalRearm) -> ControlFlow<bool> {
+    match found {
+        LocalRearm::Rearmed => ControlFlow::Break(true),
+        LocalRearm::Absent | LocalRearm::NotHeld => ControlFlow::Break(false),
+        LocalRearm::Unreadable => ControlFlow::Continue(()),
     }
 }
 

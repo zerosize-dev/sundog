@@ -242,6 +242,9 @@ pub(crate) enum LocalRearm {
     /// owns it but has not yet pulled or verified it: only an owner's
     /// copy answers.
     NotHeld,
+    /// A live entry is spilled here and its value cannot be read: only
+    /// another owner's copy answers.
+    Unreadable,
 }
 
 /// One key's in-flight [`Shard::merge`] fold: accumulated in memory, across

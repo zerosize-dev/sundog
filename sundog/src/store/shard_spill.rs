@@ -401,7 +401,7 @@ where
         }
     }
 
-    /// Promotes a value [`Shard::read_spilled_by_bytes`] read back to
+    /// Promotes a value [`Shard::read_spilled_outcome`] read back to
     /// residency, counting `sundog_spill_promotions_total{cache}` iff the
     /// entry flips.
     #[cfg(feature = "spill")]
@@ -416,32 +416,18 @@ where
     }
 
     /// Reads the key's currently spilled value off disk, without promoting
-    /// it: the version it was spilled at, the value, and its encoded bytes.
-    /// `None` for a key not spilled here, and for a read that fails or finds
-    /// the record rotated out, each counted in the spill read metrics. A
-    /// record that fails its checksum, lies past the end of its region file
-    /// or no longer decodes as `V` also drops the entry, so the node stops
-    /// counting and advertising a key it cannot serve; any other I/O error
-    /// keeps it for the next read to try again.
-    #[cfg(feature = "spill")]
-    pub(super) async fn read_spilled_by_bytes(
-        &self,
-        key_bytes: &[u8],
-        hash: u64,
-    ) -> Option<(Hlc, V, Bytes)> {
-        match self.read_spilled_outcome(key_bytes, hash).await {
-            SpilledRead::Read(ver, value, encoded) => Some((ver, value, encoded)),
-            SpilledRead::Resident | SpilledRead::Absent | SpilledRead::Unreadable => None,
-        }
-    }
-
-    /// [`Shard::read_spilled_by_bytes`] naming why a key was not read:
-    /// [`SpilledRead::Resident`] when the key is now in RAM, so the caller
-    /// reads RAM, [`SpilledRead::Unreadable`] for a live spilled entry whose
-    /// read yields no value, and [`SpilledRead::Absent`] otherwise. A read
-    /// that finds its record rotated out looks the key up again, for at most
-    /// [`SPILL_READ_ROUNDS`] rounds, since a rotated record's entry is gone,
-    /// resident or spilled somewhere else by then.
+    /// it: [`SpilledRead::Read`] with the version it was spilled at, the value
+    /// and its encoded bytes, [`SpilledRead::Resident`] when the key is in
+    /// RAM, so the caller reads RAM, [`SpilledRead::Unreadable`] for a live
+    /// spilled entry whose read yields no value, and [`SpilledRead::Absent`]
+    /// otherwise. A read that fails or finds the record rotated out is counted
+    /// in the spill read metrics. A record that fails its checksum, lies past
+    /// the end of its region file or no longer decodes as `V` also drops the
+    /// entry, so the node stops counting and advertising a key it cannot
+    /// serve; any other I/O error keeps it for the next read to try again. A
+    /// read that finds its record rotated out looks the key up again, for at
+    /// most [`SPILL_READ_ROUNDS`] rounds, since a rotated record's entry is
+    /// gone, resident or spilled somewhere else by then.
     #[cfg(feature = "spill")]
     pub(super) async fn read_spilled_outcome(&self, key_bytes: &[u8], hash: u64) -> SpilledRead<V> {
         let (Some(spill_read), Some(tier)) = (self.spill_read.get(), self.engine.spill()) else {

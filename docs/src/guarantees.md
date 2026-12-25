@@ -305,15 +305,17 @@ accepts a copy past its expiry from a peer. `CacheBuilder::ttl` sets a
 cache's default lifetime, and `insert_with_ttl` and `insert_many_with_ttl`
 set one entry's or one batch's. Reads never extend or accept a TTL.
 
-`expire`, `touch` and `persist` give a live entry a new lifetime and keep
-its value: a given duration, the cache's default again, or none. Each
-writes back the value this node reads, stamped as that value's successor,
-so a write or remove stamped in a later millisecond on any node supersedes
-it. A new lifetime never brings back a removed key or an overwritten value;
-only a write made in the same millisecond as the value, which counts as
-concurrent with it, can lose to one. A `Distributed` node that does not
-hold the key asks an owner for it, as `fetch` does. `ttl_of` reads the
-lifetime left on this node's copy.
+`expire`, `touch` and `persist` give a live entry a new lifetime and keep its
+value: a given duration, the cache's default again, or none. Each writes back
+the value this node reads, or an owner answers with, stamped as that value's
+successor, so a write or remove stamped in a later millisecond on any node
+supersedes it. A new lifetime never brings back a removed key or an
+overwritten value; only a write made in the same millisecond as the value,
+which counts as concurrent with it, can lose to one. A value whose only copy
+is a damaged spilled record is lost, and a new lifetime then takes the older
+value an owner holds. A `Distributed` node that does not hold the key, or
+cannot read the copy it spilled to disk, asks an owner for it, as `fetch`
+does. `ttl_of` reads the lifetime left on this node's copy.
 
 A write that has already expired when it is sent, a zero TTL included,
 reaches every peer as an already-expired record, so the peers drop the value
@@ -470,18 +472,20 @@ others. `get_many` is `get` for many keys and, on one node, is no snapshot
 either.
 
 An entry spilled to a node's disk that the node cannot read never answers a
-fetch. `fetch` and `fetch_many` on that node ask the key's other owners, as
-for a cold part, and end in `CacheError::FetchUnavailable` when none of them
-can answer; the node declines a peer's fetch of it. `get` and `get_many` ask
-no other node and have no error to return, so such a key is a miss to them
-until this node holds a copy it can read. A damaged record is dropped by the
-read that finds it, and the node counts the key's part as cold until it pulls
-the part from a co-owner, which it attempts every anti-entropy interval:
-meanwhile its `fetch` asks the other owners and it declines a peer's miss. A
-warm-up that gives up on missed pulls (below) does not serve such a part. A
-part with no other owner serves again within an anti-entropy interval, or,
-where the failure detector dropped a member that would co-own it, once that
-member has been gone for `state_transfer_budget`.
+fetch or a re-arm. `fetch`, `fetch_many`, `expire`, `touch` and `persist` on
+that node ask the key's other owners, as for a cold part, and end in
+`CacheError::FetchUnavailable` when none of them can answer; the node
+declines a peer's fetch of it. `get` and `get_many` ask no other node and
+have no error to return, so such a key is a miss to them until this node
+holds a copy it can read. A damaged record is dropped by the read that finds
+it, and the node counts the key's part as cold until it pulls the part from a
+co-owner, which it attempts every anti-entropy interval: meanwhile its
+`fetch`, `fetch_many`, `expire`, `touch` and `persist` ask the other owners
+and it declines a peer's miss. A warm-up that gives up on missed pulls
+(below) does not serve such a part. A part with no other owner serves again
+within an anti-entropy interval, or, where the failure detector dropped a
+member that would co-own it, once that member has been gone for
+`state_transfer_budget`.
 
 A node donating a part to another node's pull reports the part done only when
 the part is not cold at the report and dropped no damaged record while the

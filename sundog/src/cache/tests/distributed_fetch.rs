@@ -636,6 +636,7 @@ async fn owner_answer_decides_locally_under_a_view_that_moved_during_the_fetch()
                     &encode_key(&key).expect("u32 encodes"),
                     old,
                     &tracing::Span::none(),
+                    LocalCopy::Consult,
                     &mut attempts,
                 )
                 .await;

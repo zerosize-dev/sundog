@@ -26,10 +26,11 @@ async fn with_one_spilled(shard: Shard<u32, String>) -> (Shard<u32, String>, u32
     shard.insert(2, "two".to_string()).await.expect("insert 2");
     assert!(
         poll_until(POLL_TIMEOUT, || {
-            shard
-                .engine
-                .spill()
-                .is_some_and(|tier| tier.bytes_used() > 0)
+            shard.engine.debug_pending_spill_weight() == 0
+                && shard
+                    .engine
+                    .spill()
+                    .is_some_and(|tier| tier.bytes_used() > 0)
         })
         .await,
         "one key spills"
@@ -984,6 +985,7 @@ async fn a_rearm_in_a_part_that_turns_cold_while_it_reads_is_not_held_here() {
         futures::poll!(rearm.as_mut()).is_pending(),
         "the disk read waits for a permit"
     );
+    shard.remove(&key).await.expect("remove");
     residency.mark_cold(&[PartId::of_key(&key_bytes(&key))]);
     drop(held);
 
@@ -1013,17 +1015,20 @@ async fn a_get_that_drops_a_damaged_record_leaves_the_part_cold() {
 }
 
 #[tokio::test]
-async fn a_rearm_that_drops_a_damaged_record_is_not_held_here() {
+async fn a_rearm_that_drops_a_damaged_record_reports_it_unreadable_then_not_held() {
     let rig = distributed_with_one_spilled("damaged-rearm").await;
     corrupt_on_disk(&rig.dir, &rig.value);
 
-    for call in ["the finding call", "a later call"] {
+    for (call, expected) in [
+        ("the finding call", LocalRearm::Unreadable),
+        ("a later call", LocalRearm::NotHeld),
+    ] {
         assert_eq!(
             rig.shard
                 .rearm_local(&rig.key, Lifetime::Unbounded)
                 .await
                 .expect("rearm"),
-            LocalRearm::NotHeld,
+            expected,
             "{call}"
         );
         rig.assert_damaged();
@@ -1122,5 +1127,332 @@ async fn a_rebuilt_engine_still_marks_a_damaged_drop() {
     assert_eq!(shard.get(&key).await, None);
     assert!(shard.is_cold_part(part));
     assert!(residency.damaged_parts().contains(part));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The three `Shard` re-arm methods on `key`, each as whether it found a
+/// live entry it can read.
+async fn every_rearm(shard: &Shard<u32, String>, key: u32) -> [bool; 3] {
+    [
+        shard
+            .expire(&key, Duration::from_secs(60))
+            .await
+            .expect("expire"),
+        shard.touch(&key).await.expect("touch"),
+        shard.persist(&key).await.expect("persist"),
+    ]
+}
+
+#[tokio::test]
+async fn a_rearm_of_a_spilled_entry_behind_an_io_error_is_unreadable_and_writes_nothing() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let (shard, key, value, dir) = replicated_with_one_spilled("rearm-io-error").await;
+    let queue = shard.fan_out_queue();
+    let _ = queue.drain();
+    let ver = spilled_ver(&shard, key);
+    let tier = Arc::clone(shard.engine.spill().expect("a tier"));
+    tier.fail_reads(true);
+    let _ = snapshotter.snapshot();
+
+    assert_eq!(
+        shard
+            .rearm_local(&key, Lifetime::Unbounded)
+            .await
+            .expect("rearm"),
+        LocalRearm::Unreadable
+    );
+    assert_eq!(reads(&snapshotter), counts(&[("io_error", 2)]), "two looks");
+    assert_eq!(hits_and_misses(&snapshotter), (0, 0));
+    assert_eq!(every_rearm(&shard, key).await, [false; 3]);
+    assert_eq!(spilled_ver(&shard, key), ver, "the entry is as it was");
+    assert_eq!(queue.len(), 0, "nothing fans out");
+    assert_eq!(shard.ttl_of(&key), Some(Ttl::Never));
+
+    tier.fail_reads(false);
+    assert_eq!(shard.get(&key).await, Some(value));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_rearm_takes_a_second_look_at_a_spilled_entry() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let lifetimes = [
+        Lifetime::For(Duration::from_secs(60)),
+        Lifetime::Default,
+        Lifetime::Unbounded,
+    ];
+    for (method, lifetime) in lifetimes.into_iter().enumerate() {
+        let (shard, key, value, dir) =
+            replicated_with_one_spilled(&format!("rearm-twice-{method}")).await;
+        let tier = Arc::clone(shard.engine.spill().expect("a tier"));
+        tier.fail_next_reads(1);
+        let _ = snapshotter.snapshot();
+
+        let found = match lifetime {
+            Lifetime::For(ttl) => shard.expire(&key, ttl).await,
+            Lifetime::Default => shard.touch(&key).await,
+            Lifetime::Unbounded => shard.persist(&key).await,
+        };
+        assert!(found.expect("rearm"), "{lifetime:?}");
+        assert_eq!(
+            reads(&snapshotter),
+            counts(&[("io_error", 1), ("hit", 1)]),
+            "{lifetime:?}"
+        );
+        match lifetime {
+            Lifetime::For(_) => {
+                assert!(matches!(shard.ttl_of(&key), Some(Ttl::Remaining(_))));
+            }
+            _ => assert_eq!(shard.ttl_of(&key), Some(Ttl::Never)),
+        }
+        assert_eq!(shard.get(&key).await, Some(value));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[tokio::test]
+async fn a_rearm_that_drops_a_damaged_entry_reports_it_unreadable() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let (shard, key, value, dir) = replicated_with_one_spilled("rearm-damaged").await;
+    corrupt_on_disk(&dir, &value);
+    let (count_before, _) = shard.engine.debug_totals();
+    let _ = snapshotter.snapshot();
+
+    assert_eq!(
+        shard
+            .rearm_local(&key, Lifetime::Unbounded)
+            .await
+            .expect("rearm"),
+        LocalRearm::Unreadable
+    );
+    assert_eq!(reads(&snapshotter), counts(&[("corrupt", 1)]));
+    assert_eq!(shard.engine.debug_totals().0, count_before - 1);
+    assert_eq!(shard.engine.tombstone_count(), 0);
+    assert_eq!(
+        shard
+            .rearm_local(&key, Lifetime::Unbounded)
+            .await
+            .expect("rearm"),
+        LocalRearm::Absent,
+        "a Replicated shard holds nothing for the key once it is dropped"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_rearm_of_a_key_removed_between_its_two_looks_is_absent_and_stays_removed() {
+    let (shard, key, _value, dir) = replicated_with_one_spilled("rearm-removed").await;
+    let queue = shard.fan_out_queue();
+    let tier = Arc::clone(shard.engine.spill().expect("a tier"));
+
+    let held = shard.debug_hold_spill_reads().await;
+    let mut rearm = std::pin::pin!(shard.rearm_local(&key, Lifetime::For(Duration::from_secs(60))));
+    assert!(
+        futures::poll!(rearm.as_mut()).is_pending(),
+        "the disk read waits for a permit"
+    );
+    shard.remove(&key).await.expect("remove");
+    let _ = queue.drain();
+    tier.fail_next_reads(1);
+    drop(held);
+
+    assert_eq!(rearm.await.expect("rearm"), LocalRearm::Absent);
+    assert_eq!(queue.len(), 0, "no put follows the removal");
+    assert_eq!(shard.get(&key).await, None);
+    assert_eq!(shard.engine.tombstone_count(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_rearm_of_a_key_that_lapses_between_its_two_looks_is_absent() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let clock = Arc::new(AtomicU64::new(1_000_000));
+    let (shard, dir) = spill_shard_in("rearm-lapses", "unreadable", Mode::Replicated, 1);
+    let shard = shard.with_clock(Arc::new({
+        let clock = Arc::clone(&clock);
+        move || clock.load(Ordering::SeqCst)
+    }));
+    for key in [1, 2] {
+        shard
+            .insert_with_ttl(key, format!("value {key}"), Duration::from_secs(10))
+            .await
+            .expect("insert");
+    }
+    assert!(
+        poll_until(POLL_TIMEOUT, || {
+            shard.engine.debug_pending_spill_weight() == 0
+                && shard
+                    .engine
+                    .spill()
+                    .is_some_and(|tier| tier.bytes_used() > 0)
+        })
+        .await,
+        "one key spills"
+    );
+    let key = if shard.get_sync(&1).is_none() { 1 } else { 2 };
+    let queue = shard.fan_out_queue();
+    let _ = queue.drain();
+    let tier = Arc::clone(shard.engine.spill().expect("a tier"));
+    let _ = snapshotter.snapshot();
+
+    let held = shard.debug_hold_spill_reads().await;
+    let mut rearm = std::pin::pin!(shard.rearm_local(&key, Lifetime::For(Duration::from_secs(60))));
+    assert!(
+        futures::poll!(rearm.as_mut()).is_pending(),
+        "the disk read waits for a permit"
+    );
+    clock.store(1_020_000, Ordering::SeqCst);
+    tier.fail_next_reads(1);
+    drop(held);
+
+    assert_eq!(rearm.await.expect("rearm"), LocalRearm::Absent);
+    assert_eq!(
+        reads(&snapshotter),
+        counts(&[("io_error", 1)]),
+        "the first look finds the entry unreadable"
+    );
+    assert_eq!(queue.len(), 0, "nothing fans out");
+    assert_eq!(shard.get(&key).await, None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_rearm_whose_record_rotates_out_every_round_is_unreadable() {
+    let (shard, key, value, dir) = replicated_with_one_spilled("rearm-rotates").await;
+    let tier = Arc::clone(shard.engine.spill().expect("a tier"));
+    tier.rotate_reads(true);
+
+    assert_eq!(
+        shard
+            .rearm_local(&key, Lifetime::Unbounded)
+            .await
+            .expect("rearm"),
+        LocalRearm::Unreadable
+    );
+    assert!(shard.contains_key(&key).await, "the entry is kept");
+
+    tier.rotate_reads(false);
+    assert_eq!(shard.get(&key).await, Some(value));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_rearm_reads_ram_when_the_key_turns_resident_mid_read() {
+    let (shard, key, _value, dir) = replicated_with_one_spilled("rearm-turns-resident").await;
+    let tier = Arc::clone(shard.engine.spill().expect("a tier"));
+    shard.debug_pause_spill_flusher();
+
+    let held = shard.debug_hold_spill_reads().await;
+    let mut rearm = std::pin::pin!(shard.rearm_local(&key, Lifetime::For(Duration::from_secs(60))));
+    assert!(
+        futures::poll!(rearm.as_mut()).is_pending(),
+        "the disk read waits for a permit"
+    );
+    shard.insert(key, "new".to_string()).await.expect("insert");
+    tier.rotate_reads(true);
+    drop(held);
+
+    assert_eq!(rearm.await.expect("rearm"), LocalRearm::Rearmed);
+    assert_eq!(shard.get_sync(&key), Some("new".to_string()));
+    assert!(matches!(shard.ttl_of(&key), Some(Ttl::Remaining(_))));
+    shard.debug_resume_spill_flusher();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A key that each round finds with no live value in RAM and then resident
+/// is present in all of them, so it cannot be read rather than being
+/// absent. A clock that alternates between the far side of the entry's
+/// deadline and the near side of it makes every round see that.
+#[tokio::test]
+async fn a_rearm_that_finds_the_key_resident_on_every_round_is_unreadable() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    let skewing = Arc::new(AtomicBool::new(false));
+    let calls = Arc::new(AtomicU64::new(0));
+    let clock = {
+        let (skewing, calls) = (Arc::clone(&skewing), Arc::clone(&calls));
+        move || {
+            let late =
+                skewing.load(Ordering::SeqCst) && calls.fetch_add(1, Ordering::SeqCst) % 2 == 0;
+            if late { 1_020_000 } else { 1_000_000 }
+        }
+    };
+    let (shard, dir) = spill_shard_in(
+        "rearm-always-resident",
+        "unreadable",
+        Mode::Replicated,
+        u64::MAX,
+    );
+    let shard = shard.with_clock(Arc::new(clock));
+    shard
+        .insert_with_ttl(1, "one".to_string(), Duration::from_secs(10))
+        .await
+        .expect("insert");
+
+    skewing.store(true, Ordering::SeqCst);
+    assert_eq!(
+        shard
+            .rearm_local(&1, Lifetime::Unbounded)
+            .await
+            .expect("rearm"),
+        LocalRearm::Unreadable
+    );
+
+    skewing.store(false, Ordering::SeqCst);
+    assert_eq!(
+        shard
+            .rearm_local(&1, Lifetime::Unbounded)
+            .await
+            .expect("rearm"),
+        LocalRearm::Rearmed
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_rearm_from_an_older_record_writes_nothing_over_an_unreadable_entry_or_a_tombstone() {
+    let (shard, key, value, dir) = replicated_with_one_spilled("rearm-older").await;
+    let queue = shard.fan_out_queue();
+    let _ = queue.drain();
+    let ver = spilled_ver(&shard, key);
+    let older = older_record(key, "old", ver);
+    let lifetime = Lifetime::For(Duration::from_secs(60));
+    let tier = Arc::clone(shard.engine.spill().expect("a tier"));
+    tier.fail_reads(true);
+
+    assert!(
+        shard
+            .forward_rearm(key, older.clone(), lifetime)
+            .await
+            .expect("rearm"),
+        "the newer entry supersedes the re-arm"
+    );
+    assert_eq!(spilled_ver(&shard, key), ver);
+    assert_eq!(queue.len(), 0);
+    tier.fail_reads(false);
+    assert_eq!(shard.get(&key).await, Some(value));
+    assert_eq!(shard.ttl_of(&key), Some(Ttl::Never));
+
+    shard.remove(&key).await.expect("remove");
+    let _ = queue.drain();
+    assert!(
+        shard
+            .forward_rearm(key, older, lifetime)
+            .await
+            .expect("rearm")
+    );
+    assert_eq!(shard.get(&key).await, None);
+    assert_eq!(shard.engine.tombstone_count(), 1);
+    assert_eq!(queue.len(), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }

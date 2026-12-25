@@ -38,6 +38,12 @@ All notable changes to this project are documented in this file. Format follows
   after an I/O error is treated this way by every fetch. A damaged or
   undecodable entry is treated this way by the fetch that finds it. `get` and
   `get_many` have no error to return and read such an entry as a miss.
+- **`expire`, `touch` and `persist` ask the other owners for a spilled key this
+  owner cannot read.** On a `Distributed` cache they returned `Ok(false)` for a
+  live key spilled to this owner's disk behind an I/O error or a damaged or
+  undecodable record. They re-arm it from another owner's record, and return
+  `CacheError::FetchUnavailable` when none can answer. A key read back into
+  memory while a re-arm looks for it is re-armed rather than reported absent.
 - **A dropped damaged record is not answered as a miss.** A `Distributed`
   owner that dropped a damaged spilled record answered a miss for a key a
   co-owner still held. It counts the key's part as cold until it has pulled
