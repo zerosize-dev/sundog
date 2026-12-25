@@ -103,6 +103,7 @@ fn held_by_b(key: u32) -> String {
 /// its own that is newer than `a`'s. `a` decides under a view over both, holds
 /// `keys` with all but one spilled under `dir`, and knows `b` by hand. Nothing
 /// replicates between them, and `a`'s fan-out queue is never drained by a task.
+/// `b`'s own tasks end once it is open, so only a test marks its parts.
 struct HandFed {
     a: Cluster,
     b: Cluster,
@@ -145,6 +146,12 @@ impl HandFed {
             .open()
             .await
             .expect("b opens alone");
+        // A node that opens alone starts a warm-up pass that declares every
+        // part it owns serving. The pass first runs when the test next
+        // yields, and clears any mark set on `b`'s parts by hand before then.
+        cache_b.cancel.cancel();
+        cache_b.tasks.close();
+        cache_b.tasks.wait().await;
         let peer_b = b.local_peer();
         feed_mesh_by_hand(&a, vec![peer_b.clone()]).await;
 
