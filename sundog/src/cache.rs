@@ -755,11 +755,12 @@ where
     /// given the part up, and its copy lacks the writes and deletes made
     /// since. Once the views agree the key reads its current value.
     ///
-    /// An entry spilled to this node's disk that cannot be read, because the
-    /// read fails or the record is damaged or does not decode, never answers
-    /// a fetch: after one more look at it the key's other owners are asked,
-    /// as for a cold miss, and the fetch returns their record or their miss,
-    /// or [`CacheError::FetchUnavailable`] when none of them can answer. A
+    /// On a [`Mode::Distributed`] cache, an entry spilled to this node's disk
+    /// that cannot be read, because the read fails or the record is damaged
+    /// or does not decode, never answers a fetch: after one more look at it
+    /// the key's other owners are asked, as for a cold miss, and the fetch
+    /// returns their record or their miss, or
+    /// [`CacheError::FetchUnavailable`] when none of them can answer. A
     /// damaged or undecodable entry is dropped by the read that finds it, and
     /// the key's part counts as cold until it is pulled again. [`Cache::get`]
     /// reads an entry it cannot read as a miss.
@@ -812,16 +813,17 @@ where
     /// other key and then fails, so split a very large batch. The result is
     /// not a snapshot: keys are read at different instants. Duplicate keys
     /// are read once. Nothing fetched is stored in the local store. No read
-    /// takes a TTL. A spilled entry this node cannot read from disk is asked
-    /// of the key's other owners, as [`Cache::fetch`] asks them, while
-    /// [`Cache::get_many`] leaves its key out.
+    /// takes a TTL. On a [`Mode::Distributed`] cache, a spilled entry this
+    /// node cannot read from disk is asked of the key's other owners, as
+    /// [`Cache::fetch`] asks them, while [`Cache::get_many`] leaves its key
+    /// out.
     ///
     /// Each owner gets its keys in one request, split at
     /// [`crate::wire::FETCH_MANY_KEYS`] keys and
     /// [`crate::wire::FETCH_MANY_KEY_BYTES`] of key bytes, and asked again
     /// for the keys a reply leaves out, because the reply is full or the
-    /// owner has used its reading time, half of `fetch_timeout`. An owner
-    /// that speaks a protocol older than
+    /// owner's next run of keys would end past its reading time, half of
+    /// `fetch_timeout`. An owner that speaks a protocol older than
     /// [`crate::wire::PROTOCOL_FETCH_MANY`] gets one request per key, a few
     /// at a time. Each request is bounded by
     /// `ClusterConfig::fetch_timeout`. On a cache that isn't

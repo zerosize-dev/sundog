@@ -260,10 +260,11 @@ pub trait ShardOps: Send + Sync {
     fn records_for(&self, keys: Vec<Bytes>) -> BoxFuture<'_, Vec<WireRecord>>;
 
     /// [`ShardOps::records_for`] for a fetch: the records, and the keys
-    /// among `keys` this shard holds but could not read right now, a
-    /// spilled entry whose disk read failed or found its region rotated.
-    /// Such a key is no miss. Default: `records_for` and no unreadable
-    /// keys, for a shard that reads everything it holds from memory.
+    /// among `keys` whose spilled entry this shard could not read: the disk
+    /// read failed, the region rotated under it, or the record is damaged
+    /// or undecodable and is dropped by the read. Such a key is no miss.
+    /// Default: `records_for` and no unreadable keys, for a shard that reads
+    /// everything it holds from memory.
     fn records_for_fetch(&self, keys: Vec<Bytes>) -> BoxFuture<'_, (Vec<WireRecord>, Vec<Bytes>)> {
         Box::pin(async move { (self.records_for(keys).await, Vec::new()) })
     }

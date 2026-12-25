@@ -133,8 +133,9 @@ shows how a read of a key decides on this node and what each owner answers.
 `fetch_many` is `fetch` for many keys. The keys this node can answer from its
 own copy stay local, and the rest go to their owners, one request per owner,
 split at 4096 keys and 256 KiB of key bytes. An owner is asked again for the
-keys a reply leaves out, because the reply is full or the owner has used its
-reading time, half of `fetch_timeout`. The call is all or nothing: on
+keys a reply leaves out, because the reply is full or the owner's next run of
+keys would end past its reading time, half of `fetch_timeout`. The call is all
+or nothing: on
 `Ok`, a key left out of the map is a miss an owner vouches for, and a key that
 no owner can answer fails the whole call with `CacheError::FetchUnavailable`
 once every other key is read. Nothing fetched is stored on this node. On a

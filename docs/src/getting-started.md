@@ -65,8 +65,8 @@ node.
 - `get_sync`, `insert_sync`, `remove_sync` and `contains_key_sync` work
   without an async runtime.
 - `fetch` reads a `Distributed` cache from a key's owner when this node does
-  not hold it, and `fetch_many` does the same for many keys, with one request
-  to each owner.
+  not hold it, and `fetch_many` does the same for many keys, asking each owner
+  for its keys together.
 
 `cluster.shutdown().await` leaves the cluster gracefully: peers learn the
 node left on purpose instead of failing.

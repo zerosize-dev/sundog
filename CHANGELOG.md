@@ -13,8 +13,14 @@ All notable changes to this project are documented in this file. Format follows
   that stripe and yielding to the runtime in a large batch. It is not a snapshot.
   Hits and misses count once per distinct key, and a batch read is not sampled
   into `sundog_read_duration_seconds`.
-- **`Cache::fetch_many` reads many keys of a `Distributed` cache with one
-  request per owner.** Keys this node can answer from its own copy stay local.
+- **`Cache::fetch_many` reads many keys of a `Distributed` cache, asking each
+  owner for its keys together.** Keys this node can answer from its own copy
+  stay local. The rest go to their owners, one request per owner, split at
+  4096 keys and 256 KiB of key bytes (`wire::FETCH_MANY_KEYS`,
+  `wire::FETCH_MANY_KEY_BYTES`). An owner is asked again for the keys a reply
+  leaves out, because the reply is full at 2 MiB
+  (`wire::FETCH_MANY_REPLY_BUDGET`) or the owner's next run of keys would end
+  past its reading time, half of `fetch_timeout`.
   `Ok` means every left-out key is a miss an owner vouches for, and a key no
   owner can answer fails the call with `CacheError::FetchUnavailable` once the
   others are read. Nothing fetched is stored locally, and each request is
@@ -52,7 +58,9 @@ All notable changes to this project are documented in this file. Format follows
   other owner serves what it holds, as any cold part with no other owner does.
   A donor that drops one while another node pulls the part does not report the
   part done, so the puller keeps the part cold and takes it from another owner
-  where there is one, under the same warm-up bound as any missed pull.
+  where there is one, retried as any missed pull is: a warm-up pull under the
+  warm-up bound, and a pull for a part gained after open every `ae_interval`
+  until it lands.
 - **Frames queued for a peer that leaves are always counted.** When the
   failure detector dropped a peer, `sundog_backlog_dropped_total{peer}`
   sometimes missed the frames still queued for it, and the peer then came
@@ -63,7 +71,9 @@ All notable changes to this project are documented in this file. Format follows
   redial, a burst whose send failed and the last second's writes to a closed
   link, are counted too and mark the peer for repair. The peer may have
   received those last writes, so a departure under write load can move the
-  counter with nothing lost.
+  counter with nothing lost. A shutdown's per-peer `warn` counts the held
+  frames with the queued ones and reads `shutdown discards the frames still
+  queued or held for the peer`.
 - **Capacity eviction spills only the overage.** With a spill tier, one write
   over `max_capacity` could hand many more entries to disk than it needed to,
   down to an empty RAM tier at small capacities, and a `Local` or

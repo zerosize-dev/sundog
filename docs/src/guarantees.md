@@ -492,8 +492,8 @@ the part is not cold at the report and dropped no damaged record while the
 pull ran. A damaged record it drops while the pull is reading the part
 therefore leaves the part unfinished, whether or not the donor has pulled the
 part back by then. The node that pulls keeps an unfinished part cold and takes
-it from another owner, under the same warm-up bound as any missed pull
-(below). Where there is no other, it serves the part after anti-entropy rounds
+it from another owner, retried as any missed pull is (below). Where there is
+no other, it serves the part after anti-entropy rounds
 with the donor, holding what the donor holds.
 
 A change of owners never makes `fetch` or `fetch_many` return a miss for a
