@@ -1104,6 +1104,69 @@ async fn a_damage_watch_holds_a_part_a_batch_read_dropped_from_past_its_pull() {
     let _ = std::fs::remove_dir_all(&rig.dir);
 }
 
+/// The assertions a batch read that reached no record leaves true of `rig`:
+/// the entry is held spilled and its part is neither cold, damaged nor on
+/// `watch`.
+fn assert_kept_and_unmarked(rig: &Distributed, watch: &crate::ownership::DamageWatch) {
+    assert!(
+        matches!(
+            rig.shard.local_record(&key_bytes(&rig.key)).1,
+            LocalRecord::Live { spilled: true, .. }
+        ),
+        "the entry is held, still spilled"
+    );
+    assert!(!rig.shard.is_cold_part(rig.part()));
+    assert!(!watch.saw(rig.part()));
+    assert!(!rig.residency.damaged_parts().contains(rig.part()));
+}
+
+#[tokio::test]
+async fn a_batch_read_behind_an_io_error_leaves_the_key_out_keeps_the_entry_and_marks_no_part() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let rig = distributed_with_one_spilled("batch-io-error").await;
+    let watch = ShardOps::watch_damage(&rig.shard).expect("a distributed shard watches");
+    let tier = Arc::clone(rig.shard.engine.spill().expect("a tier"));
+    tier.fail_reads(true);
+    let _ = snapshotter.snapshot();
+
+    let records = ShardOps::records_for(&rig.shard, vec![key_bytes(&rig.key)]).await;
+    assert_eq!(records, Vec::<WireRecord>::new());
+    assert_eq!(reads(&snapshotter), counts(&[("io_error", 1)]), "one look");
+    assert_kept_and_unmarked(&rig, &watch);
+
+    tier.fail_reads(false);
+    let records = ShardOps::records_for(&rig.shard, vec![key_bytes(&rig.key)]).await;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].key, key_bytes(&rig.key));
+    let _ = std::fs::remove_dir_all(&rig.dir);
+}
+
+#[tokio::test]
+async fn a_batch_read_of_a_record_that_rotated_out_leaves_the_key_out_keeps_the_entry_and_marks_no_part()
+ {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let rig = distributed_with_one_spilled("batch-rotated").await;
+    let watch = ShardOps::watch_damage(&rig.shard).expect("a distributed shard watches");
+    let tier = Arc::clone(rig.shard.engine.spill().expect("a tier"));
+    tier.rotate_reads(true);
+    let _ = snapshotter.snapshot();
+
+    let records = ShardOps::records_for(&rig.shard, vec![key_bytes(&rig.key)]).await;
+    assert_eq!(records, Vec::<WireRecord>::new());
+    assert_eq!(reads(&snapshotter), counts(&[("stale", 1)]), "one look");
+    assert_kept_and_unmarked(&rig, &watch);
+
+    tier.rotate_reads(false);
+    let records = ShardOps::records_for(&rig.shard, vec![key_bytes(&rig.key)]).await;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].key, key_bytes(&rig.key));
+    let _ = std::fs::remove_dir_all(&rig.dir);
+}
+
 #[tokio::test]
 async fn a_rebuilt_engine_still_marks_a_damaged_drop() {
     let dir = temp_dir("damaged-rebuilt");

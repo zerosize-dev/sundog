@@ -827,6 +827,131 @@ async fn cluster_request_handler_st_serve_reports_an_id_that_dropped_a_damaged_r
     }
 }
 
+/// A spilled key the donor cannot read is left out of the stream and nothing
+/// else follows from it: no id reads as turned cold, the entry stays spilled
+/// and its part warm, and a stream after the disk reads again carries it.
+#[cfg(all(feature = "spill", not(feature = "sim")))]
+#[tokio::test]
+#[allow(clippy::too_many_lines, reason = "one walk-through per granularity")]
+async fn cluster_request_handler_st_serve_leaves_out_a_spilled_key_it_cannot_read_and_names_no_id()
+{
+    use crate::SpillConfig;
+    use crate::explain::LocalRecord;
+
+    let name = SmolStr::new("prices");
+    let owners = std::num::NonZeroU8::new(2).expect("nonzero");
+    let node = NodeId::from(1u64);
+    let key_bytes = |key: u32| Bytes::from(postcard::to_stdvec(&key).expect("test key encodes"));
+    for granularity in [Granularity::Part, Granularity::Bucket] {
+        let dir = std::env::temp_dir().join(format!(
+            "sundog-cluster-st-serve-unreadable-{granularity:?}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (tracker, tx) =
+            crate::ownership::OwnershipTracker::seed(node, &[], &HashMap::new(), &name, owners);
+        let view = Arc::new(crate::ownership::OwnershipView::compute_at(
+            node,
+            vec![node],
+            owners,
+            granularity,
+        ));
+        tx.send(Arc::clone(&view)).expect("receiver alive");
+        let shard = Arc::new(
+            Shard::<u32, String>::new(
+                name.clone(),
+                Mode::Distributed { owners },
+                node,
+                1,
+                None,
+                None,
+            )
+            .with_ownership(tracker, Arc::new(crate::ownership::ResidencySet::new()))
+            .with_spill(&SpillConfig::new(&dir, 1 << 20).region_bytes(4096))
+            .expect("tier opens"),
+        );
+        let keys = [1u32, 2];
+        for key in keys {
+            shard
+                .insert(key, format!("value {key}"))
+                .await
+                .expect("insert");
+        }
+        let held_spilled = |key: u32| {
+            matches!(
+                shard.local_record(&key_bytes(key)).1,
+                LocalRecord::Live { spilled: true, .. }
+            )
+        };
+        wait_until(
+            std::time::Duration::from_secs(10),
+            "one key spills and no hand-off is pending",
+            async || {
+                shard.debug_pending_spill_weight() == 0
+                    && keys.into_iter().filter(|&key| held_spilled(key)).count() == 1
+            },
+        )
+        .await;
+        let spilled = if held_spilled(1) { 1 } else { 2 };
+        let resident = 3 - spilled;
+        let spilled_part = PartId::of_key(&key_bytes(spilled));
+        let ids: Vec<u16> = keys
+            .iter()
+            .map(|&key| {
+                let part = PartId::of_key(&key_bytes(key));
+                match granularity {
+                    Granularity::Part => part.raw(),
+                    Granularity::Bucket => part.bucket(),
+                }
+            })
+            .collect();
+        let handler = handler_for(&name, Arc::clone(&shard) as Arc<dyn ShardOps>);
+
+        shard.debug_fail_spill_reads(true);
+        let StServe::Stream {
+            chunks,
+            order,
+            turned_cold,
+            ..
+        } = handler
+            .st_serve(name.clone(), ids.clone(), view.view_hash())
+            .await
+        else {
+            panic!("a warm owner donates at {granularity:?}");
+        };
+        let streamed: Vec<Bytes> = chunks
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .flat_map(|(_, records)| records)
+            .map(|rec| rec.key)
+            .collect();
+        assert_eq!(streamed, vec![key_bytes(resident)], "{granularity:?}");
+        for id in order {
+            assert!(!turned_cold(id), "id {id} at {granularity:?}");
+        }
+        assert!(held_spilled(spilled), "{granularity:?}");
+        assert!(!shard.is_cold_part(spilled_part), "{granularity:?}");
+
+        shard.debug_fail_spill_reads(false);
+        let StServe::Stream { chunks, .. } =
+            handler.st_serve(name.clone(), ids, view.view_hash()).await
+        else {
+            panic!("a warm owner donates at {granularity:?}");
+        };
+        let mut streamed: Vec<Bytes> = chunks
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .flat_map(|(_, records)| records)
+            .map(|rec| rec.key)
+            .collect();
+        streamed.sort();
+        assert_eq!(streamed, keys.map(key_bytes).to_vec(), "{granularity:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// `records_for_fetch`'s default body is `records_for` with no unreadable
 /// keys.
 #[tokio::test]

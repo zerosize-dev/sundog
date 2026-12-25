@@ -3,12 +3,23 @@
 
 use std::path::{Path, PathBuf};
 
+use metrics::SharedString;
+use metrics_util::CompositeKey;
 use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
 
 use super::fetch_many_driver::{
     Rig, Say, all, asked_of, node, sorted, unavailable, values, view_of,
 };
 use super::*;
+use crate::store::part::PART_SPACE;
+
+/// One series of a recorder snapshot.
+type SeriesSnapshot = (
+    CompositeKey,
+    Option<metrics::Unit>,
+    Option<SharedString>,
+    DebugValue,
+);
 
 /// A fresh spill directory.
 pub(super) fn spill_dir(label: &str) -> PathBuf {
@@ -942,4 +953,272 @@ async fn a_joiner_takes_a_part_from_another_owner_when_its_first_donor_drops_a_d
     cache_a.close().await;
     a.shutdown().await;
     donors.down().await;
+}
+
+/// The counter `name` summed over the series of `seen` that carry `label`.
+fn counter_total(seen: &[SeriesSnapshot], name: &str, label: (&str, &str)) -> u64 {
+    seen.iter()
+        .filter(|(key, ..)| {
+            key.key().name() == name && key.key().labels().any(|l| (l.key(), l.value()) == label)
+        })
+        .map(|(.., value)| match value {
+            DebugValue::Counter(n) => *n,
+            _ => 0,
+        })
+        .sum()
+}
+
+/// `config` for a joiner whose pull has as long as the test waits for the
+/// joiner to warm: a joiner that warms inside that wait does so on one pull,
+/// with no part credited twice and no part served for want of a pull.
+fn with_one_pull(config: ClusterConfig) -> ClusterConfig {
+    config.with(|c| c.state_transfer_budget = CONVERGE)
+}
+
+/// The pulls of `cache` that ran out their budget, among `seen`.
+fn pull_timeouts(seen: &[SeriesSnapshot], cache: &str) -> u64 {
+    counter_total(
+        seen,
+        "sundog_rebalance_pull_timeouts_total",
+        ("cache", cache),
+    )
+}
+
+/// A node `b` that owns every part of its `Mode::Distributed` cache alone,
+/// holds one entry in RAM and spills the rest under `dir`, and has warmed. A
+/// lone node's warm-up waits for a peer and would pull from the next one to
+/// join, so `b` warms against a second node, which then closes its cache: `b`
+/// pulls nothing from a later joiner. Returns `b`, its cache and the second
+/// node.
+async fn warmed_lone_donor(
+    name: &'static str,
+    config: &ClusterConfig,
+    dir: &Path,
+) -> (Cluster, Cache<u32, String>, Cluster) {
+    let b = Cluster::builder(name)
+        .seeds(std::iter::empty())
+        .config(config.clone())
+        .build()
+        .await
+        .expect("b builds");
+    let cache_b = b
+        .cache::<u32, String>(name)
+        .mode(Mode::distributed())
+        .max_capacity(1)
+        .spill(SpillConfig::new(dir, 1 << 20).region_bytes(4096))
+        .open()
+        .await
+        .expect("b opens");
+    let warmer = Cluster::builder(name)
+        .seeds([b.local_gossip_addr()])
+        .config(config.clone())
+        .build()
+        .await
+        .expect("the warmer builds");
+    wait_for_peer_count(&warmer, 1).await;
+    let warmer_cache = warmer
+        .cache::<u32, String>(name)
+        .mode(Mode::distributed())
+        .open()
+        .await
+        .expect("the warmer opens");
+    wait_until(CONVERGE, "b and the warmer warm up", async || {
+        b.is_warm(&SmolStr::new(name)) && warmer.is_warm(&SmolStr::new(name))
+    })
+    .await;
+    warmer_cache.close().await;
+    wait_until(CONVERGE, "b owns every part alone", async || {
+        cache_b.owners_of(&0).len() == 1
+    })
+    .await;
+    (b, cache_b, warmer)
+}
+
+/// Two owners, so both nodes own every part, and `b` is the only donor the
+/// joiner has. The stream that reads the damaged record ends without vouching
+/// for its part, `b` declines the part as cold from then on, and the joiner
+/// serves what landed.
+#[tokio::test]
+async fn a_joiner_whose_only_donor_drops_a_damaged_record_serves_what_landed() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let name = "cache-it-damaged-only-donor";
+    let dir = spill_dir(name);
+    let config = without_repair(patient_config());
+    let (b, cache_b, warmer) = warmed_lone_donor(name, &config, &dir).await;
+    let first = 0;
+    let second = (1..u32::MAX)
+        .find(|&k| part_of(k) == part_of(first))
+        .expect("a key in the same part");
+    for key in [first, second] {
+        cache_b.insert(key, value_of(key)).await.expect("insert");
+    }
+    let key = leave_one_resident(&cache_b, &[first, second]).await[0];
+    let kept = first + second - key;
+    corrupt_on_disk(&dir, &value_of(key));
+    let _ = snapshotter.snapshot();
+
+    let a = Cluster::builder(name)
+        .seeds([b.local_gossip_addr()])
+        .config(with_one_pull(config))
+        .build()
+        .await
+        .expect("a builds");
+    wait_for_peer_count(&a, 2).await;
+    assert!(
+        !cache_b.shard.is_cold_part(part_of(key)),
+        "b donates the part"
+    );
+    let cache_a = a
+        .cache::<u32, String>(name)
+        .mode(Mode::distributed())
+        .open()
+        .await
+        .expect("a opens");
+    wait_until(
+        CONVERGE,
+        "b's stream drops the damaged record",
+        async || cache_b.shard.is_cold_part(part_of(key)),
+    )
+    .await;
+    wait_until(CONVERGE, "a warms up", async || {
+        a.is_warm(&SmolStr::new(name))
+    })
+    .await;
+
+    assert_eq!(cache_a.owners_of(&key).len(), 2);
+    assert!(
+        !cache_a.shard.is_cold_part(part_of(key)),
+        "a serves the part"
+    );
+    let seen = snapshotter.snapshot().into_vec();
+    assert_eq!(
+        counter_total(&seen, "sundog_spill_reads_total", ("outcome", "corrupt")),
+        1,
+        "one read finds the damage"
+    );
+    assert_eq!(pull_timeouts(&seen, name), 0, "one pull settles every part");
+    // `a` pulls every part. The stream that ends unfinished credits only the
+    // parts whose `StBucketDone` `a` reads before the connection breaks, a
+    // count that varies run to run; the rest are settled, not credited. `b`
+    // counts nothing of that stream as served.
+    let parts = u64::try_from(PART_SPACE).expect("the part count fits");
+    let pulled_in = counter_total(&seen, "sundog_rebalance_parts_total", ("direction", "in"));
+    assert!(pulled_in < parts, "{pulled_in} of {parts} parts credited");
+    assert_eq!(
+        counter_total(
+            &seen,
+            "sundog_rebalance_parts_total",
+            ("direction", "served")
+        ),
+        0
+    );
+
+    // `kept` lands by the stream or by anti-entropy with the cold donor.
+    assert_eq!(
+        cache_a.fetch(&kept).await.expect("local"),
+        Some(value_of(kept))
+    );
+    assert_eq!(outcomes(&snapshotter), counted(&[("local", 1)]));
+    // `a` owns the part warm, so its own miss answers.
+    assert_eq!(cache_a.fetch(&key).await.expect("local"), None);
+    assert_eq!(outcomes(&snapshotter), counted(&[("local", 1)]));
+
+    assert!(
+        cache_b.shard.is_cold_part(part_of(key)),
+        "no repair runs, so b holds the part cold"
+    );
+    assert_eq!(cache_b.fetch(&key).await.expect("a answers"), None);
+    assert_eq!(outcomes(&snapshotter), counted(&[("miss", 1)]));
+
+    cache_a.close().await;
+    cache_b.close().await;
+    a.shutdown().await;
+    warmer.shutdown().await;
+    b.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A pull leaves out a spilled key its donor cannot read, and the donor keeps
+/// the entry with its part warm, so anti-entropy brings the key across once
+/// the disk reads.
+#[cfg(not(feature = "sim"))]
+#[tokio::test]
+async fn a_key_its_donor_cannot_read_during_a_pull_reaches_the_joiner_once_the_disk_reads() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let name = "cache-it-unreadable-only-donor";
+    let dir = spill_dir(name);
+    let config = patient_config();
+    let (b, cache_b, warmer) = warmed_lone_donor(name, &config, &dir).await;
+    for key in [1, 2] {
+        cache_b.insert(key, value_of(key)).await.expect("insert");
+    }
+    let key = leave_one_resident(&cache_b, &[1, 2]).await[0];
+    cache_b.shard.debug_fail_spill_reads(true);
+    let _ = snapshotter.snapshot();
+
+    let a = Cluster::builder(name)
+        .seeds([b.local_gossip_addr()])
+        .config(with_one_pull(config))
+        .build()
+        .await
+        .expect("a builds");
+    wait_for_peer_count(&a, 2).await;
+    let cache_a = a
+        .cache::<u32, String>(name)
+        .mode(Mode::distributed())
+        .open()
+        .await
+        .expect("a opens");
+    wait_until(CONVERGE, "a warms up", async || {
+        a.is_warm(&SmolStr::new(name))
+    })
+    .await;
+
+    // `a` warms on a pull that lands: `b` vouches for every part, the key's
+    // among them.
+    let seen = snapshotter.snapshot().into_vec();
+    assert_eq!(pull_timeouts(&seen, name), 0, "the pull lands");
+    let parts = u64::try_from(PART_SPACE).expect("the part count fits");
+    let served = counter_total(
+        &seen,
+        "sundog_rebalance_parts_total",
+        ("direction", "served"),
+    );
+    assert!(served >= parts, "{served} of {parts} parts served");
+    assert!(
+        !cache_a.shard.is_cold_part(part_of(key)),
+        "a serves the key's part"
+    );
+    assert_eq!(cache_a.get_sync(&key), None, "the pull left the key out");
+    let key_bytes = encode_key(&key).expect("u32 encodes");
+    assert!(matches!(
+        cache_b.shard.local_record(&key_bytes).1,
+        LocalRecord::Live { spilled: true, .. }
+    ));
+    assert!(!cache_b.shard.is_cold_part(part_of(key)));
+    assert!(
+        counter_total(&seen, "sundog_spill_reads_total", ("outcome", "io_error")) >= 1,
+        "the donor's read failed"
+    );
+
+    cache_b.shard.debug_fail_spill_reads(false);
+    wait_until(CONVERGE, "anti-entropy brings the key across", async || {
+        cache_a.get_sync(&key) == Some(value_of(key))
+    })
+    .await;
+    assert_eq!(
+        cache_a.fetch(&key).await.expect("local"),
+        Some(value_of(key))
+    );
+
+    cache_a.close().await;
+    cache_b.close().await;
+    a.shutdown().await;
+    warmer.shutdown().await;
+    b.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }
