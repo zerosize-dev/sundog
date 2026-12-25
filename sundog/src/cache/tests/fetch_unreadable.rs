@@ -761,10 +761,9 @@ async fn a_damaged_part_with_no_other_owner_answers_again() {
         .open()
         .await
         .expect("a opens");
-    for key in [1, 2] {
-        cache_a.insert(key, value_of(key)).await.expect("insert");
-    }
-    let key = leave_one_resident(&cache_a, &[1, 2]).await[0];
+    // Stored through the peer-apply path, which queues no fan-out: the `get`
+    // below is the read that finds the damage.
+    let key = hold_spilled(&cache_a, a.node_id(), &[1, 2]).await[0];
     corrupt_on_disk(&dir, &value_of(key));
     assert_eq!(cache_a.get(&key).await, None);
     assert!(
@@ -1051,10 +1050,10 @@ async fn a_joiner_whose_only_donor_drops_a_damaged_record_serves_what_landed() {
     let second = (1..u32::MAX)
         .find(|&k| part_of(k) == part_of(first))
         .expect("a key in the same part");
-    for key in [first, second] {
-        cache_b.insert(key, value_of(key)).await.expect("insert");
-    }
-    let key = leave_one_resident(&cache_b, &[first, second]).await[0];
+    // Stored through the peer-apply path, which queues no fan-out: the
+    // fan-out of a local write reads its record back, and one that runs
+    // after the corruption can find the damage ahead of the pull.
+    let key = hold_spilled(&cache_b, b.node_id(), &[first, second]).await[0];
     let kept = first + second - key;
     corrupt_on_disk(&dir, &value_of(key));
     let _ = snapshotter.snapshot();
@@ -1153,10 +1152,10 @@ async fn a_key_its_donor_cannot_read_during_a_pull_reaches_the_joiner_once_the_d
     let dir = spill_dir(name);
     let config = patient_config();
     let (b, cache_b, warmer) = warmed_lone_donor(name, &config, &dir).await;
-    for key in [1, 2] {
-        cache_b.insert(key, value_of(key)).await.expect("insert");
-    }
-    let key = leave_one_resident(&cache_b, &[1, 2]).await[0];
+    // Stored through the peer-apply path, which queues no fan-out: `b` reads
+    // the spilled one off disk only to serve the joiner, in its pull or in an
+    // anti-entropy round with it.
+    let key = hold_spilled(&cache_b, b.node_id(), &[1, 2]).await[0];
     cache_b.shard.debug_fail_spill_reads(true);
     let _ = snapshotter.snapshot();
 

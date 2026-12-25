@@ -237,6 +237,9 @@ async fn the_node_holding_the_unshippable_record_pushes_every_other_key_in_its_o
         .await
         .expect("node b builds");
     wait_for_peer_count(&cluster_b, 1).await;
+    // The round under test runs from a, whose mesh has no lane to b until
+    // a's own gossip publishes b.
+    wait_for_peer_count(&cluster_a, 1).await;
     let cache_b = tokio::time::timeout(
         Duration::from_secs(30),
         cluster_b
