@@ -3,7 +3,7 @@
 use super::*;
 use crate::cache::Cache;
 use crate::cluster::anti_entropy::{RoundOutcome, run_round_against};
-use crate::cluster::test_support::{registered_shard, scoped_subscriber};
+use crate::cluster::test_support::{feed_mesh_by_hand, registered_shard, scoped_subscriber};
 use crate::hlc::Hlc;
 use crate::store::{ConflictResolver, RecordView, Winner};
 use crate::wire::WireRecord;
@@ -605,10 +605,10 @@ async fn run_round_against_ends_on_stale_without_pushing_or_pulling() {
     // never gossip-joined to each other, so each independently computes
     // its own view over only itself: genuinely different view hashes,
     // since their `NodeId`s differ. One cluster name, so the data plane
-    // accepts the pair. `Mesh::update_peers` (a real, public mesh API) registers
-    // `b` on `a`'s mesh directly, the deterministic way to drive a real
-    // `AeDigestScoped` exchange to a real `StaleView` reply without
-    // racing gossip's own convergence timing.
+    // accepts the pair. `feed_mesh_by_hand` stops `a`'s gossip, whose next
+    // published live set holds no peer and replaces the mesh's, and
+    // registers `b` on `a`'s mesh: the deterministic way to drive a real
+    // `AeDigestScoped` exchange to a real `StaleView` reply.
     let cluster_a = solo_cluster("cluster-it-ae-stale").await;
     let cluster_b = solo_cluster("cluster-it-ae-stale").await;
     let name = SmolStr::new("prices");
@@ -636,7 +636,7 @@ async fn run_round_against_ends_on_stale_without_pushing_or_pulling() {
         cluster_a.inner.membership.local_peer().gossip_addr,
         "distinct real nodes"
     );
-    cluster_a.mesh().update_peers(vec![peer_b.clone()]);
+    feed_mesh_by_hand(&cluster_a, vec![peer_b.clone()]).await;
 
     let shard_a = registered_shard(&cluster_a, &name);
     let shard_b = registered_shard(&cluster_b, &name);
