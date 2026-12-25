@@ -334,6 +334,20 @@ fn is_spilled(cache: &Cache<u32, String>, key: u32) -> bool {
     )
 }
 
+/// Reads `key` until it is in RAM on `cache`'s shard with no eviction hand-off
+/// in flight. A write's eviction and the flusher's own capacity pass can both
+/// answer the same overage, so which entry a write leaves in RAM is not
+/// fixed. A read of a spilled key promotes it, and a one-entry cap spills the
+/// entry that was in RAM.
+async fn read_into_ram(cache: &Cache<u32, String>, key: u32) {
+    wait_until(CONVERGE, "the key read is the one in RAM", async || {
+        cache.get(&key).await == Some(value_of(key))
+            && cache.shard.debug_pending_spill_weight() == 0
+            && !is_spilled(cache, key)
+    })
+    .await;
+}
+
 /// The owner ask answers from this node's copy under a view that moved, and
 /// the copy is spilled behind a failing disk by the time the re-arm reads it:
 /// the other owner is asked, with no further read of this node's copy.
@@ -369,7 +383,6 @@ async fn a_rearm_whose_copy_turns_unreadable_after_it_answers_asks_the_other_own
     else {
         panic!("three keys neither holds");
     };
-    let settled = async || cache_a.shard.debug_pending_spill_weight() == 0;
     pair.residency_a.mark_cold(&[part_of(key)]);
     assert_eq!(queued(cache_a), Vec::<u32>::new());
 
@@ -383,16 +396,12 @@ async fn a_rearm_whose_copy_turns_unreadable_after_it_answers_asks_the_other_own
             .insert(filler, value_of(filler))
             .await
             .expect("a writes into the empty queue");
-        // The last key written stays in RAM.
         ShardOps::apply_remote_batch(
             cache_a.shard.as_ref(),
             vec![test_record(key, &value_of(key), me)],
         )
         .await;
-        wait_until(CONVERGE, "the key is resident on a", async || {
-            settled().await && cache_a.get_sync(&key).is_some()
-        })
-        .await;
+        read_into_ram(cache_a, key).await;
         pair.residency_a.mark_serving(&[part_of(key)]);
         pair.views_a.send(wider).expect("receiver alive");
         let _ = read_counters(&snapshotter);
@@ -421,8 +430,9 @@ async fn a_rearm_whose_copy_turns_unreadable_after_it_answers_asks_the_other_own
             vec![test_record(other, &value_of(other), me)],
         )
         .await;
+        read_into_ram(cache_a, other).await;
         wait_until(CONVERGE, "the key spills on a", async || {
-            settled().await && is_spilled(cache_a, key)
+            cache_a.shard.debug_pending_spill_weight() == 0 && is_spilled(cache_a, key)
         })
         .await;
         cache_a.shard.debug_fail_spill_reads(true);
