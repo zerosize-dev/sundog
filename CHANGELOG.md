@@ -3,6 +3,18 @@
 All notable changes to this project are documented in this file. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+
+- **A donor's unfinished bucket stream closes without losing frames.** A
+  donor that held back an id ended a rebalance pull without its final chunk
+  and closed the connection with the requester's acks unread or still on their
+  way, so a reset could discard frames the requester had not read and send
+  their ids to the next donor. The donor flushes, shuts down its write half
+  and reads until the requester closes, recording the acks, for at most the
+  10 s request timeout. A requester that takes longer is cut. No wire change.
+
 ## [0.6.16] – 2026-12-25
 
 ### Added

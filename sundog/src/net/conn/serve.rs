@@ -484,6 +484,79 @@ fn drain_ready_acks(
     false
 }
 
+/// What one read of the drain that closes an unfinished stream came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DrainRead {
+    /// A frame arrived: an ack, which is recorded, or anything else, which is ignored.
+    Frame,
+    /// The requester closed its side.
+    Eof,
+    /// The connection broke, which is also how a TLS requester's close
+    /// without `close_notify` reads.
+    Broken,
+    /// The wait for the requester ran out.
+    TimedOut,
+    /// The connection's token fired.
+    Cancelled,
+}
+
+/// Whether the drain reads on after `read`: after a frame, and after nothing
+/// else. Pure; unit tested directly.
+pub(super) const fn drain_reads_on(read: DrainRead) -> bool {
+    matches!(read, DrainRead::Frame)
+}
+
+/// Closes a stream that ends without its final chunk: flushes, shuts down the
+/// write half and reads until the requester closes, recording every
+/// [`Msg::StBucketAck`] for `cache`. A socket closed with acks unread, or one
+/// an ack reaches after the close, resets the connection, and a reset can
+/// discard frames the requester has not read. `wait` bounds the whole close,
+/// and `cancel` cuts it short. Returns the read that ended it.
+pub(super) async fn close_unfinished(
+    framed: &mut PeerFramed,
+    cache: &SmolStr,
+    mesh: &MeshInner,
+    from: NodeId,
+    wait: Duration,
+    cancel: &CancellationToken,
+) -> DrainRead {
+    let deadline = tokio::time::sleep(wait);
+    tokio::pin!(deadline);
+    let shut = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return DrainRead::Cancelled,
+        () = &mut deadline => return DrainRead::TimedOut,
+        shut = futures::SinkExt::<Bytes>::close(framed) => shut,
+    };
+    if shut.is_err() {
+        return DrainRead::Broken;
+    }
+    loop {
+        let received = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return DrainRead::Cancelled,
+            () = &mut deadline => return DrainRead::TimedOut,
+            received = recv_msg(framed) => received,
+        };
+        let read = match received {
+            Some(Ok(Msg::StBucketAck {
+                cache: acked,
+                bucket,
+                view_hash,
+            })) if acked == *cache => {
+                mesh.record_bucket_ack(acked, bucket, from, view_hash);
+                DrainRead::Frame
+            }
+            Some(Ok(_)) => DrainRead::Frame,
+            Some(Err(_)) => DrainRead::Broken,
+            None => DrainRead::Eof,
+        };
+        if !drain_reads_on(read) {
+            return read;
+        }
+    }
+}
+
 /// Serves an `StBuckets` rebalance pull: streams every chunk
 /// [`RequestHandler::st_bucket_chunks`] yields once
 /// [`RequestHandler::st_buckets_available`] agrees, the bucket-scoped
@@ -505,12 +578,13 @@ fn drain_ready_acks(
 /// writes every chunk and every other id's [`Msg::StBucketDone`], then closes
 /// the connection without the final `done: true` chunk and counts no part
 /// served, so the requester reads a broken transfer and asks another donor
-/// for what is left. The close reads no further ack, so an ack still in
-/// flight can reset the connection before the requester has read the
-/// stream's last frames; an id whose frames are lost that way goes to the
-/// next donor too. A requester below [`wire::PROTOCOL_ST_BUCKET_DONE_ACK`]
-/// learns of no id until the final chunk, so for it the whole transfer reads
-/// as broken.
+/// for what is left. To close, the donor flushes, shuts down its write half
+/// and reads until the requester closes, recording acks, for at most one
+/// request timeout or until the connection's token fires
+/// ([`close_unfinished`]). A requester that outlasts the wait is cut, and
+/// frames it has not read by then can be lost, so their ids go to the next
+/// donor. A requester below [`wire::PROTOCOL_ST_BUCKET_DONE_ACK`] learns of
+/// no id until the final chunk, so for it the whole transfer reads as broken.
 #[allow(
     clippy::too_many_arguments,
     reason = "the bucket-done/ack wiring needs the serving peer's identity and protocol alongside every parameter serve_st_buckets already took"
@@ -689,6 +763,16 @@ pub(super) async fn serve_st_buckets(
             withheld,
             "st buckets pull left unfinished: requested ids turned cold while streaming"
         );
+        let closed = close_unfinished(
+            framed,
+            &cache,
+            mesh,
+            from,
+            crate::net::request_timeout(),
+            cancel,
+        )
+        .await;
+        tracing::debug!(cache = %cache, ?closed, "st buckets unfinished pull closed");
         return true;
     }
     // The donor-side counterpart of the requester's "in" direction.
