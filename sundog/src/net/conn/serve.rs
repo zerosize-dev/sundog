@@ -448,15 +448,12 @@ async fn send_done_run(
     false
 }
 
-/// The ids of `finished` the donor reports done: those `turned_cold` clears
-/// at the time of the call, in order. The second value counts the ids held
-/// back. Pure; unit tested directly.
-pub(super) fn vouched(finished: Vec<u16>, turned_cold: impl Fn(u16) -> bool) -> (Vec<u16>, usize) {
+/// The ids of `finished` the donor reports done: those `holds_back` does not
+/// name at the time of the call, in order. The second value counts the ids
+/// held back. Pure; unit tested directly.
+pub(super) fn vouched(finished: Vec<u16>, holds_back: impl Fn(u16) -> bool) -> (Vec<u16>, usize) {
     let finished_len = finished.len();
-    let done: Vec<u16> = finished
-        .into_iter()
-        .filter(|&id| !turned_cold(id))
-        .collect();
+    let done: Vec<u16> = finished.into_iter().filter(|&id| !holds_back(id)).collect();
     let held_back = finished_len - done.len();
     (done, held_back)
 }
@@ -572,19 +569,20 @@ pub(super) async fn close_unfinished(
 /// [`MeshInner::record_bucket_ack`]. A missing ack or an older peer is not
 /// an error: release then falls back to the timer/AE-round path.
 ///
-/// An id the stream's `turned_cold` names when the stream would report it
+/// An id the stream's `holds_back` names when the stream would report it
 /// done, as it does once a read drops a damaged record from one of the id's
-/// parts, gets no [`Msg::StBucketDone`]. A stream holding any such id still
-/// writes every chunk and every other id's [`Msg::StBucketDone`], then closes
-/// the connection without the final `done: true` chunk and counts no part
-/// served, so the requester reads a broken transfer and asks another donor
-/// for what is left. To close, the donor flushes, shuts down its write half
-/// and reads until the requester closes, recording acks, for at most one
-/// request timeout or until the connection's token fires
-/// ([`close_unfinished`]). A requester that outlasts the wait is cut, and
-/// frames it has not read by then can be lost, so their ids go to the next
-/// donor. A requester below [`wire::PROTOCOL_ST_BUCKET_DONE_ACK`] learns of
-/// no id until the final chunk, so for it the whole transfer reads as broken.
+/// parts or leaves a key of it unread, gets no [`Msg::StBucketDone`]. A
+/// stream holding any such id still writes every chunk and every other id's
+/// [`Msg::StBucketDone`], then closes the connection without the final
+/// `done: true` chunk and counts no part served, so the requester reads a
+/// broken transfer and asks another donor for what is left. To close, the
+/// donor flushes, shuts down its write half and reads until the requester
+/// closes, recording acks, for at most one request timeout or until the
+/// connection's token fires ([`close_unfinished`]). A requester that outlasts
+/// the wait is cut, and frames it has not read by then can be lost, so their
+/// ids go to the next donor. A requester below
+/// [`wire::PROTOCOL_ST_BUCKET_DONE_ACK`] learns of no id until the final
+/// chunk, so for it the whole transfer reads as broken.
 #[allow(
     clippy::too_many_arguments,
     reason = "the bucket-done/ack wiring needs the serving peer's identity and protocol alongside every parameter serve_st_buckets already took"
@@ -605,7 +603,7 @@ pub(super) async fn serve_st_buckets(
     cancel: &CancellationToken,
 ) -> bool {
     let requested = buckets.len();
-    let (mut chunks, mut remaining, parts_requested, turned_cold) =
+    let (mut chunks, mut remaining, parts_requested, holds_back) =
         match handler.st_serve(cache.clone(), buckets, view_hash).await {
             crate::net::StServe::Stale {
                 responder_view_hash,
@@ -640,8 +638,8 @@ pub(super) async fn serve_st_buckets(
                 chunks,
                 order,
                 parts,
-                turned_cold,
-            } => (chunks, VecDeque::from(order), parts, turned_cold),
+                holds_back,
+            } => (chunks, VecDeque::from(order), parts, holds_back),
         };
     let signal_done = wire::peer_supports(peer_protocol, wire::PROTOCOL_ST_BUCKET_DONE_ACK);
     let mut chunks_sent: usize = 0;
@@ -706,7 +704,7 @@ pub(super) async fn serve_st_buckets(
                         .expect("invariant: the while guard just checked front() is Some"),
                 );
             }
-            let (done_run, held_back) = vouched(done_run, &turned_cold);
+            let (done_run, held_back) = vouched(done_run, &holds_back);
             withheld += held_back;
             if send_done_run(framed, &cache, done_run, mesh, from, cancel).await {
                 tracing::debug!(
@@ -738,7 +736,7 @@ pub(super) async fn serve_st_buckets(
         }
     }
     if signal_done {
-        let (done_run, held_back) = vouched(remaining.drain(..).collect(), &turned_cold);
+        let (done_run, held_back) = vouched(remaining.drain(..).collect(), &holds_back);
         withheld += held_back;
         let draining = done_run.len();
         if send_done_run(framed, &cache, done_run, mesh, from, cancel).await {
@@ -753,7 +751,7 @@ pub(super) async fn serve_st_buckets(
         }
     } else {
         // The final chunk vouches for every requested id at once.
-        withheld = remaining.iter().filter(|&&id| turned_cold(id)).count();
+        withheld = remaining.iter().filter(|&&id| holds_back(id)).count();
     }
     if withheld > 0 {
         tracing::debug!(
@@ -761,7 +759,8 @@ pub(super) async fn serve_st_buckets(
             chunks_sent,
             records_sent,
             withheld,
-            "st buckets pull left unfinished: requested ids turned cold while streaming"
+            "st buckets pull left unfinished: a cold part, a dropped record or an unreadable \
+             key held ids back"
         );
         let closed = close_unfinished(
             framed,

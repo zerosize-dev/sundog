@@ -124,7 +124,7 @@ mod over_a_socket {
                     chunks: chunks.boxed(),
                     parts: ids.len() as u64,
                     order: ids,
-                    turned_cold: Box::new(move |id| {
+                    holds_back: Box::new(move |id| {
                         id == turns_cold && dropped.load(Ordering::SeqCst)
                     }),
                 }

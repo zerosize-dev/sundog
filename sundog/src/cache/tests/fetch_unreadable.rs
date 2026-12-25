@@ -1,5 +1,6 @@
 //! A `fetch` or `fetch_many` of a key spilled here whose value cannot be read asks the key's
-//! other owners instead of answering from this node's copy.
+//! other owners instead of answering from this node's copy, and a pull served by a node that
+//! cannot read a key does not count the key's part as landed.
 
 use std::path::{Path, PathBuf};
 
@@ -850,9 +851,9 @@ impl Donors {
         }
     }
 
-    /// Stores two keys whose parts rank `b` ahead of `c`, then damages the
-    /// one `b` holds spilled, without reading it there. Returns that key.
-    async fn damage_a_key_on_b(&self) -> u32 {
+    /// Stores two keys whose parts rank `b` ahead of `c` and leaves one of
+    /// them spilled on `b`. Returns that key.
+    async fn spill_a_key_on_b(&self) -> u32 {
         let (b, c) = (self.b.node_id(), self.c.node_id());
         let keys: Vec<u32> = (0..u32::MAX)
             .filter(|key| ranks_ahead(&self.cache_b.owners_of(key), b, c))
@@ -868,7 +869,13 @@ impl Donors {
             keys.iter().all(|key| self.cache_c.get_sync(key).is_some())
         })
         .await;
-        let key = leave_one_resident(&self.cache_b, &keys).await[0];
+        leave_one_resident(&self.cache_b, &keys).await[0]
+    }
+
+    /// [`Donors::spill_a_key_on_b`], then damages the spilled record without
+    /// reading it on `b`.
+    async fn damage_a_key_on_b(&self) -> u32 {
+        let key = self.spill_a_key_on_b().await;
         corrupt_on_disk(&self.dir, &value_of(key));
         key
     }
@@ -1139,29 +1146,32 @@ async fn a_joiner_whose_only_donor_drops_a_damaged_record_serves_what_landed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A pull leaves out a spilled key its donor cannot read, and the donor keeps
-/// the entry with its part warm, so anti-entropy brings the key across once
-/// the disk reads.
+/// Two owners, so `b` is the only donor the joiner has, and `b` cannot read
+/// a key it holds. The pull never vouches for the key's part, so it runs out
+/// its budget inside `open`. Anti-entropy is off, so no round carries the key
+/// and no warm-up gives up: until the disk reads the part stays cold, and once
+/// it does only a pull can bring the key.
 #[cfg(not(feature = "sim"))]
 #[tokio::test]
-async fn a_key_its_donor_cannot_read_during_a_pull_reaches_the_joiner_once_the_disk_reads() {
+#[allow(clippy::too_many_lines, reason = "one walk-through of one joiner")]
+async fn a_key_its_only_donor_cannot_read_during_a_pull_keeps_the_joiners_part_cold_until_the_disk_reads()
+ {
     let recorder = DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
     let _guard = metrics::set_default_local_recorder(&recorder);
     let name = "cache-it-unreadable-only-donor";
     let dir = spill_dir(name);
-    let config = patient_config();
+    let config = without_repair(patient_config());
     let (b, cache_b, warmer) = warmed_lone_donor(name, &config, &dir).await;
     // Stored through the peer-apply path, which queues no fan-out: `b` reads
-    // the spilled one off disk only to serve the joiner, in its pull or in an
-    // anti-entropy round with it.
+    // the spilled one off disk only to serve the joiner.
     let key = hold_spilled(&cache_b, b.node_id(), &[1, 2]).await[0];
     cache_b.shard.debug_fail_spill_reads(true);
     let _ = snapshotter.snapshot();
 
     let a = Cluster::builder(name)
         .seeds([b.local_gossip_addr()])
-        .config(with_one_pull(config))
+        .config(config)
         .build()
         .await
         .expect("a builds");
@@ -1172,47 +1182,174 @@ async fn a_key_its_donor_cannot_read_during_a_pull_reaches_the_joiner_once_the_d
         .open()
         .await
         .expect("a opens");
-    wait_until(CONVERGE, "a warms up", async || {
-        a.is_warm(&SmolStr::new(name))
-    })
-    .await;
 
-    // `a` warms on a pull that lands: `b` vouches for every part, the key's
-    // among them.
-    let seen = snapshotter.snapshot().into_vec();
-    assert_eq!(pull_timeouts(&seen, name), 0, "the pull lands");
-    let parts = u64::try_from(PART_SPACE).expect("the part count fits");
-    let served = counter_total(
-        &seen,
-        "sundog_rebalance_parts_total",
-        ("direction", "served"),
-    );
-    assert!(served >= parts, "{served} of {parts} parts served");
+    assert!(!a.is_warm(&SmolStr::new(name)), "no pull lands");
+    assert!(cache_a.shard.is_cold_part(part_of(key)));
+    let got = cache_a.fetch(&key).await;
     assert!(
-        !cache_a.shard.is_cold_part(part_of(key)),
-        "a serves the key's part"
+        matches!(got, Err(CacheError::FetchUnavailable { .. })),
+        "neither owner can answer: {got:?}"
     );
-    assert_eq!(cache_a.get_sync(&key), None, "the pull left the key out");
+    let seen = snapshotter.snapshot().into_vec();
+    assert_eq!(pull_timeouts(&seen, name), 0, "no warm-up gave up");
+    assert_eq!(
+        counter_total(
+            &seen,
+            "sundog_rebalance_parts_total",
+            ("direction", "served")
+        ),
+        0,
+        "b counts no unfinished stream as served"
+    );
+    assert!(
+        counter_total(&seen, "sundog_spill_reads_total", ("outcome", "io_error")) >= 1,
+        "the donor's read failed"
+    );
     let key_bytes = encode_key(&key).expect("u32 encodes");
     assert!(matches!(
         cache_b.shard.local_record(&key_bytes).1,
         LocalRecord::Live { spilled: true, .. }
     ));
     assert!(!cache_b.shard.is_cold_part(part_of(key)));
-    assert!(
-        counter_total(&seen, "sundog_spill_reads_total", ("outcome", "io_error")) >= 1,
-        "the donor's read failed"
-    );
 
     cache_b.shard.debug_fail_spill_reads(false);
-    wait_until(CONVERGE, "anti-entropy brings the key across", async || {
-        cache_a.get_sync(&key) == Some(value_of(key))
+    wait_until(
+        CONVERGE,
+        "a pull carries the key and a warms up",
+        async || a.is_warm(&SmolStr::new(name)) && cache_a.get_sync(&key) == Some(value_of(key)),
+    )
+    .await;
+    let seen = snapshotter.snapshot().into_vec();
+    assert_eq!(pull_timeouts(&seen, name), 0, "a pull lands");
+
+    cache_a.close().await;
+    cache_b.close().await;
+    a.shutdown().await;
+    warmer.shutdown().await;
+    b.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Three owners, so every node owns every part. `b` ranks ahead of `c` for
+/// the key it holds spilled and cannot read, so a joiner asks `b` for that
+/// part first. `c` counts the part as cold until a read on `b` has failed, so
+/// it donates no group holding the part ahead of `b`. Anti-entropy is off, so
+/// the key reaches the joiner by a pull.
+#[cfg(not(feature = "sim"))]
+#[tokio::test]
+async fn a_joiner_takes_a_key_its_first_donor_cannot_read_from_another_owner() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let name = "cache-it-unreadable-donor";
+    let config = without_repair(patient_config());
+    let mode = Mode::Distributed {
+        owners: std::num::NonZeroU8::new(3).expect("three is not zero"),
+    };
+    let donors = Donors::start(name, config.clone(), mode).await;
+    let key = donors.spill_a_key_on_b().await;
+    donors.cache_b.shard.debug_fail_spill_reads(true);
+    let residency_c = donors
+        .cache_c
+        .shard
+        .residency()
+        .expect("a distributed cache has a residency set");
+    residency_c.mark_cold(&[part_of(key)]);
+    let _ = snapshotter.snapshot();
+
+    let a = Cluster::builder(name)
+        .seeds([donors.b.local_gossip_addr()])
+        .config(config)
+        .build()
+        .await
+        .expect("a builds");
+    wait_for_peer_count(&a, 2).await;
+    let mut seen: Vec<SeriesSnapshot> = Vec::new();
+    let opening = a.cache::<u32, String>(name).mode(mode).open();
+    let unmarking = async {
+        wait_until(CONVERGE, "a read on b fails", async || {
+            seen.extend(snapshotter.snapshot().into_vec());
+            counter_total(&seen, "sundog_spill_reads_total", ("outcome", "io_error")) >= 1
+        })
+        .await;
+        residency_c.mark_serving(&[part_of(key)]);
+    };
+    let (opened, ()) = tokio::join!(opening, unmarking);
+    let cache_a = opened.expect("a opens");
+    wait_until(CONVERGE, "a warms up", async || {
+        a.is_warm(&SmolStr::new(name))
     })
     .await;
-    assert_eq!(
-        cache_a.fetch(&key).await.expect("local"),
-        Some(value_of(key))
+
+    let owners = cache_a.owners_of(&key);
+    assert_eq!(owners.len(), 3);
+    assert!(
+        ranks_ahead(&owners, donors.b.node_id(), donors.c.node_id()),
+        "a asks b before c"
     );
+    assert_eq!(cache_a.get_sync(&key), Some(value_of(key)));
+    seen.extend(snapshotter.snapshot().into_vec());
+    assert_eq!(pull_timeouts(&seen, name), 0, "a pull lands");
+    assert!(!donors.cache_b.shard.is_cold_part(part_of(key)));
+    let key_bytes = encode_key(&key).expect("u32 encodes");
+    assert!(matches!(
+        donors.cache_b.shard.local_record(&key_bytes).1,
+        LocalRecord::Live { spilled: true, .. }
+    ));
+
+    cache_a.close().await;
+    a.shutdown().await;
+    donors.down().await;
+}
+
+/// The exception to a donor holding a part back: with no other donor, a
+/// warm-up that gives up on missed pulls serves the part without the key its
+/// donor cannot read. The disk fails for the whole test, so no pull or
+/// anti-entropy round ever carries the key.
+#[cfg(not(feature = "sim"))]
+#[tokio::test]
+async fn a_joiner_whose_only_donor_never_reads_a_key_serves_without_it_once_the_warm_up_gives_up() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let name = "cache-it-unreadable-give-up";
+    let dir = spill_dir(name);
+    let config = patient_config();
+    let (b, cache_b, warmer) = warmed_lone_donor(name, &config, &dir).await;
+    let key = hold_spilled(&cache_b, b.node_id(), &[1, 2]).await[0];
+    cache_b.shard.debug_fail_spill_reads(true);
+    let _ = snapshotter.snapshot();
+
+    let a = Cluster::builder(name)
+        .seeds([b.local_gossip_addr()])
+        .config(config)
+        .build()
+        .await
+        .expect("a builds");
+    wait_for_peer_count(&a, 2).await;
+    let cache_a = a
+        .cache::<u32, String>(name)
+        .mode(Mode::distributed())
+        .open()
+        .await
+        .expect("a opens");
+    // The warm-up runs three pulls of `state_transfer_budget` each before it
+    // gives up.
+    wait_until(CONVERGE * 2, "the warm-up gives up", async || {
+        a.is_warm(&SmolStr::new(name))
+    })
+    .await;
+
+    let seen = snapshotter.snapshot().into_vec();
+    assert_eq!(pull_timeouts(&seen, name), 1, "the warm-up gave up");
+    assert!(!cache_a.shard.is_cold_part(part_of(key)));
+    assert_eq!(cache_a.get_sync(&key), None);
+    assert_eq!(cache_a.fetch(&key).await.expect("local"), None);
+    let key_bytes = encode_key(&key).expect("u32 encodes");
+    assert!(matches!(
+        cache_b.shard.local_record(&key_bytes).1,
+        LocalRecord::Live { spilled: true, .. }
+    ));
 
     cache_a.close().await;
     cache_b.close().await;

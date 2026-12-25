@@ -14,6 +14,16 @@ All notable changes to this project are documented in this file. Format follows
   their ids to the next donor. The donor flushes, shuts down its write half
   and reads until the requester closes, recording the acks, for at most the
   10 s request timeout. A requester that takes longer is cut. No wire change.
+- **A pull does not credit a part whose donor cannot read a key of it.** A
+  `Distributed` donor left a spilled key it failed to read out of a bucket
+  pull and still reported the part done, so the node that pulled answered a
+  miss for a key the donor held. The donor leaves the part unfinished, with
+  its whole bucket where the pull runs by bucket, and the puller keeps it cold
+  and takes it from another owner. With no other owner the pulls miss until
+  the donor's disk reads, so `open` can take the whole
+  `state_transfer_budget`. The part is still served without the key where the
+  background warm-up that follows such an `open` gives up, and where every
+  donor declines the request as cold. No wire change.
 
 ## [0.6.16] – 2026-12-25
 

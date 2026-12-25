@@ -219,7 +219,7 @@ pub trait RequestHandler: Send + Sync + 'static {
     /// [`RequestHandler::st_buckets_cold`], and
     /// [`RequestHandler::st_bucket_chunks`], treating each id as a whole
     /// bucket. It checks for cold ids once, ahead of the stream, so the
-    /// stream's `turned_cold` answers `false` for every id.
+    /// stream's `holds_back` answers `false` for every id.
     #[allow(private_interfaces, reason = "see RequestHandler::fetch's doc comment")]
     fn st_serve(&self, cache: SmolStr, ids: Vec<u16>, view_hash: u64) -> BoxFuture<'_, StServe> {
         Box::pin(async move {
@@ -236,7 +236,7 @@ pub trait RequestHandler: Send + Sync + 'static {
                 chunks: self.st_bucket_chunks(cache, ids.clone()),
                 order: ids,
                 parts,
-                turned_cold: Box::new(|_| false),
+                holds_back: Box::new(|_| false),
             }
         })
     }

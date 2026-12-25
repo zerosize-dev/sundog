@@ -1,7 +1,7 @@
 //! Tests for the cluster request handler: fetch, state-transfer and anti-entropy serving.
 
 use super::*;
-use crate::cluster::handler::{ClusterRequestHandler, serve_reply};
+use crate::cluster::handler::{ClusterRequestHandler, UnreadIds, holds_back, serve_reply};
 use crate::explain::ServeVerdict;
 use crate::hlc::Hlc;
 use crate::net::{AeServeOutcome, FetchServe, StServe};
@@ -768,7 +768,7 @@ fn a_part_and_two_ids() -> (PartId, [(Granularity, [u16; 2]); 2]) {
     )
 }
 
-/// The stream's `turned_cold` reads the residency set at the time of each
+/// The stream's `holds_back` reads the residency set at the time of each
 /// call, at the granularity the stream is decided at: a part that turns cold
 /// after the answer is built names its own id, and no other.
 #[tokio::test]
@@ -777,16 +777,16 @@ async fn cluster_request_handler_st_serve_reports_an_id_that_turns_cold_after_th
     let (turns, cases) = a_part_and_two_ids();
     for (granularity, ids) in cases {
         let (shard, residency, view_hash) = lone_donor(&name, granularity);
-        let StServe::Stream { turned_cold, .. } = handler_for(&name, shard)
+        let StServe::Stream { holds_back, .. } = handler_for(&name, shard)
             .st_serve(name.clone(), ids.to_vec(), view_hash)
             .await
         else {
             panic!("warm parts donate at {granularity:?}");
         };
-        assert_eq!(ids.map(&turned_cold), [false, false], "{granularity:?}");
+        assert_eq!(ids.map(&holds_back), [false, false], "{granularity:?}");
 
         residency.mark_cold(&[turns]);
-        assert_eq!(ids.map(&turned_cold), [true, false], "{granularity:?}");
+        assert_eq!(ids.map(&holds_back), [true, false], "{granularity:?}");
     }
 }
 
@@ -804,37 +804,37 @@ async fn cluster_request_handler_st_serve_reports_an_id_that_dropped_a_damaged_r
         let (shard, residency, view_hash) = lone_donor(&name, granularity);
         residency.mark_damaged(drops);
         residency.mark_serving(&[drops]);
-        let StServe::Stream { turned_cold, .. } = handler_for(&name, Arc::clone(&shard))
+        let StServe::Stream { holds_back, .. } = handler_for(&name, Arc::clone(&shard))
             .st_serve(name.clone(), ids.to_vec(), view_hash)
             .await
         else {
             panic!("a part pulled back donates at {granularity:?}");
         };
-        assert_eq!(ids.map(&turned_cold), [false, false], "{granularity:?}");
+        assert_eq!(ids.map(&holds_back), [false, false], "{granularity:?}");
 
         residency.mark_damaged(drops);
         residency.mark_serving(&[drops]);
         assert!(!shard.is_cold_part(drops), "the pull cleared the cold mark");
-        assert_eq!(ids.map(&turned_cold), [true, false], "{granularity:?}");
+        assert_eq!(ids.map(&holds_back), [true, false], "{granularity:?}");
 
-        let StServe::Stream { turned_cold, .. } = handler_for(&name, shard)
+        let StServe::Stream { holds_back, .. } = handler_for(&name, shard)
             .st_serve(name.clone(), ids.to_vec(), view_hash)
             .await
         else {
             panic!("a stream built after the pull donates at {granularity:?}");
         };
-        assert_eq!(ids.map(&turned_cold), [false, false], "{granularity:?}");
+        assert_eq!(ids.map(&holds_back), [false, false], "{granularity:?}");
     }
 }
 
-/// A spilled key the donor cannot read is left out of the stream and nothing
-/// else follows from it: no id reads as turned cold, the entry stays spilled
-/// and its part warm, and a stream after the disk reads again carries it.
+/// A spilled key the donor cannot read is left out of the stream and its id
+/// is held back, and no other id is. The entry stays spilled and its part
+/// warm, and a stream after the disk reads again carries the key and holds
+/// nothing back.
 #[cfg(all(feature = "spill", not(feature = "sim")))]
 #[tokio::test]
 #[allow(clippy::too_many_lines, reason = "one walk-through per granularity")]
-async fn cluster_request_handler_st_serve_leaves_out_a_spilled_key_it_cannot_read_and_names_no_id()
-{
+async fn cluster_request_handler_st_serve_holds_back_a_spilled_key_it_cannot_read() {
     use crate::SpillConfig;
     use crate::explain::LocalRecord;
 
@@ -905,13 +905,17 @@ async fn cluster_request_handler_st_serve_leaves_out_a_spilled_key_it_cannot_rea
                 }
             })
             .collect();
+        let unread_id = match granularity {
+            Granularity::Part => spilled_part.raw(),
+            Granularity::Bucket => spilled_part.bucket(),
+        };
         let handler = handler_for(&name, Arc::clone(&shard) as Arc<dyn ShardOps>);
 
         shard.debug_fail_spill_reads(true);
         let StServe::Stream {
             chunks,
             order,
-            turned_cold,
+            holds_back,
             ..
         } = handler
             .st_serve(name.clone(), ids.clone(), view.view_hash())
@@ -927,15 +931,20 @@ async fn cluster_request_handler_st_serve_leaves_out_a_spilled_key_it_cannot_rea
             .map(|rec| rec.key)
             .collect();
         assert_eq!(streamed, vec![key_bytes(resident)], "{granularity:?}");
-        for id in order {
-            assert!(!turned_cold(id), "id {id} at {granularity:?}");
+        for &id in &order {
+            assert_eq!(
+                holds_back(id),
+                id == unread_id,
+                "id {id} at {granularity:?}"
+            );
         }
         assert!(held_spilled(spilled), "{granularity:?}");
         assert!(!shard.is_cold_part(spilled_part), "{granularity:?}");
 
         shard.debug_fail_spill_reads(false);
-        let StServe::Stream { chunks, .. } =
-            handler.st_serve(name.clone(), ids, view.view_hash()).await
+        let StServe::Stream {
+            chunks, holds_back, ..
+        } = handler.st_serve(name.clone(), ids, view.view_hash()).await
         else {
             panic!("a warm owner donates at {granularity:?}");
         };
@@ -948,8 +957,38 @@ async fn cluster_request_handler_st_serve_leaves_out_a_spilled_key_it_cannot_rea
             .collect();
         streamed.sort();
         assert_eq!(streamed, keys.map(key_bytes).to_vec(), "{granularity:?}");
+        for &id in &order {
+            assert!(!holds_back(id), "id {id} at {granularity:?}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// An id is held back when a read of it left a key unread, or one of its
+/// parts has turned cold.
+#[test]
+fn holds_back_names_an_unread_id_or_one_with_a_turned_cold_part() {
+    let [first, second] = [PartId::new(9, 1), PartId::new(9, 2)];
+    let never = |_: PartId| false;
+    assert!(!holds_back(false, [first, second], never));
+    assert!(holds_back(true, [first, second], never));
+    assert!(holds_back(true, [], never));
+    assert!(holds_back(false, [first, second], |part| part == second));
+    assert!(!holds_back(false, [first], |part| part == second));
+    assert!(!holds_back(false, [], |_| true));
+}
+
+#[test]
+fn unread_ids_holds_only_ids_noted_with_a_key_and_clones_share_them() {
+    let ids = UnreadIds::default();
+    let shared = ids.clone();
+    assert!(!ids.note(7, &[]));
+    assert!(!ids.contains(7));
+    assert!(ids.note(7, &[Bytes::from_static(b"key")]));
+    assert!(shared.contains(7));
+    assert!(!shared.contains(8));
+    assert!(!shared.note(7, &[]));
+    assert!(ids.contains(7), "an empty read takes no id back");
 }
 
 /// `records_for_fetch`'s default body is `records_for` with no unreadable

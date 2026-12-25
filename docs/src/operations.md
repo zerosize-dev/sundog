@@ -298,10 +298,14 @@ cold. A `fetch_many` counts one error for each key no owner could answer, and
 the one call fails. A short burst right after a join or a leave is the second
 case. An owner that holds a key on disk and cannot read it is a third: it asks
 the key's other owners and declines its peers, so the error reaches callers
-when no other owner can answer. `expire`, `touch` and `persist` return the
-same error, which `sundog_fetch_total` does not count. Once it drops a damaged
-record, the key's part is cold there until the node pulls it from a co-owner,
-as after a join.
+when no other owner can answer. `expire`, `touch` and `persist` return the same
+error, which `sundog_fetch_total` does not count. A node pulling the key's part
+from that owner keeps the part cold and asks another owner. With none, its
+pulls keep missing. A node still warming up from its `open` gives up after
+repeated misses: `sundog_rebalance_pull_timeouts_total` rises once there, and
+the node serves the part without the key and answers a miss for it until
+anti-entropy brings it over. Once that owner drops a damaged record, the key's
+part is cold there until it pulls the part from a co-owner, as after a join.
 `sundog_spill_reads_total{outcome="io_error"}`
 or `{outcome="corrupt"}` rising names that node, whose disk is the thing to
 check; `Cache::explain` reads no value off disk and does not show it. Check

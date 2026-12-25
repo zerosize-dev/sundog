@@ -475,7 +475,8 @@ An entry spilled to a node's disk that the node cannot read never answers a
 fetch or a re-arm. `fetch`, `fetch_many`, `expire`, `touch` and `persist` on
 that node ask the key's other owners, as for a cold part, and end in
 `CacheError::FetchUnavailable` when none of them can answer; the node
-declines a peer's fetch of it. `get` and `get_many` ask no other node and
+declines a peer's fetch of it, and does not report its part done to a node
+that pulls it (below). `get` and `get_many` ask no other node and
 have no error to return, so such a key is a miss to them until this node
 holds a copy it can read. A damaged record is dropped by the read that finds
 it, and the node counts the key's part as cold until it pulls the part from a
@@ -488,13 +489,27 @@ member that would co-own it, once that member has been gone for
 `state_transfer_budget`.
 
 A node donating a part to another node's pull reports the part done only when
-the part is not cold at the report and dropped no damaged record while the
-pull ran. A damaged record it drops while the pull is reading the part
-therefore leaves the part unfinished, whether or not the donor has pulled the
-part back by then. The node that pulls keeps an unfinished part cold and takes
-it from another owner, retried as any missed pull is (below). Where there is
-no other, it serves the part after anti-entropy rounds
-with the donor, holding what the donor holds.
+the part is not cold at the report, dropped no damaged record while the pull
+ran, and the node read every spilled entry of it that the pull asked for.
+Otherwise it leaves the part unfinished, together with the rest of its bucket
+where the pull runs by bucket. A damaged record it drops while the pull is
+reading the part therefore leaves the part unfinished, whether or not the
+donor has pulled the part back by then. The node that pulls keeps an
+unfinished part cold and takes it from another owner, retried as any missed
+pull is (below). Two donors that each cannot read a different key of one part
+deliver both keys between them, and neither reports the part done.
+
+Where no owner reports the part done, what follows depends on the donor.
+After a dropped record the donor holds the part cold, and the node serves it
+after anti-entropy rounds with the donor, holding what the donor holds. While
+a donor cannot read a key and keeps the entry, pulls from it keep missing and
+the part stays cold, with two exceptions that serve the part without the key:
+a warm-up that gives up on missed pulls (below), and a donor that declines the
+whole request as cold. A donor does that when any part asked of it is cold
+there, and when every donor declines this way the node converges with each by
+anti-entropy and, once it has reached them all, serves the parts it asked for,
+except warm-reloaded ones that nothing has verified. Anti-entropy does not
+carry a key the donor cannot read.
 
 A change of owners never makes `fetch` or `fetch_many` return a miss for a
 key a live owner holds. It can make them return a stale value, an older one
@@ -519,7 +534,9 @@ serve what it holds once it is at least the third background pull and
 two anti-entropy intervals have passed since the first that missed.
 This is the exception to the rule above: a key that did not arrive
 reads as a miss there until anti-entropy brings it over, and a replayed
-record that was not verified is served. A part reads as cold, too, when
+record that was not verified is served. A key that no donor can read off disk
+is such a key, and anti-entropy brings it over once a donor's disk reads.
+A part reads as cold, too, when
 the failure detector drops a key's other owners and leaves a node
 owning its part alone: an owner dropped that way can be stalled or
 across a partition and still hold the key, so the part stays cold and

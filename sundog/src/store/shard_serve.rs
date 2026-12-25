@@ -932,21 +932,27 @@ where
         }
     }
 
-    /// A spilled entry whose read yields no record gets one more look: by
-    /// then it can be resident, deleted, or spilled at another place, as an
-    /// entry is whose region rotated under the first read. Every entry that
-    /// still yields no record is reported as unreadable, whatever stopped the
-    /// read, an entry the first read dropped as damaged included. Without the
-    /// `spill` feature nothing is.
+    /// Serves a fetch or a donation to a pull. A spilled entry whose read
+    /// yields no record gets one more look: by then it can be resident,
+    /// deleted, or spilled at another place, as an entry is whose region
+    /// rotated under the first read. Every entry that still yields no record
+    /// is reported as unreadable, whatever stopped the read, an entry the
+    /// first read dropped as damaged included. Without the `spill` feature
+    /// nothing is.
     fn records_for_fetch(&self, keys: Vec<Bytes>) -> BoxFuture<'_, (Vec<WireRecord>, Vec<Bytes>)> {
         #[cfg(feature = "spill")]
         {
             let keys = self.resident_keys(keys);
             let (records, spilled) = self.engine.records_for_or_spilled(&keys, self.now_ms());
             Box::pin(async move {
+                let wanted = records.len() + spilled.len();
                 let mut unreadable: Vec<Bytes> =
                     spilled.iter().map(|pointer| pointer.0.clone()).collect();
                 let mut records = self.with_spilled_reads(records, spilled).await;
+                // Every read yielded its record: there is no key to look for.
+                if records.len() == wanted {
+                    return (records, Vec::new());
+                }
                 let held = |records: &[WireRecord], unreadable: &mut Vec<Bytes>| {
                     let got: HashSet<&Bytes> = records.iter().map(|rec| &rec.key).collect();
                     unreadable.retain(|key| !got.contains(key));

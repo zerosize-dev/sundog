@@ -1,12 +1,13 @@
 //! The `RequestHandler` a cluster's mesh answers state-transfer, anti-entropy, fetch and load requests through, over the cluster's shard registry.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use futures::stream::{self, BoxStream, StreamExt as _};
+use parking_lot::Mutex;
 use smol_str::SmolStr;
 use tokio::time::Instant;
 
@@ -76,6 +77,39 @@ pub(super) fn serve_reply(
         },
         ServeVerdict::DeclineDistrusted | ServeVerdict::DeclineCold => FetchServe::Unavailable,
     }
+}
+
+/// The ids of one bucket stream with a key this node listed and could not
+/// read. Clones share the ids.
+#[derive(Debug, Clone, Default)]
+pub(super) struct UnreadIds(Arc<Mutex<HashSet<u16>>>);
+
+impl UnreadIds {
+    /// Notes `id` when `unreadable`, the keys one read of it could not read,
+    /// is not empty. Answers whether it noted the id.
+    pub(super) fn note(&self, id: u16, unreadable: &[Bytes]) -> bool {
+        let unread = !unreadable.is_empty();
+        if unread {
+            self.0.lock().insert(id);
+        }
+        unread
+    }
+
+    /// Whether `id` was noted.
+    pub(super) fn contains(&self, id: u16) -> bool {
+        self.0.lock().contains(&id)
+    }
+}
+
+/// Whether a donor holds an id back from a pull: a chunk read of it left a
+/// key unread (`unread`), or `turned_cold` names one of its `parts`. Pure;
+/// unit tested directly.
+pub(super) fn holds_back(
+    unread: bool,
+    parts: impl IntoIterator<Item = PartId>,
+    turned_cold: impl FnMut(PartId) -> bool,
+) -> bool {
+    unread || parts.into_iter().any(turned_cold)
 }
 
 impl RequestHandler for ClusterRequestHandler {
@@ -313,12 +347,20 @@ impl RequestHandler for ClusterRequestHandler {
             }
             let parts = parts().count() as u64;
             let marks = Arc::clone(&shard);
+            let unread = UnreadIds::default();
             StServe::Stream {
-                chunks: id_chunks(shard, granularity, &order, self.rebalance_chunk_bytes),
+                chunks: id_chunks(
+                    shard,
+                    granularity,
+                    &order,
+                    self.rebalance_chunk_bytes,
+                    unread.clone(),
+                ),
                 order,
                 parts,
-                turned_cold: Box::new(move |id| {
-                    parts_of_wire_id(granularity, id).any(|part| {
+                holds_back: Box::new(move |id| {
+                    let parts = parts_of_wire_id(granularity, id);
+                    holds_back(unread.contains(id), parts, |part| {
                         marks.is_cold_part(part)
                             || watch.as_ref().is_some_and(|watch| watch.saw(part))
                     })
@@ -357,7 +399,13 @@ impl RequestHandler for ClusterRequestHandler {
         };
         let granularity = current_granularity(shard.as_ref());
         let order = serve_order(granularity, buckets);
-        id_chunks(shard, granularity, &order, self.rebalance_chunk_bytes)
+        id_chunks(
+            shard,
+            granularity,
+            &order,
+            self.rebalance_chunk_bytes,
+            UnreadIds::default(),
+        )
     }
 }
 
@@ -396,12 +444,14 @@ pub(super) fn bucket_runs(granularity: Granularity, ids: &[u16]) -> impl Iterato
 /// Streams the records of `ids`, in [`serve_order`], as frames tagged with
 /// their id: one entries read per bucket run, then `chunk_bytes`-sized key
 /// batches read one at a time, each split on the frame cap. An id holding
-/// nothing yields no frame.
+/// nothing yields no frame. A batch with a key that cannot be read notes its
+/// id in `unread` before any frame of a later id is yielded.
 fn id_chunks(
     shard: Arc<dyn ShardOps>,
     granularity: Granularity,
     ids: &[u16],
     chunk_bytes: u64,
+    unread: UnreadIds,
 ) -> BoxStream<'static, (u16, Vec<WireRecord>)> {
     let runs: Vec<Vec<u16>> = bucket_runs(granularity, ids).map(<[u16]>::to_vec).collect();
     let keys_shard = Arc::clone(&shard);
@@ -416,7 +466,18 @@ fn id_chunks(
         })
         .then(move |(id, batch)| {
             let shard = Arc::clone(&shard);
-            async move { (id, shard.skip_unframeable(shard.records_for(batch).await)) }
+            let unread = unread.clone();
+            async move {
+                let (records, unreadable) = shard.records_for_fetch(batch).await;
+                if unread.note(id, &unreadable) {
+                    tracing::debug!(
+                        id,
+                        keys = unreadable.len(),
+                        "spilled keys unreadable; the pull does not report the id done"
+                    );
+                }
+                (id, shard.skip_unframeable(records))
+            }
         })
         .flat_map(|(id, recs)| {
             stream::iter(
@@ -457,8 +518,8 @@ async fn id_keys(
 
 /// Splits one bucket's `keys` into groups whose estimated encoded size
 /// (`wire::RECORD_HEADER_LEN + key.len()` per key, the only size known
-/// before `records_for` reads each value) is `<= chunk_bytes`. A key whose
-/// own estimate already meets or exceeds `chunk_bytes` still gets a
+/// before `records_for_fetch` reads each value) is `<= chunk_bytes`. A key
+/// whose own estimate already meets or exceeds `chunk_bytes` still gets a
 /// one-key group of its own rather than being dropped.
 pub(super) fn st_bucket_key_sub_batches(keys: Vec<Bytes>, chunk_bytes: u64) -> Vec<Vec<Bytes>> {
     let mut sub_batches = Vec::new();
