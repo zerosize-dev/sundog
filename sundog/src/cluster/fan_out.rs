@@ -8,6 +8,10 @@
 //! one with its past deadline, and a write whose entry is gone travels as an
 //! invalidation of the version written, so a peer that receives it stops
 //! serving the value the write replaced.
+//!
+//! Only a write some peer takes is read back ([`Audience`]). A write of a
+//! node with no live peer, or of a part this node solely owns, is left
+//! unread, so it costs no disk read when its value is spilled.
 
 use std::hash::Hash;
 use std::sync::Arc;
@@ -26,8 +30,8 @@ use crate::net::{Mesh, MsgClass, OutFrame, SendBudget, batch_forward, batch_repl
 use crate::node::NodeId;
 use crate::ownership::OwnershipView;
 use crate::store::{
-    FanOutItem, FanOutQueue, FanOutRecords, Mode, PartId, Shard, ShardOps, newest_per_backlog,
-    newest_per_key,
+    FanOutItem, FanOutQueue, FanOutRecords, Mode, PartId, Shard, ShardOps, encode_key,
+    newest_per_backlog, newest_per_key,
 };
 use crate::wire::{self, Msg, WireRecord};
 
@@ -444,9 +448,95 @@ fn broadcast_replicate(
     }
 }
 
+/// Who can hear of the writes one drain applied, as of one look at the
+/// membership or the ownership view. A drain reads the writes this names a
+/// recipient for, and sends under the same value.
+pub(crate) enum Audience {
+    /// `Mode::Local`.
+    Nobody,
+    /// `Invalidation` and `Replicated`: every live peer and its protocol.
+    Peers(Vec<(NodeId, u16)>),
+    /// `Distributed`: the other owners of a write's part, `None` while the
+    /// shard has no ownership view.
+    Owners(Option<Arc<OwnershipView>>),
+}
+
+impl Audience {
+    /// The audience of a `mode` cache's writes at this moment.
+    pub(crate) fn current<K, V>(shard: &Shard<K, V>, cluster: &Cluster, mode: Mode) -> Self
+    where
+        K: Hash + Eq + Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+        V: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+    {
+        match mode {
+            Mode::Local => Self::Nobody,
+            Mode::Invalidation | Mode::Replicated => Self::Peers(
+                cluster
+                    .peers()
+                    .into_iter()
+                    .map(|peer| (peer.node, peer.protocol))
+                    .collect(),
+            ),
+            Mode::Distributed { .. } => Self::Owners(shard.ownership_view()),
+        }
+    }
+
+    /// Whether some node other than `self_node` hears of a write. `part`
+    /// answers the write's part, `None` for a key that does not encode, and
+    /// is asked only for [`Audience::Owners`] with a view. Pure; unit tested
+    /// directly.
+    pub(crate) fn takes(&self, self_node: NodeId, part: impl FnOnce() -> Option<PartId>) -> bool {
+        match self {
+            Self::Nobody | Self::Owners(None) => false,
+            Self::Peers(peers) => !peers.is_empty(),
+            Self::Owners(Some(view)) => {
+                part().is_some_and(|part| view.owners_of(part).iter().any(|&n| n != self_node))
+            }
+        }
+    }
+}
+
+/// Reads back the writes of `unheard` that some peer takes, and leaves the
+/// others in it, unread. Answers what was read and the audience to send it
+/// under.
+///
+/// A read awaits, and a peer or co-owner can appear meanwhile, so the
+/// audience is taken again after each read. The one that names no further
+/// write is the one answered, with no await after it is taken. A write left
+/// unread is neither a record nor departed: the recipients of a departed
+/// write are a subset of the recipients of its record.
+pub(crate) async fn read_heard<K, V>(
+    shard: &Shard<K, V>,
+    cluster: &Cluster,
+    mode: Mode,
+    unheard: &mut Vec<(K, Hlc)>,
+) -> (FanOutRecords, Audience)
+where
+    K: Hash + Eq + Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+    V: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+{
+    let mut read = FanOutRecords::default();
+    loop {
+        let audience = Audience::current(shard, cluster, mode);
+        let (heard, rest): (Vec<_>, Vec<_>) =
+            std::mem::take(unheard).into_iter().partition(|(key, _)| {
+                audience.takes(cluster.node_id(), || {
+                    encode_key(key).ok().map(|bytes| PartId::of_key(&bytes))
+                })
+            });
+        *unheard = rest;
+        if heard.is_empty() {
+            return (read, audience);
+        }
+        let fan = shard.fan_out_records(&heard).await;
+        read.records.extend(fan.records);
+        read.departed.extend(fan.departed);
+    }
+}
+
 #[allow(
     clippy::too_many_lines,
-    reason = "one branch per Mode, each with its own send path"
+    reason = "one arm per audience, each with its own send path"
 )]
 pub(crate) async fn fan_out_batch<K, V>(
     shard: &Shard<K, V>,
@@ -470,8 +560,8 @@ pub(crate) async fn fan_out_batch<K, V>(
             FanOutItem::Forward(rec) => forwarded.push(rec),
         }
     }
-    let applied = newest_per_key(applied);
-    if applied.is_empty() && forwarded.is_empty() {
+    let mut unheard = newest_per_key(applied);
+    if unheard.is_empty() && forwarded.is_empty() {
         return;
     }
 
@@ -481,10 +571,18 @@ pub(crate) async fn fan_out_batch<K, V>(
     // and no anti-entropy round covers it, so its version is sent to the
     // peers as an invalidation, after the records. A forwarded record never
     // applies locally, so it travels exactly as built.
+    let (read, audience) = read_heard(shard, cluster, mode, &mut unheard).await;
     let FanOutRecords {
         mut records,
         departed,
-    } = shard.fan_out_records(&applied).await;
+    } = read;
+    if matches!(audience, Audience::Owners(None)) && !unheard.is_empty() {
+        tracing::debug!(
+            cache = %cache_name,
+            unsent = unheard.len(),
+            "no ownership view; writes not sent"
+        );
+    }
     // `records[read_back..]` are the forwarded records, which this node has
     // not applied.
     let read_back = records.len();
@@ -493,91 +591,71 @@ pub(crate) async fn fan_out_batch<K, V>(
         return;
     }
 
-    if let Mode::Distributed { .. } = mode {
-        let Some(view) = shard.ownership_view() else {
-            if !departed.is_empty() {
-                tracing::debug!(
-                    cache = %cache_name,
-                    departed = departed.len(),
-                    "no ownership view; departed writes not invalidated"
-                );
-            }
-            return;
-        };
-        // A write forwarded before this node owned its part, but owned by
-        // the time the queue drains, lands here too: sending it only to
-        // the other owners (or nobody, if this node is the sole owner)
-        // would lose the one copy that exists. It applies as a forward, so a
-        // stamp this node's clock refuses is held rather than dropped. A
-        // local write of the same key in the drain does not stand in for
-        // it: the co-owners take the record as one this node kept.
-        let mine: Vec<WireRecord> = records[read_back..]
-            .iter()
-            .filter(|rec| view.owns(PartId::of_key(rec.key.as_ref())))
-            .cloned()
-            .collect();
-        if !mine.is_empty() {
-            shard.apply_forwarded_batch(mine).await;
-        }
-        let plan = plan_departed_sends(
-            mode,
-            &[],
-            Some(&view),
-            cluster.node_id(),
-            shard.merges(),
-            departed,
-        );
-        fan_out_to_owners(
-            cluster.mesh(),
-            cache_name,
-            &view,
-            cluster.node_id(),
-            records,
-            plan,
-            SendBudget::Idle(cluster.config().fan_out_stall_timeout),
-        )
-        .await;
-        return;
-    }
-
-    match mode {
-        // Distributed is handled, and returned, above.
-        Mode::Local | Mode::Distributed { .. } => (),
-        Mode::Invalidation => {
-            // A peer that folds gets each live record as a replicate frame
-            // and each tombstone as an invalidation; every other peer
-            // gets an invalidation per record, which carries no value for a
-            // low-protocol peer to misdecode.
-            let peers: Vec<(NodeId, u16)> = cluster
-                .peers()
-                .into_iter()
-                .map(|peer| (peer.node, peer.protocol))
+    match audience {
+        Audience::Nobody | Audience::Owners(None) => {}
+        Audience::Owners(Some(view)) => {
+            // A write forwarded before this node owned its part, but owned
+            // by the time the queue drains, lands here too: sending it only
+            // to the other owners (or nobody, if this node is the sole
+            // owner) would lose the one copy that exists. It applies as a
+            // forward, so a stamp this node's clock refuses is held rather
+            // than dropped. A local write of the same key in the drain does
+            // not stand in for it: the co-owners take the record as one this
+            // node kept.
+            let mine: Vec<WireRecord> = records[read_back..]
+                .iter()
+                .filter(|rec| view.owns(PartId::of_key(rec.key.as_ref())))
+                .cloned()
                 .collect();
-            broadcast_invalidation(cluster.mesh(), &peers, shard.merges(), cache_name, records);
-        }
-        // Pre-batched by the same budget/count rules `net::conn`'s writer
-        // uses for coalescing, so a drained burst can't flood the outbox
-        // into drop-newest. The writer-side coalescer still catches trickle
-        // writes arriving one drained event at a time.
-        Mode::Replicated => {
-            broadcast_replicate(
-                cluster.mesh(),
-                &cluster.live_peer_ids(),
-                cache_name,
-                records,
+            if !mine.is_empty() {
+                shard.apply_forwarded_batch(mine).await;
+            }
+            let plan = plan_departed_sends(
+                mode,
+                &[],
+                Some(&view),
+                cluster.node_id(),
+                shard.merges(),
+                departed,
             );
+            fan_out_to_owners(
+                cluster.mesh(),
+                cache_name,
+                &view,
+                cluster.node_id(),
+                records,
+                plan,
+                SendBudget::Idle(cluster.config().fan_out_stall_timeout),
+            )
+            .await;
+        }
+        Audience::Peers(peers) => {
+            let ids: Vec<NodeId> = peers.iter().map(|&(node, _)| node).collect();
+            if matches!(mode, Mode::Invalidation) {
+                // A peer that folds gets each live record as a replicate
+                // frame and each tombstone as an invalidation; every other
+                // peer gets an invalidation per record, which carries no
+                // value for a low-protocol peer to misdecode.
+                broadcast_invalidation(cluster.mesh(), &peers, shard.merges(), cache_name, records);
+            } else {
+                // Pre-batched by the same budget/count rules `net::conn`'s
+                // writer uses for coalescing, so a drained burst can't flood
+                // the outbox into drop-newest. The writer-side coalescer
+                // still catches trickle writes arriving one drained event at
+                // a time.
+                broadcast_replicate(cluster.mesh(), &ids, cache_name, records);
+            }
+            let plan = plan_departed_sends(
+                mode,
+                &ids,
+                None,
+                cluster.node_id(),
+                shard.merges(),
+                departed,
+            );
+            send_departed(cluster.mesh(), cache_name, plan);
         }
     }
-    let peers = cluster.live_peer_ids();
-    let plan = plan_departed_sends(
-        mode,
-        &peers,
-        None,
-        cluster.node_id(),
-        shard.merges(),
-        departed,
-    );
-    send_departed(cluster.mesh(), cache_name, plan);
 }
 
 // The grouping logic is pure and mesh-free; this is `fan_out_to_owners`'s
@@ -591,7 +669,6 @@ mod tests {
     use crate::hlc::Hlc;
     use crate::ownership::OwnershipView;
     use crate::store::crdt::{PnCounter, PnCounterResolver, WriterId};
-    use crate::store::encode_key;
 
     /// Mirrors `store::bucket_of`'s formula so a test can compute which
     /// anti-entropy bucket a key lands in without that private function.

@@ -9,6 +9,7 @@ mod explain_probes;
 mod explain_reads;
 mod fan_out_departed;
 mod fan_out_stall;
+mod fan_out_unheard;
 mod fetch_many_cluster;
 mod fetch_many_driver;
 mod fetch_many_pure;

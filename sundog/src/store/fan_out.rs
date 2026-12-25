@@ -216,9 +216,9 @@ fn fan_out_backlog_gauge_value(len: usize) -> f64 {
 /// One entry in a shard's fan-out queue. `Applied` is every write this
 /// shard holds, with the version it was stored at: every mode's own local
 /// write, and an owner's write under `Mode::Distributed`.
-/// `cluster::fan_out_batch` re-fetches its current record through
-/// `Shard::fan_out_records`, which reports a write whose entry is gone as
-/// departed. `Forward` is a `Mode::Distributed` non-owner write: the record
+/// `cluster::fan_out_batch` re-fetches the current record of each such write
+/// some peer takes, through `Shard::fan_out_records`, which reports a write
+/// whose entry is gone as departed. `Forward` is a `Mode::Distributed` non-owner write: the record
 /// is never applied, so there is nothing to re-fetch, and the fully built
 /// [`WireRecord`] travels with the queue entry itself. One queue, one drain,
 /// for every mode: this generalizes [`FanOutQueue`]'s item type rather than

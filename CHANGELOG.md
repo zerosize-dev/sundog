@@ -24,6 +24,14 @@ All notable changes to this project are documented in this file. Format follows
   `state_transfer_budget`. The part is still served without the key where the
   background warm-up that follows such an `open` gives up, and where every
   donor declines the request as cold. No wire change.
+- **A write no peer takes costs no disk read.** The fan-out read a spilled
+  write's value back before it looked for a recipient, so a lone
+  `Replicated` or merging `Invalidation` node and a `Distributed` sole owner
+  read a value they sent to nobody. It reads only the writes a live peer
+  (`Replicated`, `Invalidation`) or another owner of the part (`Distributed`)
+  receives. A damaged record left on disk that way is found by the next read
+  of it: a `get`, a re-arm, a fetch answer, anti-entropy or a state transfer.
+  No wire change.
 
 ## [0.6.16] – 2026-12-25
 

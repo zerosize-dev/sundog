@@ -558,8 +558,8 @@ where
             .collect()
     }
 
-    /// What `cluster::fan_out_batch` sends for a burst of drained writes,
-    /// each a key with the version it was written at. Reads the written
+    /// What `cluster::fan_out_batch` sends for the drained writes some peer
+    /// takes, each a key with the version it was written at. Reads the written
     /// view: an entry past its expiry is returned with its past deadline, so
     /// a zero-TTL write and `expire(k, ZERO)` reach the peers as lapsed
     /// records, and a spilled entry's value is read off disk. A write with

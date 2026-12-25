@@ -588,8 +588,7 @@ impl Cluster {
         self.inner.membership.peers()
     }
 
-    /// The live peer set as node ids only, what `Cache`'s fan-out loop
-    /// iterates.
+    /// The live peer set as node ids only.
     pub(crate) fn live_peer_ids(&self) -> Vec<NodeId> {
         self.inner
             .membership
