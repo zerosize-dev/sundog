@@ -194,7 +194,9 @@ where
     /// the pending fold, past that cap and larger than it was. Returns
     /// [`CacheError::OverMemoryCeiling`] as [`Shard::insert`] does; a call
     /// folded into a pending value within the window is checked when it is
-    /// made, not when the fold flushes.
+    /// made, not when the fold flushes. Returns [`CacheError::Codec`] for a
+    /// call folded into a pending value when the resolver's bytes do not
+    /// decode as `V`; the pending value stays as it is.
     pub async fn merge(&self, key: K, value: V) -> Result<(), CacheError> {
         self.merge_expiring(key, value, None).await
     }
@@ -483,7 +485,9 @@ where
     ///
     /// Returns [`CacheError::ValueTooLarge`] when the fold of the two sides
     /// would pass the frame cap and be larger than the pending value; the
-    /// pending value stays as it is.
+    /// pending value stays as it is. Returns [`CacheError::Codec`] when the
+    /// resolver's bytes do not decode as `V`; the pending value stays as it is
+    /// and the drop is counted.
     fn fold_into_occupied_merge(
         &self,
         slot: OccupiedEntry<'_, K, PendingMerge<V>>,
@@ -546,8 +550,9 @@ where
                     self.count_merge_refused();
                     return Err(self.merge_too_large(merged_bytes.len()));
                 }
-                let merged_value: V =
-                    postcard::from_bytes(&merged_bytes).map_err(CodecError::from)?;
+                let merged_value: V = postcard::from_bytes(&merged_bytes)
+                    .inspect_err(|_| self.count_merge_undecodable())
+                    .map_err(CodecError::from)?;
                 let entry = slot.into_mut();
                 entry.value = merged_value;
                 entry.encoded = merged_bytes;

@@ -824,50 +824,78 @@ fn an_unseeded_run_refuses_a_step_at_the_index_of_its_entry() {
 
 #[test]
 fn a_run_plan_gives_each_entry_one_fate() {
-    use RunSlot::{Absorbed, Refused, Survivor, Unconsumed};
+    use RunSlot::{Absorbed, Refused, Survivor, Unconsumed, Undecodable};
 
     // A fold seeded by a stored record merges from the run's first entry.
-    assert_eq!(plan_run(2, 2, 0, &[]), [Absorbed, Survivor]);
+    assert_eq!(plan_run(2, 2, 0, &[], &[]), [Absorbed, Survivor]);
     assert_eq!(
-        plan_run(3, 3, 0, &[(1, 9)]),
+        plan_run(3, 3, 0, &[(1, 9)], &[]),
         [Absorbed, Refused(9), Survivor]
     );
     assert_eq!(
-        plan_run(3, 3, 0, &[(2, 9)]),
+        plan_run(3, 3, 0, &[(2, 9)], &[]),
         [Absorbed, Survivor, Refused(9)]
     );
     assert_eq!(
-        plan_run(3, 3, 0, &[(0, 7), (1, 8), (2, 9)]),
+        plan_run(3, 3, 0, &[(0, 7), (1, 8), (2, 9)], &[]),
         [Refused(7), Refused(8), Refused(9)],
         "every step refused against the stored record leaves no survivor"
     );
 
     // An unseeded fold merges from the run's second entry on.
-    assert_eq!(plan_run(3, 3, 1, &[]), [Absorbed, Absorbed, Survivor]);
+    assert_eq!(plan_run(3, 3, 1, &[], &[]), [Absorbed, Absorbed, Survivor]);
     assert_eq!(
-        plan_run(3, 3, 1, &[(0, 9)]),
+        plan_run(3, 3, 1, &[(0, 9)], &[]),
         [Absorbed, Refused(9), Survivor]
     );
     assert_eq!(
-        plan_run(3, 3, 1, &[(1, 9)]),
+        plan_run(3, 3, 1, &[(1, 9)], &[]),
         [Absorbed, Survivor, Refused(9)]
     );
     assert_eq!(
-        plan_run(3, 3, 1, &[(0, 7), (1, 8)]),
+        plan_run(3, 3, 1, &[(0, 7), (1, 8)], &[]),
         [Survivor, Refused(7), Refused(8)],
         "the run's own first entry survives when every merge is refused"
     );
 
     // A fold that stopped early leaves the rest for sequential application.
     assert_eq!(
-        plan_run(4, 2, 0, &[(1, 9)]),
+        plan_run(4, 2, 0, &[(1, 9)], &[]),
         [Survivor, Refused(9), Unconsumed, Unconsumed]
     );
     assert_eq!(
-        plan_run(4, 2, 1, &[]),
+        plan_run(4, 2, 1, &[], &[]),
         [Absorbed, Survivor, Unconsumed, Unconsumed]
     );
-    assert_eq!(plan_run(0, 0, 0, &[]), []);
+    assert_eq!(plan_run(0, 0, 0, &[], &[]), []);
+
+    // A step whose merge did not decode keeps its own slot, and the survivor
+    // skips it.
+    assert_eq!(
+        plan_run(3, 3, 0, &[], &[1]),
+        [Absorbed, Undecodable, Survivor]
+    );
+    assert_eq!(
+        plan_run(3, 3, 0, &[], &[2]),
+        [Absorbed, Survivor, Undecodable]
+    );
+    assert_eq!(
+        plan_run(2, 2, 0, &[], &[0, 1]),
+        [Undecodable, Undecodable],
+        "every step undecodable against the stored record leaves no survivor"
+    );
+    assert_eq!(
+        plan_run(3, 3, 1, &[], &[0, 1]),
+        [Survivor, Undecodable, Undecodable]
+    );
+    assert_eq!(
+        plan_run(3, 3, 0, &[(0, 7)], &[2]),
+        [Refused(7), Survivor, Undecodable]
+    );
+    assert_eq!(
+        plan_run(4, 2, 0, &[], &[1]),
+        [Survivor, Undecodable, Unconsumed, Unconsumed]
+    );
 }
 
 #[test]
@@ -878,7 +906,7 @@ fn a_run_plan_of_many_refused_steps_takes_one_pass() {
     let refused: Vec<(usize, usize)> = (0..len).map(|step| (step, 9)).collect();
     let started = Instant::now();
 
-    let plan = plan_run(len, len, 0, &refused);
+    let plan = plan_run(len, len, 0, &refused, &[]);
 
     assert!(plan.iter().all(|slot| *slot == RunSlot::Refused(9)));
     assert!(

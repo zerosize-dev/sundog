@@ -399,9 +399,12 @@ impl MergeCap {
 
 /// What [`resolve_and_rebind`] decided for a write.
 pub(super) enum Rebound<V> {
-    /// The write changes nothing: it lost outright, an already-absorbed merge
-    /// came back, or the resolver's bytes did not decode.
+    /// The write changes nothing: it lost outright, or an already-absorbed
+    /// merge came back.
     Lost,
+    /// The resolver's merged bytes do not decode as `V`: nothing is stored and
+    /// the write is dropped.
+    Undecodable,
     /// Store this version and content.
     Store(Hlc, Incoming<V>),
     /// The merge would leave the record `size` value bytes long, past the
@@ -415,9 +418,10 @@ pub(super) enum Rebound<V> {
 /// and content [`merge_version`] decides, unless the merged content fails
 /// `cap`: [`Rebound::TooLarge`] then stores nothing. Returns
 /// [`Rebound::Lost`] for a rejected write (outright loss, the engine-enforced
-/// tombstone/spill guard, a redelivered already-absorbed merge, or bytes that
-/// fail to decode as `V`) and [`Rebound::Store`] otherwise: unchanged for an
-/// outright win, rebound for a merge. Only a
+/// tombstone/spill guard, or a redelivered already-absorbed merge),
+/// [`Rebound::Undecodable`] for merged bytes that fail to decode as `V`, and
+/// [`Rebound::Store`] otherwise: unchanged for an outright win, rebound for a
+/// merge. Only a
 /// merge meets `cap`; an outright win is the contribution itself, which the
 /// writer checked. A merge whose result is the contribution, as when the
 /// stored side has lapsed or the resolver keeps the contribution, is held to
@@ -505,7 +509,7 @@ pub(super) fn resolve_and_rebind<V: DeserializeOwned>(
                 MergedVersion::Store(new_ver) => {
                     // Never trust a resolver's bytes blindly: reject, don't panic.
                     let Ok(decoded): Result<V, _> = postcard::from_bytes(&value) else {
-                        return Rebound::Lost;
+                        return Rebound::Undecodable;
                     };
                     Rebound::Store(
                         new_ver,

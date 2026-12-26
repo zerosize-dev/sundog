@@ -48,7 +48,7 @@ addresses once it forms, under `cluster formed`.
 | `sundog_tombstones_ignored_total{cache}` | tombstones a peer sent that arrived already past their retention and were ignored: stored nowhere, deleting nothing. A late delete, an expiry tombstone past its `tombstone_ttl` and a delete offered by a node that defers all count. A forwarded delete among them, a non-owner's or an owner's own to its co-owners, is lost, since every node ignores it alike, and also logs a warning, at most once a minute; see [guarantees](guarantees.md#deletes) |
 | `sundog_cache_bytes{cache}` | a cache with a `max_resident_bytes` ceiling: resident bytes of this node's live entries, as `Cache::resident_bytes` counts them |
 | `sundog_ceiling_refusals_total{cache, kind}` | a cache with a `max_resident_bytes` ceiling: local writes refused (`write`) and fills returned uncached (`fill`) |
-| `sundog_merge_refused_total{cache, reason}` | merges refused instead of stored: `too_large`, a merge whose result would pass `max_frame` and be larger than the value it replaces, or a CRDT compaction rewrite that would. A local call gets `CacheError::ValueTooLarge`; a merge from a peer, a coalesced fold at its flush, or a compaction pass leaves the stored value as it is and logs a warning, at most once a minute for each cache; see [Merges are refused at the frame limit](#merges-are-refused-at-the-frame-limit) |
+| `sundog_merge_refused_total{cache, reason}` | merges refused instead of stored. `too_large`: a merge whose result would pass `max_frame` and be larger than the value it replaces, or a CRDT compaction rewrite that would. A local call gets `CacheError::ValueTooLarge`; a merge from a peer, a coalesced fold at its flush, or a compaction pass leaves the stored value as it is and logs a warning, at most once a minute for each cache; see [Merges are refused at the frame limit](#merges-are-refused-at-the-frame-limit). `undecodable`: a `ConflictResolver::merge` result that does not decode as the cache's value type; the stored or pending value stays as it is and nothing is logged. It counts attempts, not distinct writes: a peer record sent again by anti-entropy counts each time; see [Merged values do not decode](#merged-values-do-not-decode) |
 | `sundog_sync_skipped_total{cache, reason}` | records left out of anti-entropy, state transfer or a rebalance chunk: `too_large`, a record that does not fit one frame. It stays on its node and every other key syncs; a warning, at most once a minute for each cache, identifies the largest by `largest_key_hash` and `largest_key_len` |
 | `sundog_fan_out_backlog{cache}` | written keys not yet sent to peers |
 | `sundog_fan_out_wait_timeouts_total{cache}` | writes that waited out `fan_out_wait_timeout` for backlog room and proceeded over capacity |
@@ -432,9 +432,9 @@ write stamp had its system clock stepped back; its writes keep their order.
 
 ### Merges are refused at the frame limit
 
-`sundog_merge_refused_total` rises. A merged value would pass `max_frame`,
-4 MiB by default, and be larger than the value it replaces, so the node
-refused the merge and kept the value as it was. A call on this node got
+`sundog_merge_refused_total{reason="too_large"}` rises. A merged value would
+pass `max_frame`, 4 MiB by default, and be larger than the value it replaces,
+so the node refused the merge and kept the value as it was. A call on this node got
 `CacheError::ValueTooLarge`. A merge from a peer, or a fold that flushed out
 of a `merge_coalesce_window`, had no caller to tell: the node logged a
 warning that identifies the key by `key_hash` and `key_len`, the merged size
@@ -458,6 +458,18 @@ application, as
 [the resolver guide](resolvers.md#a-merged-value-stays-within-a-frame)
 describes. Nodes under different `max_frame` values refuse what the larger one
 builds, so set the same on every node.
+
+### Merged values do not decode
+
+`sundog_merge_refused_total{reason="undecodable"}` rises. The cache's
+`ConflictResolver::merge` returned bytes that do not decode as the cache's value
+type, so the node kept the value it had and dropped the incoming one. A write on
+this node returns `Ok`, except a call folded into a pending value within a
+`merge_coalesce_window`, which gets `CacheError::Codec`. Replicas stay apart
+while they refuse each other's records, and anti-entropy offers them again, so
+the counter keeps rising with no new writes. Fix the resolver to return the
+value type's encoding, and run the same resolver and value type on every node;
+see [Writing your own](resolvers.md#writing-your-own).
 
 ### Records are left out of a sync
 

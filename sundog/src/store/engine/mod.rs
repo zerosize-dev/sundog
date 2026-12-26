@@ -572,6 +572,8 @@ pub(crate) enum ApplyOutcome<K, V> {
     /// the engine's [`MergeCap`] and larger than the value it replaces;
     /// nothing changes.
     TooLarge { key_bytes: Bytes, size: usize },
+    /// A merge built bytes that do not decode as `V`; nothing changes.
+    Undecodable,
 }
 
 impl<K, V> ApplyOutcome<K, V> {
@@ -580,24 +582,24 @@ impl<K, V> ApplyOutcome<K, V> {
     pub(crate) const fn too_large(&self) -> Option<usize> {
         match self {
             Self::TooLarge { size, .. } => Some(*size),
-            Self::Rejected | Self::Put { .. } | Self::Tombstoned { .. } => None,
+            Self::Rejected | Self::Undecodable | Self::Put { .. } | Self::Tombstoned { .. } => None,
         }
     }
 
-    /// The key a write landed on; `None` for a rejected or refused write,
-    /// which changed nothing and has nothing to fan out.
+    /// The key a write landed on; `None` for a rejected, refused or
+    /// undecodable write, which changed nothing and has nothing to fan out.
     pub(crate) fn key(&self) -> Option<&K> {
         match self {
-            Self::Rejected | Self::TooLarge { .. } => None,
+            Self::Rejected | Self::TooLarge { .. } | Self::Undecodable => None,
             Self::Put { key, .. } | Self::Tombstoned { key, .. } => Some(key),
         }
     }
 
-    /// The version the write landed at; `None` for a rejected or refused
-    /// write.
+    /// The version the write landed at; `None` for a rejected, refused or
+    /// undecodable write.
     pub(crate) fn version(&self) -> Option<Hlc> {
         match self {
-            Self::Rejected | Self::TooLarge { .. } => None,
+            Self::Rejected | Self::TooLarge { .. } | Self::Undecodable => None,
             Self::Put { version, .. } | Self::Tombstoned { version, .. } => Some(*version),
         }
     }

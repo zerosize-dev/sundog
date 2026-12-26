@@ -316,6 +316,9 @@ Implement `ConflictResolver`:
   idempotent over a canonical encoding, so every node reaches the same
   bytes in any order. The `crdt` types build on `BTreeMap` and `BTreeSet`
   for that reason. `needs_value_bytes` stays `true`.
+- `merge` returns the postcard encoding of the cache's value type. A result
+  that does not decode is not stored and counts in
+  `sundog_merge_refused_total{cache, reason="undecodable"}`.
 - `merge` sets the merged value's expiry with a rule that is itself
   commutative, associative and idempotent; `later_deadline` is the rule the
   shipped resolvers use. The engine never hands `merge` a side that expired

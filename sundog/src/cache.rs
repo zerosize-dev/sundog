@@ -1236,8 +1236,10 @@ where
     ///
     /// Returns [`CacheError::ValueTooLarge`] if `value`'s own frame exceeds
     /// the limit, or if the merge would leave the stored value, or with a
-    /// window the pending fold, past the limit and larger than it was. Other
-    /// errors are [`Cache::insert`]'s.
+    /// window the pending fold, past the limit and larger than it was.
+    /// Returns [`CacheError::Codec`] for a call folded into a pending value
+    /// within the window when the resolver's bytes do not decode as `V`; the
+    /// pending value stays as it is. Other errors are [`Cache::insert`]'s.
     pub async fn merge(&self, key: K, value: V) -> Result<(), CacheError> {
         self.shard.merge(key, value).await
     }

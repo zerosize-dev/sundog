@@ -30,9 +30,10 @@ use crate::pins::{
     SKEW_HOLD_PIN_CAPACITY, TOMBSTONE_PIN_COUNT, accept_drop_pin_metrics, clock_skew_pin_metrics,
     count_hits_and_misses, fan_out_wait_timeout_pin_metrics, loader_calls_pin_metric,
     loader_failure_miss_pin_metric, memory_ceiling_pin_metrics, merge_refused_pin_metric,
-    read_durations_pin_metrics, refresh_discarded_pin_metric, refresh_hints_pin_metric,
-    refresh_outcomes_pin_metrics, skew_hold_pin_bytes, skew_hold_pin_metrics,
-    sync_skipped_pin_metric, tombstone_ignored_pin_metrics, tombstone_pin_metrics,
+    merge_undecodable_pin_metric, read_durations_pin_metrics, refresh_discarded_pin_metric,
+    refresh_hints_pin_metric, refresh_outcomes_pin_metrics, skew_hold_pin_bytes,
+    skew_hold_pin_metrics, sync_skipped_pin_metric, tombstone_ignored_pin_metrics,
+    tombstone_pin_metrics,
 };
 use crate::seeds::{
     FAN_OUT_STALL_PIN, seed_crdt_compaction_metrics, seed_departed_peer_backlog_metric,
@@ -134,6 +135,7 @@ async fn metrics_endpoint_serves_sundog_metrics_after_cache_ops() {
     ae_repaired_pin_metrics(metrics_addr).await;
     tombstone_ignored_pin_metrics().await;
     merge_refused_pin_metric().await;
+    merge_undecodable_pin_metric().await;
     sync_skipped_pin_metric().await;
     let ceiling_pin_bytes = f64::from(
         u32::try_from(memory_ceiling_pin_metrics(&cluster).await).expect("one entry's bytes fit"),
@@ -465,6 +467,29 @@ async fn metrics_endpoint_serves_sundog_metrics_after_cache_ops() {
         ),
         None,
         "a cache that refused no merge exports no series; got body:\n{body}"
+    );
+    // The "undecodable" reason: pinned by the bare-Shard scenario above, four
+    // merged values that decode as no value.
+    assert_eq!(
+        scraped_metric_value(
+            &body,
+            "sundog_merge_refused_total",
+            &[
+                ("cache", "merge-undecodable-pin"),
+                ("reason", "undecodable")
+            ]
+        ),
+        Some(4.0),
+        "expected four dropped merges on the 'merge-undecodable-pin' cache; got body:\n{body}"
+    );
+    assert_eq!(
+        scraped_metric_value(
+            &body,
+            "sundog_merge_refused_total",
+            &[("cache", "merge-refused-pin"), ("reason", "undecodable")]
+        ),
+        None,
+        "a cache whose merged values all decode exports no series; got body:\n{body}"
     );
     // sundog_sync_skipped_total: pinned by the bare-Shard scenario above, a
     // record larger than a frame left out of a pull reply's records and of

@@ -154,6 +154,10 @@ pub trait ConflictResolver: Send + Sync + 'static {
     /// [`ConflictResolver::merges`] is `true` and both sides carry a value.
     /// See the trait docs for the correctness contract a resolver that
     /// returns `Some` commits to.
+    ///
+    /// [`Merged::value`] is the postcard encoding of the cache's value type. A
+    /// result that does not decode as that type is not stored and counts in
+    /// `sundog_merge_refused_total` under `reason="undecodable"`.
     fn merge(&self, key: &[u8], a: RecordView<'_>, b: RecordView<'_>) -> Option<Merged> {
         let _ = (key, a, b);
         None

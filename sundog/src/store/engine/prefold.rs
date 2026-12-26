@@ -48,6 +48,10 @@ pub(super) enum Slot<K, V> {
     /// [`apply_locked`] call is made for it. [`Engine::apply_many`] reports it
     /// [`ApplyOutcome::TooLarge`].
     Refused { key_bytes: Bytes, size: usize },
+    /// A merge whose bytes did not decode while its run folded: nothing of it
+    /// is stored and no [`apply_locked`] call is made for it.
+    /// [`Engine::apply_many`] reports it [`ApplyOutcome::Undecodable`].
+    Undecodable,
 }
 
 impl<K, V> Slot<K, V> {
@@ -66,6 +70,10 @@ impl<K, V> Slot<K, V> {
             }
             Self::Refused { key_bytes, size } => {
                 outcomes.push(ApplyOutcome::TooLarge { key_bytes, size });
+                None
+            }
+            Self::Undecodable => {
+                outcomes.push(ApplyOutcome::Undecodable);
                 None
             }
         }
@@ -88,8 +96,8 @@ impl<K, V> Slot<K, V> {
     }
 }
 
-/// What [`fold_run`] leaves: the accumulator, the steps the cap refused, and
-/// the entries it stopped before.
+/// What [`fold_run`] leaves: the accumulator, the steps the cap refused, the
+/// steps whose merge did not decode, and the entries it stopped before.
 struct FoldedRun<V> {
     ver: Hlc,
     incoming: Incoming<V>,
@@ -97,6 +105,9 @@ struct FoldedRun<V> {
     /// [`fold_run`] was given and the value bytes the merge would have left,
     /// in order.
     refused: Vec<(usize, usize)>,
+    /// The steps whose merged bytes did not decode, each as its position among
+    /// the entries [`fold_run`] was given, in order.
+    undecodable: Vec<usize>,
     /// The tail of the run [`fold_run`] did not consume, in order.
     remaining: Vec<(Hlc, Incoming<V>)>,
 }
@@ -129,6 +140,10 @@ struct FoldedRun<V> {
 /// [`FoldedRun::refused`]. A refused step is never handed to [`apply_locked`],
 /// which would merge it again under the stripe's write lock, once for every
 /// refused step of a run against a record at the cap.
+///
+/// A step whose merged bytes do not decode ([`Rebound::Undecodable`]) changes
+/// nothing either: it is returned in [`FoldedRun::undecodable`] and is never
+/// handed to [`apply_locked`].
 #[allow(
     clippy::too_many_arguments,
     reason = "one caller; the seed, its absence, the clock and the run are each a distinct input"
@@ -148,6 +163,7 @@ fn fold_run<V: DeserializeOwned>(
     let mut acc_incoming = seed_incoming;
     let mut acc_absent = seed_absent;
     let mut refused = Vec::new();
+    let mut undecodable = Vec::new();
     let mut step = 0usize;
     let mut rest = rest.into_iter().peekable();
     while let Some((ver, incoming)) = rest.peek() {
@@ -199,6 +215,7 @@ fn fold_run<V: DeserializeOwned>(
             }
             Rebound::Lost => {}
             Rebound::TooLarge { size } => refused.push((step, size)),
+            Rebound::Undecodable => undecodable.push(step),
         }
         step += 1;
     }
@@ -206,6 +223,7 @@ fn fold_run<V: DeserializeOwned>(
         ver: acc_ver,
         incoming: acc_incoming,
         refused,
+        undecodable,
         remaining: rest.collect(),
     }
 }
@@ -379,6 +397,8 @@ pub(super) enum RunSlot {
     Survivor,
     /// A merge the cap refused, which would have left this many value bytes.
     Refused(usize),
+    /// A merge whose bytes did not decode.
+    Undecodable,
     /// An entry the fold stopped before, left for sequential application.
     Unconsumed,
 }
@@ -388,9 +408,10 @@ pub(super) enum RunSlot {
 /// positions count from the first entry [`fold_run`] merged. That entry is
 /// the run's first when a stored record seeds the accumulator (`first_step`
 /// 0), and its second when the run's own first entry does (`first_step` 1).
-/// The survivor takes the last consumed position no refusal took, and none
-/// when the cap refused every step of a run against a stored record, which
-/// leaves that record as the survivor and needs no apply. One pass over the
+/// `undecodable` is [`FoldedRun::undecodable`], counted the same way. The
+/// survivor takes the last consumed position no refusal or undecodable step
+/// took, and none when every step of a run against a stored record was one of
+/// the two, which leaves that record as the survivor and needs no apply. One pass over the
 /// run, so a run of many refused steps costs no more than the fold that
 /// refused them.
 pub(super) fn plan_run(
@@ -398,11 +419,15 @@ pub(super) fn plan_run(
     consumed: usize,
     first_step: usize,
     refused: &[(usize, usize)],
+    undecodable: &[usize],
 ) -> Vec<RunSlot> {
     let mut plan = vec![RunSlot::Absorbed; len];
     plan[consumed..].fill(RunSlot::Unconsumed);
     for &(step, size) in refused {
         plan[step + first_step] = RunSlot::Refused(size);
+    }
+    for &step in undecodable {
+        plan[step + first_step] = RunSlot::Undecodable;
     }
     if let Some(last) = plan[..consumed]
         .iter()
@@ -429,11 +454,12 @@ pub(super) fn plan_run(
 ///
 /// Returns one [`Slot`] per original index: [`Slot::Apply`] where
 /// [`apply_locked`] still runs, [`Slot::Absorbed`] where a run absorbed the
-/// entry, and [`Slot::Refused`] where `cap` refused the merge of the entry, at
+/// entry, [`Slot::Refused`] where `cap` refused the merge of the entry and
+/// [`Slot::Undecodable`] where the merge of the entry did not decode, each at
 /// the entry's own index. The survivor takes the last slot of the run's
-/// consumed prefix that no refusal took; a run whose steps the cap all
-/// refused against a stored record leaves that record as the survivor, which
-/// needs no apply.
+/// consumed prefix that neither of those took; a run whose steps against a
+/// stored record are all refused or undecodable leaves that record as the
+/// survivor, which needs no apply.
 ///
 /// Each run folds from the record its key holds when the batch starts, which
 /// only a key's leading run meets in sequential application. Under a cap
@@ -518,7 +544,13 @@ pub(super) fn prefold_batch<K, V: DeserializeOwned>(
         // The run's entries consumed so far, counting the unseeded fold's
         // own first entry, which seeds the accumulator.
         let consumed = run.len() - folded.remaining.len();
-        let plan = plan_run(run.len(), consumed, first_step, &folded.refused);
+        let plan = plan_run(
+            run.len(),
+            consumed,
+            first_step,
+            &folded.refused,
+            &folded.undecodable,
+        );
         let mut survivor = Some((folded.ver, folded.incoming));
         let mut remaining = folded.remaining.into_iter();
         for ((&idx, (hash, key, key_bytes)), planned) in run.iter().zip(parts).zip(plan) {
@@ -530,6 +562,7 @@ pub(super) fn prefold_batch<K, V: DeserializeOwned>(
                     slots[idx] = Slot::Apply((hash, key, key_bytes, ver, incoming));
                 }
                 RunSlot::Refused(size) => slots[idx] = Slot::Refused { key_bytes, size },
+                RunSlot::Undecodable => slots[idx] = Slot::Undecodable,
                 RunSlot::Unconsumed => {
                     let (ver, incoming) = remaining
                         .next()

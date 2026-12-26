@@ -136,6 +136,8 @@ where
     /// silent no-op. A `TooLarge` outcome, a merge refused for passing the
     /// frame limit, is counted, and logged when it came from a peer; a local
     /// caller gets the error from [`Shard::apply`] or [`Shard::apply_grouped`].
+    /// An `Undecodable` outcome, merged bytes that are not the value type, is
+    /// counted.
     ///
     /// `notify_fan_out: false` is how [`Shard::insert_many`] and
     /// [`Shard::remove_many`] opt out of the per-write queue push in favor
@@ -148,6 +150,7 @@ where
     ) {
         match outcome {
             ApplyOutcome::Rejected => {}
+            ApplyOutcome::Undecodable => self.count_merge_undecodable(),
             ApplyOutcome::TooLarge { key_bytes, size } => {
                 self.count_merge_refused();
                 if matches!(origin, Origin::Remote(_)) {

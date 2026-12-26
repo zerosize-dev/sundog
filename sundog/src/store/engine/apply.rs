@@ -310,7 +310,9 @@ where
 /// visible live entry is [`ApplyOutcome::Rejected`] and stores nothing; see
 /// [`reject_unheld`]. A merge whose result would pass [`ApplyCtx::merge_cap`]
 /// and be larger than the record it replaces is [`ApplyOutcome::TooLarge`]
-/// and stores nothing either; see [`merge_fits`]. Synchronous under the
+/// and stores nothing either; see [`merge_fits`]. A merge whose bytes do not
+/// decode as `V` is [`ApplyOutcome::Undecodable`] and stores nothing.
+/// Synchronous under the
 /// caller's write lock on `stripe`. `prefetched_spilled` (`spill` builds) is
 /// [`prefetch_spilled_conflict_bytes`]'s off-lock read of the stored side's
 /// bytes; a lookup miss falls back to [`read_spilled_for_conflict`] under
@@ -402,6 +404,7 @@ where
             incoming,
         ) {
             Rebound::Lost => return (ApplyOutcome::Rejected, false),
+            Rebound::Undecodable => return (ApplyOutcome::Undecodable, false),
             Rebound::TooLarge { size } => {
                 return (ApplyOutcome::TooLarge { key_bytes, size }, false);
             }
@@ -750,13 +753,15 @@ where
     /// (`prefold_enabled`, toggled only via [`Engine::set_prefold_enabled`]),
     /// `entries` are grouped into runs and folded through [`prefold_batch`]
     /// before any [`apply_locked`] call, collapsing repeated keys to one
-    /// call each with every other index reported [`ApplyOutcome::Rejected`],
-    /// except a merge the cap refuses while its run folds, which is reported
-    /// [`ApplyOutcome::TooLarge`] at its own index and costs the stripe lock
-    /// nothing; see [`prefold_batch`]'s doc for why the result matches
-    /// sequential application exactly, version and all. With a cap in force
-    /// only the entries of a key before its first tombstone fold: the rest of
-    /// the key's entries apply one by one.
+    /// call each with every other index reported [`ApplyOutcome::Rejected`].
+    /// The exceptions are a merge the cap refuses while its run folds,
+    /// reported [`ApplyOutcome::TooLarge`], and one whose bytes do not decode
+    /// while its run folds, reported [`ApplyOutcome::Undecodable`], each at
+    /// its own index and at no cost to the stripe lock; see
+    /// [`prefold_batch`]'s doc for why the result matches sequential
+    /// application exactly, version and all. With a cap in force only the
+    /// entries of a key before its first tombstone fold: the rest of the
+    /// key's entries apply one by one.
     ///
     /// [`prefetch_spilled_conflict_bytes`] reads back any currently-spilled
     /// stored sides off-lock first, before the write lock this call holds
@@ -910,7 +915,8 @@ where
                 // An entry `prefold_batch` settled needs no `apply_locked`
                 // call: one absorbed into its run's survivor, whose own call
                 // elsewhere in this loop is its only real contribution, or
-                // one the cap refused while its run folded.
+                // one the cap refused, or whose merge did not decode, while
+                // its run folded.
                 let Some((hash, key, key_bytes, ver, incoming)) = slot.into_entry(&mut outcomes)
                 else {
                     continue;

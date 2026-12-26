@@ -770,6 +770,9 @@ fn merge_against_a_spilled_counter_folds_the_stored_side_instead_of_dropping_it(
         ApplyOutcome::TooLarge { .. } => {
             panic!("expected a Put outcome carrying the merged counter, got TooLarge")
         }
+        ApplyOutcome::Undecodable => {
+            panic!("expected a Put outcome carrying the merged counter, got Undecodable")
+        }
     }
     assert_eq!(
         engine.get(&key, 0).map(|c| c.value()),

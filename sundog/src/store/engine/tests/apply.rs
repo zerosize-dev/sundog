@@ -457,9 +457,12 @@ fn apply_locked_rejects_a_merge_whose_bytes_fail_to_decode() {
         &garbage,
     );
     assert!(
-        matches!(outcome, ApplyOutcome::Rejected),
-        "bytes that fail to decode as V are rejected, never panicked on"
+        matches!(outcome, ApplyOutcome::Undecodable),
+        "bytes that fail to decode as V are reported as such, never panicked on"
     );
+    assert_eq!(outcome.key(), None);
+    assert_eq!(outcome.version(), None);
+    assert_eq!(outcome.too_large(), None);
     assert_eq!(
         engine.get(&1, 0),
         Some("a".to_string()),

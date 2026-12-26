@@ -5,6 +5,18 @@ All notable changes to this project are documented in this file. Format follows
 
 ## [Unreleased]
 
+### Added
+
+- **A merged value that does not decode is counted.** A
+  `ConflictResolver::merge` result that does not decode as the cache's value
+  type is not stored, and counts in `sundog_merge_refused_total{cache,
+  reason="undecodable"}`: on a write, on a record from a peer, and in a
+  coalesce window. A call folded into a pending value within the window also
+  gets `CacheError::Codec`. The call that opens the fold returns `Ok`, and a
+  flush that drops the value reports only through the counter. The counter
+  counts attempts, so a record that anti-entropy sends again counts again. No
+  wire change.
+
 ### Fixed
 
 - **A donor's unfinished bucket stream closes without losing frames.** A

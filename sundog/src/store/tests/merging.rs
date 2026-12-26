@@ -1,5 +1,9 @@
 //! Merge resolution at the shard layer: stored merges, the coalesce window and pending-merge flushes.
 
+use std::collections::BTreeMap;
+
+use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
+
 use super::*;
 use crate::store::shard_merge::{drain_due_deadlines, merge_deadline_ms, merge_window_elapsed};
 
@@ -160,10 +164,11 @@ async fn merge_against_a_spilled_side_folds_once_its_bytes_are_read_back() {
 
 #[tokio::test]
 async fn merge_with_bytes_that_fail_to_decode_rejects_the_incoming_record() {
-    let s = shard::<u32, u32>(1).with_resolver(Arc::new(AlwaysMerge {
-        value: Bytes::from_static(&[0x80]), // truncated varint: never decodes as u32
-        expires_at_ms: None,
-    }));
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    // A truncated varint: never decodes as u32.
+    let s = shard::<u32, u32>(1).with_resolver(garbled());
     s.insert(1, 7).await.expect("insert");
     let (_, weight_before) = s.engine.debug_totals();
 
@@ -173,7 +178,9 @@ async fn merge_with_bytes_that_fail_to_decode_rejects_the_incoming_record() {
         ver: hlc(ahead_ms(), 2),
         expires_at_ms: None,
     };
+    ShardOps::apply_remote(&s, incoming.clone()).await;
     ShardOps::apply_remote(&s, incoming).await;
+    s.merge(1, 9).await.expect("a local write returns Ok");
 
     assert_eq!(
         s.get(&1).await,
@@ -184,6 +191,100 @@ async fn merge_with_bytes_that_fail_to_decode_rejects_the_incoming_record() {
     assert_eq!(
         weight_before, weight_after,
         "a rejected decode failure leaves the engine's bookkeeping untouched"
+    );
+    assert_eq!(
+        merge_refusals(&snapshotter),
+        BTreeMap::from([("undecodable".to_string(), 3)]),
+        "a record sent again counts again"
+    );
+}
+
+/// `sundog_merge_refused_total` of the `test` cache by `reason`, from one
+/// snapshot, which drains the counters.
+fn merge_refusals(snapshotter: &Snapshotter) -> BTreeMap<String, u64> {
+    let mut totals = BTreeMap::new();
+    for (key, _, _, value) in snapshotter.snapshot().into_vec() {
+        let key = key.key();
+        let label = |name: &str| {
+            key.labels()
+                .find(|label| label.key() == name)
+                .map(|label| label.value().to_string())
+        };
+        if key.name() == "sundog_merge_refused_total"
+            && label("cache").as_deref() == Some("test")
+            && let (Some(reason), DebugValue::Counter(count)) = (label("reason"), value)
+        {
+            *totals.entry(reason).or_default() += count;
+        }
+    }
+    totals
+}
+
+/// A resolver whose merged bytes decode as no `u32`.
+fn garbled() -> Arc<AlwaysMerge> {
+    Arc::new(AlwaysMerge {
+        value: Bytes::from_static(&[0x80]),
+        expires_at_ms: None,
+    })
+}
+
+#[tokio::test]
+async fn a_folded_batch_counts_each_undecodable_merge_once() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let s = shard::<u32, u32>(1).with_resolver(garbled());
+    s.insert(1, 7).await.expect("insert");
+
+    // Three peer records and two local entries for one stored key: each batch
+    // folds as one run. Every merge is dropped, so the run has no survivor and
+    // each entry counts from its own slot. A fold that leaves the dropped
+    // entries absorbed applies the run's last slot with the stored record's own
+    // version, a no-op, and counts nothing.
+    let wall_ms = ahead_ms();
+    let records = [5u32, 6, 8]
+        .into_iter()
+        .zip(0u64..)
+        .map(|(value, i)| WireRecord {
+            key: key_bytes(&1u32),
+            value: Some(Bytes::from(postcard::to_stdvec(&value).expect("encode"))),
+            ver: hlc(wall_ms + i, 2),
+            expires_at_ms: None,
+        })
+        .collect();
+    ShardOps::apply_remote_batch(&s, records).await;
+    s.insert_many([(1, 10), (1, 11)])
+        .await
+        .expect("a local batch returns Ok");
+
+    assert_eq!(
+        merge_refusals(&snapshotter),
+        BTreeMap::from([("undecodable".to_string(), 5)])
+    );
+    assert_eq!(s.get(&1).await, Some(7));
+}
+
+#[tokio::test]
+async fn an_undecodable_windowed_fold_and_flush_each_count() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let s = shard::<u32, u32>(1)
+        .with_resolver(garbled())
+        .with_merge_coalesce_window(Duration::from_secs(60));
+
+    s.merge(1, 5).await.expect("opens a pending fold");
+    assert!(matches!(s.merge(1, 6).await, Err(CacheError::Codec(_))));
+    // Over a vacant key, so the flush stores the pending value.
+    s.flush_all_pending_merges();
+    s.merge(1, 7).await.expect("opens a second pending fold");
+    // Collides with the stored 5: the flush drops the value.
+    s.flush_all_pending_merges();
+
+    assert_eq!(s.get(&1).await, Some(5));
+    assert_eq!(
+        merge_refusals(&snapshotter),
+        BTreeMap::from([("undecodable".to_string(), 2)])
     );
 }
 

@@ -11,7 +11,9 @@
 //! contribution itself, as over a lapsed value or under a resolver that keeps
 //! the contribution, is counted as the replicate frame it was checked as or
 //! arrived in. A refused merge counts in
-//! `sundog_merge_refused_total{cache, reason="too_large"}`. A caller gets
+//! `sundog_merge_refused_total{cache, reason="too_large"}`. A merge whose
+//! bytes do not decode as the value type counts in the same metric under
+//! `reason="undecodable"`. A caller of a merge refused for its size gets
 //! [`CacheError::ValueTooLarge`]; a merge nobody waits on, from a peer or out
 //! of a coalesce window, also logs at `warn`, at most once per
 //! [`OVERSIZE_WARN_SPACING_MS`]. A log line names a key by the hash and length
@@ -192,6 +194,18 @@ where
         .increment(1);
     }
 
+    /// Counts one merge dropped because the resolver's bytes do not decode as
+    /// the value type, in
+    /// `sundog_merge_refused_total{cache, reason="undecodable"}`.
+    pub(super) fn count_merge_undecodable(&self) {
+        metrics::counter!(
+            "sundog_merge_refused_total",
+            "cache" => self.name.to_string(),
+            "reason" => "undecodable"
+        )
+        .increment(1);
+    }
+
     /// Logs a change `from` refused for leaving the value `size` bytes long,
     /// at `warn` when the last warning is old enough, else at `debug`. Nobody
     /// gets the error, so the stored value stays as it is and the change is
@@ -209,7 +223,8 @@ where
                 limit,
                 "refused a change that would leave the value past the frame limit: the stored \
                  value stays as it is and the change is lost. A value that keeps growing needs \
-                 a bound of its own. sundog_merge_refused_total counts every one"
+                 a bound of its own. sundog_merge_refused_total{{reason=\"too_large\"}} counts \
+                 every one"
             );
         } else {
             tracing::debug!(

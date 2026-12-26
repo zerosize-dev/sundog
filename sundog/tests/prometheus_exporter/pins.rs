@@ -614,6 +614,57 @@ pub(crate) async fn merge_refused_pin_metric() {
     assert_eq!(shard.get(&1).await, Some(Vec::new()));
 }
 
+/// Merges every collision into bytes that decode as no `Vec<u8>`: a length
+/// prefix with no data behind it.
+struct GarbledResolver;
+
+impl ConflictResolver for GarbledResolver {
+    fn winner(&self, _key: &[u8], a: RecordView<'_>, b: RecordView<'_>) -> Winner {
+        if a.ver >= b.ver { Winner::A } else { Winner::B }
+    }
+
+    fn merges(&self) -> bool {
+        true
+    }
+
+    fn merge(&self, _key: &[u8], _a: RecordView<'_>, _b: RecordView<'_>) -> Option<Merged> {
+        Some(Merged {
+            value: bytes::Bytes::from_static(&[5]),
+            expires_at_ms: None,
+        })
+    }
+}
+
+/// Drives `sundog_merge_refused_total{cache, reason="undecodable"}` through a
+/// bare `Shard` whose resolver's bytes never decode: an insert over a vacant
+/// key merges nothing, then an insert, a merge and a batch of two entries each
+/// drop their values, so the counter reads exactly four.
+pub(crate) async fn merge_undecodable_pin_metric() {
+    let shard = Shard::<u32, Vec<u8>>::new(
+        SmolStr::new("merge-undecodable-pin"),
+        Mode::Local,
+        NodeId::from(1),
+        10_000,
+        None,
+        None,
+    )
+    .with_resolver(Arc::new(GarbledResolver));
+    shard.insert(1, vec![1]).await.expect("a vacant key");
+    shard
+        .insert(1, vec![2])
+        .await
+        .expect("dropped, not an error");
+    shard
+        .merge(1, vec![3])
+        .await
+        .expect("dropped, not an error");
+    shard
+        .insert_many([(1, vec![4]), (1, vec![5])])
+        .await
+        .expect("dropped, not an error");
+    assert_eq!(shard.get(&1).await, Some(vec![1]));
+}
+
 /// Drives `sundog_sync_skipped_total{cache, reason="too_large"}` through a
 /// bare `Shard` that holds a record larger than any frame, stored below the
 /// public API as one stored before the frame cap applied would be: it stays

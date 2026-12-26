@@ -613,3 +613,91 @@ fn a_delete_in_a_batch_keeps_the_stored_elements_out_of_the_puts_after_it() {
     );
     assert_eq!(prefolded_record, sequential_record);
 }
+
+/// Unions two sets, and returns bytes that decode as no set when the second
+/// one holds `"bad"`.
+struct GarblesBad;
+
+impl ConflictResolver for GarblesBad {
+    fn winner(&self, _key: &[u8], a: RecordView<'_>, b: RecordView<'_>) -> Winner {
+        if a.ver >= b.ver { Winner::A } else { Winner::B }
+    }
+
+    fn merges(&self) -> bool {
+        true
+    }
+
+    fn merge(&self, _key: &[u8], a: RecordView<'_>, b: RecordView<'_>) -> Option<Merged> {
+        let mut union: std::collections::BTreeSet<String> = postcard::from_bytes(a.value?).ok()?;
+        let other: std::collections::BTreeSet<String> = postcard::from_bytes(b.value?).ok()?;
+        let value = if other.contains("bad") {
+            Bytes::from_static(&[0xFF; 5])
+        } else {
+            union.extend(other);
+            Bytes::from(postcard::to_stdvec(&union).ok()?)
+        };
+        Some(Merged {
+            value,
+            expires_at_ms: None,
+        })
+    }
+}
+
+/// Applies `batch` to a pre-folding engine and to one with pre-folding off,
+/// each holding `stored` at `wall_ms` 10, asserts both store the same record of key 1 and
+/// returns their outcomes, pre-folding first.
+fn garbled_outcomes(
+    stored: Option<&str>,
+    batch: &[(u64, &str)],
+) -> (
+    Vec<&'static str>,
+    Vec<&'static str>,
+    Option<std::collections::BTreeSet<String>>,
+) {
+    let run = |prefold: bool| {
+        let engine: SetEngine = Engine::new(u64::MAX, None, None, None);
+        engine.set_prefold_enabled(prefold);
+        if let Some(elem) = stored {
+            apply_batch(&engine, vec![put_entry(1, hlc(10, 1), elem)], &GarblesBad);
+        }
+        let entries = batch
+            .iter()
+            .map(|&(wall_ms, elem)| put_entry(1, hlc(wall_ms, 1), elem))
+            .collect();
+        let outcomes: Vec<&'static str> = apply_batch(&engine, entries, &GarblesBad)
+            .iter()
+            .map(|outcome| match outcome {
+                ApplyOutcome::Put { .. } => "put",
+                ApplyOutcome::Rejected => "rejected",
+                ApplyOutcome::Undecodable => "undecodable",
+                ApplyOutcome::Tombstoned { .. } | ApplyOutcome::TooLarge { .. } => "unexpected",
+            })
+            .collect();
+        let record = engine.record_for(key_bytes(1).as_ref(), 0);
+        (outcomes, record, engine.get(&1, 0))
+    };
+    let (on, on_record, on_value) = run(true);
+    let (off, off_record, _) = run(false);
+    assert_eq!(on_record, off_record);
+    (on, off, on_value)
+}
+
+#[test]
+fn prefold_reports_each_undecodable_merge_at_its_own_index() {
+    // Against a stored record, which seeds the run's fold.
+    let (on, off, value) = garbled_outcomes(Some("a"), &[(20, "b"), (21, "bad"), (22, "c")]);
+    assert_eq!(off, ["put", "undecodable", "put"]);
+    assert_eq!(on, ["rejected", "undecodable", "put"]);
+    assert_eq!(value, Some(string_set(&["a", "b", "c"])));
+
+    let (on, off, value) = garbled_outcomes(Some("a"), &[(20, "bad"), (21, "bad")]);
+    assert_eq!(off, ["undecodable", "undecodable"]);
+    assert_eq!(on, ["undecodable", "undecodable"]);
+    assert_eq!(value, Some(string_set(&["a"])));
+
+    // Over a vacant key, where the run's own first entry seeds the fold.
+    let (on, off, value) = garbled_outcomes(None, &[(20, "a"), (21, "bad"), (22, "c")]);
+    assert_eq!(off, ["put", "undecodable", "put"]);
+    assert_eq!(on, ["rejected", "undecodable", "put"]);
+    assert_eq!(value, Some(string_set(&["a", "c"])));
+}
