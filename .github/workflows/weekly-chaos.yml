@@ -19,6 +19,9 @@ jobs:
       RIGHTSIZE_BACKEND: docker
       SUNDOG_CONTAINER_TESTS: "1"
       SUNDOG_CHAOS_SECS: "600"
+      # The same image as `alpine:3.22`, from a mirror: Docker Hub rate
+      # limits anonymous pulls from shared runners.
+      SUNDOG_TEST_BASE_IMAGE: mirror.gcr.io/library/alpine:3.22
     steps:
       - uses: actions/checkout@v7
 

@@ -48,7 +48,9 @@ embedded read does not. The report says how each target is reached, next to
 its figures.
 
 `SUNDOG_BENCH_<SERVER>_IMAGE` replaces a server's image, for example
-`SUNDOG_BENCH_REDIS_IMAGE=redis:7.4`.
+`SUNDOG_BENCH_REDIS_IMAGE=redis:7.4`. The weekly workflow takes the images
+Docker Hub hosts from `mirror.gcr.io`, and its report lists them by those
+names.
 
 ## Results
 

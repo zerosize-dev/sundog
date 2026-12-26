@@ -110,8 +110,10 @@ SUNDOG_CONTAINER_TESTS=1 RIGHTSIZE_BACKEND=docker \
 ```
 
 The container suite needs Docker, because sundog's gossip is UDP and only the
-Docker backend carries it. Where registry pulls are unavailable, point
-`SUNDOG_TEST_BASE_IMAGE` at a pre-seeded image.
+Docker backend carries it. `SUNDOG_TEST_BASE_IMAGE` replaces the
+`alpine:3.22` base image with a pre-seeded image where registry pulls are
+unavailable, or with a mirror where Docker Hub rate limits them. The CI and
+weekly chaos workflows set it to `mirror.gcr.io/library/alpine:3.22`.
 
 A chaos run logs its seed. A red run replays with the seed and duration it
 printed:

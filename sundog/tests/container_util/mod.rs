@@ -42,11 +42,15 @@ pub fn container_tests_enabled() -> bool {
     std::env::var("SUNDOG_CONTAINER_TESTS").as_deref() == Ok("1")
 }
 
-/// Base image for test-node containers, `SUNDOG_TEST_BASE_IMAGE` overrides
-/// it locally where registry pulls are blocked. Any image works as long as
-/// it can run a static musl binary.
+/// The base image of a test node's container where nothing overrides it. Any
+/// image works as long as it can run a static musl binary.
+const DEFAULT_BASE_IMAGE: &str = "alpine:3.22";
+
+/// Base image for test-node containers. `SUNDOG_TEST_BASE_IMAGE` overrides
+/// it: the workflows name a mirror, and a host without registry access names
+/// a local image.
 fn base_image() -> String {
-    std::env::var("SUNDOG_TEST_BASE_IMAGE").unwrap_or_else(|_| "alpine:3.22".to_string())
+    std::env::var("SUNDOG_TEST_BASE_IMAGE").unwrap_or_else(|_| DEFAULT_BASE_IMAGE.to_string())
 }
 
 /// Builds `sundog-testnode` for the musl target, once per test process, and
@@ -1411,6 +1415,63 @@ impl Drop for Fleet {
             Err(error) => {
                 eprintln!("Fleet::drop: failed to spawn the panic-stop thread: {error}");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The lines of `workflow`'s job `job`, empty when it has no such job. The
+    /// job ends at the first line that is indented less than a job's body and
+    /// is neither blank nor a comment.
+    fn job_lines<'a>(workflow: &'a str, job: &str) -> impl Iterator<Item = &'a str> {
+        let header = format!("  {job}:");
+        workflow
+            .lines()
+            .skip_while(move |line| *line != header)
+            .skip(1)
+            .take_while(|line| {
+                let text = line.trim_start();
+                line.starts_with("    ") || text.is_empty() || text.starts_with('#')
+            })
+    }
+
+    #[test]
+    fn job_lines_stop_where_the_next_job_starts() {
+        let workflow = "jobs:\n  one:\n    env:\n\n  # about two\n      A: 1\n  two:\n      B: 2\n";
+        assert_eq!(
+            job_lines(workflow, "one").collect::<Vec<_>>(),
+            ["    env:", "", "  # about two", "      A: 1"]
+        );
+        assert_eq!(
+            job_lines(workflow, "two").collect::<Vec<_>>(),
+            ["      B: 2"]
+        );
+        assert_eq!(job_lines(workflow, "three").count(), 0);
+    }
+
+    #[test]
+    fn every_workflow_that_starts_test_nodes_pulls_the_mirrored_base_image() {
+        // The packaged crate ships these tests without the repository's
+        // `.github`, so there is no workflow to hold to the default there.
+        if !workspace_root().join(".github").exists() {
+            return;
+        }
+        // Matched whole, so a commented-out or step-level entry does not count.
+        let line =
+            format!("      SUNDOG_TEST_BASE_IMAGE: mirror.gcr.io/library/{DEFAULT_BASE_IMAGE}");
+        for (name, job) in [
+            ("ci.yml", "containers"),
+            ("weekly-chaos.yml", "chaos-fresh-seed"),
+        ] {
+            let path = workspace_root().join(".github/workflows").join(name);
+            let workflow = std::fs::read_to_string(&path).expect("the workflow is readable");
+            assert!(
+                job_lines(&workflow, job).any(|l| l == line),
+                "job `{job}` of {name} lacks `{line}`"
+            );
         }
     }
 }

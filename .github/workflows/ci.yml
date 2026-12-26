@@ -162,9 +162,7 @@ jobs:
   # every other, and rightsize's microsandbox network emulation links a
   # container only to those already running when it starts, one TCP
   # connection at a time per link, so the docker backend is the one that
-  # carries a full mesh. Hosted GitHub runners
-  # have both KVM and docker, so the default SUNDOG_TEST_BASE_IMAGE
-  # (alpine:3.22) pulls fine here.
+  # carries a full mesh. Hosted GitHub runners have both KVM and docker.
   containers:
     runs-on: ubuntu-latest
     env:
@@ -173,6 +171,9 @@ jobs:
       # A short chaos pass on every run; `weekly-chaos.yml` runs the same
       # test for ten minutes with a fresh seed.
       SUNDOG_CHAOS_SECS: "45"
+      # Docker Hub rate limits anonymous pulls, and hosted runners share
+      # addresses. The mirror serves the same image.
+      SUNDOG_TEST_BASE_IMAGE: mirror.gcr.io/library/alpine:3.22
     steps:
       - uses: actions/checkout@v7
 

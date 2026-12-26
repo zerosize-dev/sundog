@@ -26,11 +26,10 @@ pub enum Server {
 }
 
 impl Server {
-    /// The image a run uses, overridable per server through
-    /// `SUNDOG_BENCH_<SERVER>_IMAGE`.
-    #[must_use]
-    pub fn image(self) -> String {
-        let (var, default) = match self {
+    /// The variable that overrides this server's image, and the image a run
+    /// uses without it.
+    const fn image_source(self) -> (&'static str, &'static str) {
+        match self {
             Self::Redis => ("SUNDOG_BENCH_REDIS_IMAGE", "redis:8"),
             Self::Valkey => ("SUNDOG_BENCH_VALKEY_IMAGE", "valkey/valkey:8"),
             Self::Dragonfly => (
@@ -39,7 +38,14 @@ impl Server {
             ),
             Self::Olric => ("SUNDOG_BENCH_OLRIC_IMAGE", "olricio/olricd:latest"),
             Self::Hazelcast => ("SUNDOG_BENCH_HAZELCAST_IMAGE", "hazelcast/hazelcast:5.5"),
-        };
+        }
+    }
+
+    /// The image a run uses, overridable per server through
+    /// `SUNDOG_BENCH_<SERVER>_IMAGE`.
+    #[must_use]
+    pub fn image(self) -> String {
+        let (var, default) = self.image_source();
         std::env::var(var).unwrap_or_else(|_| default.to_string())
     }
 
@@ -344,6 +350,58 @@ pub fn is_olric_miss(message: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The `mirror.gcr.io` reference for a Docker Hub image, `None` for an
+    /// image another registry hosts.
+    fn hub_mirror(image: &str) -> Option<String> {
+        let image = image.strip_prefix("docker.io/").unwrap_or(image);
+        match image.split_once('/') {
+            None => Some(format!("mirror.gcr.io/library/{image}")),
+            Some((host, _)) if host.contains(['.', ':']) || host == "localhost" => None,
+            Some(_) => Some(format!("mirror.gcr.io/{image}")),
+        }
+    }
+
+    #[test]
+    fn hub_mirror_names_docker_hub_images_and_skips_other_registries() {
+        for (image, mirror) in [
+            ("redis:8", Some("mirror.gcr.io/library/redis:8")),
+            ("valkey/valkey:8", Some("mirror.gcr.io/valkey/valkey:8")),
+            (
+                "docker.io/library/redis:8",
+                Some("mirror.gcr.io/library/redis:8"),
+            ),
+            ("docker.dragonflydb.io/dragonflydb/dragonfly:latest", None),
+            ("localhost/redis:8", None),
+            ("localhost:5000/redis:8", None),
+        ] {
+            assert_eq!(hub_mirror(image).as_deref(), mirror, "{image}");
+        }
+    }
+
+    #[test]
+    fn the_weekly_bench_workflow_mirrors_every_docker_hub_default() {
+        let workflow = include_str!("../../.github/workflows/weekly-bench.yml");
+        let mut mirrored = 0;
+        for kind in crate::target::Kind::ALL {
+            let crate::target::Kind::Server(server) = kind else {
+                continue;
+            };
+            let (var, default) = server.image_source();
+            let Some(mirror) = hub_mirror(default) else {
+                continue;
+            };
+            // Matched whole, at job level: a commented-out or step-level
+            // entry does not count.
+            let line = format!("      {var}: {mirror}");
+            assert!(
+                workflow.lines().any(|l| l == line),
+                "weekly-bench.yml lacks `{line}`"
+            );
+            mirrored += 1;
+        }
+        assert_eq!(mirrored, 4);
+    }
 
     #[test]
     fn memcache_headers_parse_hits_misses_and_garbage() {

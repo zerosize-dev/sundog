@@ -31,6 +31,11 @@ All notable changes to this project are documented in this file. Format follows
 
 ### Fixed
 
+- **Container jobs do not pull from Docker Hub.** The CI `containers` job,
+  `weekly-chaos.yml` and `weekly-bench.yml` name `mirror.gcr.io` images, so
+  Docker Hub's anonymous rate limit on shared runners does not fail them. A
+  test holds the workflows to the default image names. Local runs default to
+  the Docker Hub names. No library change and no wire change.
 - **A compaction pass leaves an entry that is on its way to disk.** With a
   spill tier, a CRDT compaction rewrite of an entry whose eviction was in
   flight gave the entry back its weight and made the flusher refuse it, so a
