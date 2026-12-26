@@ -27,7 +27,7 @@ use super::record::{
 };
 #[cfg(doc)]
 use super::slab::Slab;
-use super::{Engine, Stripe, is_resident, is_spilled};
+use super::{Engine, Live, Stripe, is_resident, is_spill_candidate, is_spilled};
 
 /// The stripes one [`Engine::shrink_pass`] call walks: how many, at most
 /// `budget` and never more than [`BUCKET_COUNT`], from the stripe at
@@ -132,6 +132,16 @@ pub(crate) struct CompactReplace<'a, K, V> {
     pub(crate) new_ver: Hlc,
     pub(crate) value: V,
     pub(crate) encoded: Bytes,
+}
+
+/// Whether a compacted form of the record at `expected_ver` may replace
+/// `live` in place: the entry is still at that version and
+/// [`is_spill_candidate`], so its value is in RAM and no spill hand-off of it
+/// is in flight. A hand-off carries the bytes it took, so a rewrite under it
+/// has the flusher's install refused and leaves the value in RAM over
+/// `max_capacity`. Pure; unit tested directly.
+pub(super) fn compaction_may_replace<K, V>(live: &Live<K, V>, expected_ver: Hlc) -> bool {
+    live.ver() == expected_ver && is_spill_candidate(live)
 }
 
 impl<K, V> Engine<K, V>
@@ -309,7 +319,8 @@ where
     /// this way, and [`super::super::ShardOps::compact_pass`] applies each
     /// candidate separately, via [`Engine::compact_replace_if_current`]. A
     /// [`EntryState::Spilled`] entry is skipped until promoted back to
-    /// `Resident`.
+    /// `Resident`. An entry with a spill hand-off in flight can be a
+    /// candidate; [`Engine::compact_replace_if_current`] leaves it as it is.
     ///
     /// Once a visited stripe's scan finishes, [`stripe_shrink_target`]
     /// decides whether its `live` slab is worth reclaiming (a stripe
@@ -425,8 +436,9 @@ where
     /// share one version; see
     /// `pn_counter_compaction_under_gossip_keeps_the_exact_total` in
     /// `store::prop_tests` for why this still converges. Returns `false`, a
-    /// no-op, once the entry has moved on: a different version, not live,
-    /// or currently spilled.
+    /// no-op, unless [`compaction_may_replace`] allows it: the entry is live
+    /// at `expected_ver`, with its value in RAM and no spill hand-off of it
+    /// in flight.
     pub(crate) fn compact_replace_if_current(&self, replace: CompactReplace<'_, K, V>) -> bool {
         let CompactReplace {
             key,
@@ -450,7 +462,7 @@ where
             else {
                 return false;
             };
-            if live.ver() != expected_ver || !is_resident(live) {
+            if !compaction_may_replace(live, expected_ver) {
                 return false;
             }
             let new_weight = super::weigh(self.weigher.as_ref(), key, &value);

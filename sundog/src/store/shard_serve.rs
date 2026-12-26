@@ -1173,11 +1173,11 @@ where
             // merge-based apply path: see `Engine::compact_replace_if_current`'s
             // own doc for why a merge-based apply here would silently
             // undo stage three's own pruning on every single pass. `false`
-            // means something else touched this entry since the scan
-            // above read it (or it is not live anymore, or not
-            // resident anymore): skipped, exactly like an unowned bucket
-            // above, and recomputed fresh on the next pass rather than
-            // counted here.
+            // means the record is not there to replace: something else
+            // touched the entry since the scan above read it, it is not
+            // live or not resident, or a spill hand-off of it is in flight.
+            // It is skipped, like an unowned bucket above, and not counted;
+            // a later pass finds it while it is resident.
             let hash = engine::hash_key_bytes(key_bytes.as_ref());
             let new_ver = compacted_version(stale_ver, new_encoded.as_ref());
             self.observe_derived(new_ver);

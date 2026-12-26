@@ -262,11 +262,11 @@ fn is_resident<K, V>(live: &Live<K, V>) -> bool {
     }
 }
 
-/// Whether `live` is eligible to be sampled as an eviction victim:
-/// [`is_resident`] and its weight is not already zeroed by a hand-off to a
-/// spill tier still in flight. A `Resident` entry at weight `0` is such a
-/// hand-off, awaiting the flusher's `install`, and is never picked a
-/// second time while pending. Pure; unit tested directly.
+/// Whether `live` is resident with no spill hand-off in flight:
+/// [`is_resident`] with a nonzero weight. A `Resident` entry at weight `0` is
+/// such a hand-off, awaiting the flusher's `install`. Eviction never picks it
+/// a second time, and compaction leaves it as it is, since a rewrite gives it
+/// back its weight with no eviction to follow. Pure; unit tested directly.
 fn is_spill_candidate<K, V>(live: &Live<K, V>) -> bool {
     is_resident(live) && live.weight > 0
 }

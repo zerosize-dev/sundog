@@ -365,3 +365,99 @@ fn an_abandoned_hand_off_is_retried_down_to_the_cap_and_no_further() {
     drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A compaction pass's replace of `key` at `expected` with `value` at `new`.
+fn compact_replace(
+    engine: &Engine<u32, String>,
+    key: u32,
+    expected: Hlc,
+    new: Hlc,
+    value: &str,
+) -> bool {
+    let (kb, hash) = bytes_and_hash(key);
+    let value = value.to_string();
+    let encoded = Bytes::from(postcard::to_stdvec(&value).expect("string encodes"));
+    engine.compact_replace_if_current(CompactReplace {
+        key: &key,
+        key_bytes: kb.as_ref(),
+        hash,
+        expected_ver: expected,
+        new_ver: new,
+        value,
+        encoded,
+    })
+}
+
+/// The weight and version of the resident or spilled entry at `key`.
+fn weight_and_ver(engine: &Engine<u32, String>, key: u32) -> (u32, Hlc) {
+    let (kb, hash) = bytes_and_hash(key);
+    let stripe = engine.stripe_lock(stripe_of(key)).read();
+    let live = stripe
+        .live
+        .find(hash, |l| record_key(&l.record) == kb.as_ref())
+        .expect("present");
+    (live.weight, live.ver())
+}
+
+#[test]
+fn compaction_leaves_an_entry_in_hand_off_for_the_flusher() {
+    let (engine, tier, dir) = paused_unit_engine("compaction-in-hand-off", 1, false);
+    let a = 1u32;
+    let b = key_elsewhere(a);
+    store(&engine, a, 0);
+    store(&engine, b, 1);
+    let _ = engine.evict_one_sampled(stripe_of(a), 2);
+    assert_eq!(engine.debug_totals(), (2, 1));
+    assert_eq!(engine.debug_pending_spill_weight(), 1);
+    assert_eq!(weight_and_ver(&engine, a), (0, hlc(1, 1)));
+
+    assert!(!compact_replace(&engine, a, hlc(1, 1), hlc(1, 2), "folded"));
+
+    assert_eq!(engine.debug_totals(), (2, 1), "nothing comes back to RAM");
+    assert_eq!(engine.debug_pending_spill_weight(), 1);
+    assert_eq!(weight_and_ver(&engine, a), (0, hlc(1, 1)));
+    assert!(
+        compact_replace(&engine, b, hlc(2, 1), hlc(2, 2), "folded"),
+        "an entry with no hand-off is rewritten"
+    );
+    assert_eq!(engine.debug_totals(), (2, 1));
+
+    tier.resume_flusher();
+    assert!(poll_until(POLL_TIMEOUT, || engine
+        .debug_pending_spill_weight()
+        == 0));
+    let (kb, _) = bytes_and_hash(a);
+    assert!(
+        is_spilled(&engine, &kb),
+        "the flusher installs the hand-off"
+    );
+    assert_eq!(engine.debug_totals(), (2, 1), "at the cap");
+    assert!(!compact_replace(&engine, a, hlc(1, 1), hlc(1, 2), "folded"));
+
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn compaction_rewrites_an_entry_whose_hand_off_is_abandoned() {
+    let (engine, tier, dir) = paused_unit_engine("compaction-after-abandon", 1, false);
+    let a = 1u32;
+    let b = key_elsewhere(a);
+    store(&engine, a, 0);
+    store(&engine, b, 1);
+    let _ = engine.evict_one_sampled(stripe_of(a), 2);
+    let (kb, hash) = bytes_and_hash(a);
+    SpillSink::abandon(engine.as_ref(), stripe_of(a), &kb, hash, hlc(1, 1), 1);
+
+    assert!(compact_replace(&engine, a, hlc(1, 1), hlc(1, 2), "folded"));
+
+    assert_eq!(engine.debug_totals(), (2, 2));
+    assert_eq!(engine.debug_pending_spill_weight(), 0);
+    assert_eq!(weight_and_ver(&engine, a), (1, hlc(1, 2)));
+
+    // The engine goes first, so the flusher never resolves the queued job a
+    // second time.
+    drop(engine);
+    tier.resume_flusher();
+    let _ = std::fs::remove_dir_all(&dir);
+}

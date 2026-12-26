@@ -11,7 +11,8 @@ use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use super::*;
-use crate::store::spill::{SpillConfig, SpillLoc, SpillSink};
+use crate::store::crdt::{PnCounter, PnCounterResolver, WriterId};
+use crate::store::spill::{SpillConfig, SpillLoc, SpillSink, SpillTier};
 
 fn temp_dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -640,4 +641,80 @@ async fn clear_tombstones_a_spilled_key() {
     assert!(!shard.contains_key_sync(&resident_key));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A counter capped at one entry with `label`'s spill tier attached, whose
+/// flusher is parked before it takes its first job, so every hand-off stays in
+/// flight until [`SpillTier::resume_flusher`].
+fn paused_spill_counter(
+    label: &str,
+    mode: Mode,
+) -> (Shard<u32, PnCounter>, Arc<SpillTier>, PathBuf) {
+    let dir = temp_dir(label);
+    let cfg = SpillConfig::new(&dir, 1 << 20).region_bytes(4096);
+    let shard =
+        Shard::<u32, PnCounter>::new(SmolStr::new(label), mode, NodeId::from(1u64), 1, None, None)
+            .with_resolver(Arc::new(PnCounterResolver));
+    let tier = Arc::new(SpillTier::open(&cfg, label).expect("tier opens"));
+    tier.pause_flusher();
+    shard.engine.set_spill(Arc::clone(&tier));
+    tier.attach(Arc::downgrade(
+        &(Arc::clone(&shard.engine) as Arc<dyn SpillSink>),
+    ));
+    (shard, tier, dir)
+}
+
+#[tokio::test]
+async fn a_compaction_pass_during_a_hand_off_keeps_the_cache_within_its_cap() {
+    for (label, mode) in [
+        ("compact-hand-off-local", Mode::Local),
+        ("compact-hand-off-invalidation", Mode::Invalidation),
+    ] {
+        let (shard, tier, dir) = paused_spill_counter(label, mode);
+        let dead = WriterId::new(NodeId::from(11u64), 1);
+        let alive = WriterId::new(NodeId::from(22u64), 1);
+        shard
+            .merge(1, PnCounter::local_delta(dead, 5))
+            .await
+            .expect("merge");
+        // Over the cap: this write passes over its own key and hands off the
+        // other.
+        shard
+            .merge(2, PnCounter::local_delta(alive, 1))
+            .await
+            .expect("merge");
+        assert_eq!(shard.engine.debug_totals(), (2, 1), "{mode:?}");
+        assert_eq!(shard.engine.debug_pending_spill_weight(), 1, "{mode:?}");
+
+        let outcome = ShardOps::compact_pass(
+            &shard,
+            1_000,
+            &move |writer| writer == dead,
+            Quiescence::Churning,
+            CompactionBounds::three_bounds(1),
+            100,
+        )
+        .await;
+
+        assert_eq!(outcome.retired, vec![dead], "the scan finds the record");
+        assert_eq!(outcome.compacted, 0, "{mode:?}");
+        assert_eq!(shard.engine.debug_totals(), (2, 1), "{mode:?}");
+        assert_eq!(shard.engine.debug_pending_spill_weight(), 1, "{mode:?}");
+
+        tier.resume_flusher();
+        assert!(
+            poll_until(POLL_TIMEOUT, || shard.engine.debug_pending_spill_weight()
+                == 0)
+            .await,
+            "the flusher installs the hand-off"
+        );
+        assert_eq!(
+            shard.engine.debug_totals(),
+            (2, 1),
+            "{mode:?}: at the cap with no further write"
+        );
+
+        drop(shard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

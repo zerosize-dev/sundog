@@ -346,7 +346,9 @@ where
 
     /// Configures the local SSD/NVMe spill tier: once `max_capacity` is
     /// exceeded, eviction demotes the coldest entries onto disk instead of
-    /// discarding them, extending capacity beyond RAM. Off by default.
+    /// discarding them, extending capacity beyond RAM. A value on its way to
+    /// disk stays in RAM, on top of `max_capacity`, until the flusher writes
+    /// it. Off by default.
     #[cfg(feature = "spill")]
     pub fn spill(mut self, cfg: SpillConfig) -> Self {
         self.spill = Some(cfg);

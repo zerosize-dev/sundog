@@ -31,6 +31,11 @@ All notable changes to this project are documented in this file. Format follows
 
 ### Fixed
 
+- **A compaction pass leaves an entry that is on its way to disk.** With a
+  spill tier, a CRDT compaction rewrite of an entry whose eviction was in
+  flight gave the entry back its weight and made the flusher refuse it, so a
+  `Local` or `Invalidation` cache stayed over `max_capacity` until its next
+  write. The pass skips such an entry. No wire change.
 - **A donor's unfinished bucket stream closes without losing frames.** A
   donor that held back an id ended a rebalance pull without its final chunk
   and closed the connection with the requester's acks unread or still on their

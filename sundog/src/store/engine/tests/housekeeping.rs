@@ -404,3 +404,47 @@ fn shrink_if_sparse_reclaims_the_tombstone_and_long_ttl_maps() {
     assert_eq!(stripe.tombstones.capacity(), 0);
     assert_eq!(stripe.long_ttl.capacity(), 0);
 }
+
+#[test]
+fn compaction_may_replace_only_a_current_resident_entry_with_no_hand_off() {
+    let resident = |weight| {
+        Live::<u32, String>::new(
+            build_resident_record(key_bytes(1).as_ref(), b"v"),
+            hlc(1, 1),
+            NEVER_EXPIRES,
+            weight,
+            0,
+            #[cfg(feature = "spill")]
+            EntryState::Resident,
+        )
+    };
+    let current = hlc(1, 1);
+    let moved_on = hlc(2, 1);
+
+    assert!(compaction_may_replace(&resident(3), current));
+    assert!(
+        !compaction_may_replace(&resident(0), current),
+        "a hand-off in flight is left to the flusher"
+    );
+    assert!(!compaction_may_replace(&resident(3), moved_on));
+    assert!(!compaction_may_replace(&resident(0), moved_on));
+
+    #[cfg(feature = "spill")]
+    {
+        let spilled = Live::<u32, String>::new(
+            build_key_only_record(key_bytes(1).as_ref()),
+            hlc(1, 1),
+            NEVER_EXPIRES,
+            0,
+            0,
+            EntryState::Spilled(SpillLoc {
+                region: 0,
+                offset: 0,
+                len: 1,
+                generation: 0,
+            }),
+        );
+        assert!(!compaction_may_replace(&spilled, current));
+        assert!(!compaction_may_replace(&spilled, moved_on));
+    }
+}

@@ -114,7 +114,7 @@ are per node; see [Two nodes share a node id](#two-nodes-share-a-node-id).
 | Metric | Meaning |
 |---|---|
 | `sundog_crdt_retired_writers_total{cache}` | writer slots the compaction sweep found eligible for retirement, which can exceed the compactions because a writer counts as eligible even when its record is skipped |
-| `sundog_crdt_compactions_total{cache}` | records the sweep rewrote in compacted form |
+| `sundog_crdt_compactions_total{cache}` | records the sweep rewrote in compacted form; it leaves a record on disk, or on its way there, as it is |
 
 ### The spill tier
 

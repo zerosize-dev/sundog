@@ -183,10 +183,11 @@ heavier than the whole cap.
 
 A value handed to the flusher stays in RAM until it is written, on top of
 `max_capacity`. The flush queue (`SpillConfig::flush_queue_bytes`, one region
-by default) and the batch being written bound those values. A value whose
-disk write fails stays resident. A `Local` or `Invalidation` cache holds it
-past `max_capacity` until a later write evicts; `Replicated` and
-`Distributed` evict again once the flusher has resolved the failed batch.
+by default) and the batch being written bound those values. A CRDT
+compaction pass leaves such a value as it is, as it leaves a value on disk. A
+value whose disk write fails stays resident. A `Local` or `Invalidation`
+cache holds it past `max_capacity` until a later write evicts; `Replicated`
+and `Distributed` evict again once the flusher has resolved the failed batch.
 
 `SpillConfig::new(dir, capacity_bytes)` bounds the disk, and
 `capacity_bytes` must hold at least two regions of `region_bytes`, 64 MiB
