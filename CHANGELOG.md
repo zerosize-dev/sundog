@@ -31,6 +31,23 @@ All notable changes to this project are documented in this file. Format follows
 
 ### Fixed
 
+- **A state transfer is not reported done for a key its donor cannot read.** A
+  `Replicated` donor left a spilled key it failed to read, or found damaged,
+  out of the snapshot and still sent the final chunk, so the joiner was warm
+  and donated without the key. The donor looks a second time at a key its
+  first read does not answer, sends what it can, and ends the transfer without
+  the final chunk, and the joiner asks another donor. With no other donor the
+  joiner stays cold until the disk reads or the warm-up gives up, so `open`
+  can take the whole `state_transfer_budget`. A spilled entry that a read
+  brings back into memory while the snapshot is being listed is also sent.
+  Passes of a whole-cache transfer that fail are followed by a longer wait
+  each time, from 200 ms up to 1 s. `ShardOps` has a provided method,
+  `snapshot_chunks_noting`, which reports how many entries a snapshot does not
+  vouch for, and `RequestHandler` a defaulted `snapshot_serve`, whose return
+  type is crate-private. A donor on an earlier release ends its transfers as
+  before. The `anti-entropy/snapshot read failed` warning is logged once for
+  a batch of reads, with the count and the first error, not once a key. No
+  wire change.
 - **Container jobs do not pull from Docker Hub.** The CI `containers` job,
   `weekly-chaos.yml` and `weekly-bench.yml` name `mirror.gcr.io` images, so
   Docker Hub's anonymous rate limit on shared runners does not fail them. A

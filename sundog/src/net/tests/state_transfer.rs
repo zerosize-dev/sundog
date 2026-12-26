@@ -1,6 +1,7 @@
 //! State-transfer and bucket-stream request tests.
 
 use super::*;
+use crate::net::test_support::BucketPullHandler;
 
 #[tokio::test]
 async fn state_transfer_roundtrip() {
@@ -103,6 +104,64 @@ async fn state_transfer_stream_reports_an_error_on_truncated_connection() {
     assert!(second.is_err(), "truncated stream must surface as an error");
 
     donor.await.expect("donor did not panic");
+}
+
+#[tokio::test]
+async fn a_donor_that_holds_its_snapshot_back_sends_every_chunk_and_no_done() {
+    let records = vec![sample_record(1), sample_record(2)];
+    let handler = Arc::new(FixtureHandler {
+        records: records.clone(),
+        snapshot_held_back: true,
+        ..Default::default()
+    });
+    let (donor, _donor_inbound) = spawn_mesh(NodeId::from(1), handler).await;
+    let (requester, _req_inbound) = spawn_mesh(NodeId::from(2), empty_handler()).await;
+    requester.update_peers(vec![peer_at(NodeId::from(1), donor.local_addr())]);
+
+    let mut stream = requester
+        .request_state(NodeId::from(1), SmolStr::new("users"))
+        .await
+        .expect("request accepted")
+        .expect("a warm donor streams");
+    for record in records {
+        let chunk = stream.next().await.expect("every chunk arrives");
+        assert_eq!(chunk.expect("decodes"), vec![record]);
+    }
+    let last = stream
+        .next()
+        .await
+        .expect("stream ends with an error, not silently");
+    assert!(last.is_err(), "a held-back snapshot has no final chunk");
+    assert!(stream.next().await.is_none(), "the stream ends");
+
+    let digests = requester
+        .ae_round(NodeId::from(1), SmolStr::new("users"), Vec::new())
+        .await
+        .expect("the peer serves the next request");
+    assert!(digests.is_empty(), "{digests:?}");
+}
+
+#[tokio::test]
+async fn a_donor_on_the_default_snapshot_serve_reports_the_transfer_done() {
+    let records = vec![sample_record(1)];
+    let handler = Arc::new(BucketPullHandler {
+        chunks: vec![(0, records.clone())],
+        ..Default::default()
+    });
+    let (donor, _donor_inbound) = spawn_mesh(NodeId::from(1), handler).await;
+    let (requester, _req_inbound) = spawn_mesh(NodeId::from(2), empty_handler()).await;
+    requester.update_peers(vec![peer_at(NodeId::from(1), donor.local_addr())]);
+
+    let mut stream = requester
+        .request_state(NodeId::from(1), SmolStr::new("users"))
+        .await
+        .expect("request accepted")
+        .expect("a warm donor streams");
+    let mut got = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        got.extend(chunk.expect("the stream ends on its final chunk"));
+    }
+    assert_eq!(got, records);
 }
 
 #[tokio::test]

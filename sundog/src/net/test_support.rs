@@ -193,7 +193,9 @@ impl BucketPullHandler {
 
 impl RequestHandler for BucketPullHandler {
     fn snapshot_chunks(&self, _cache: SmolStr) -> BoxStream<'static, Vec<WireRecord>> {
-        Box::pin(futures::stream::empty())
+        let chunks: Vec<Vec<WireRecord>> =
+            self.chunks.iter().map(|(_, recs)| recs.clone()).collect();
+        Box::pin(futures::stream::iter(chunks))
     }
 
     fn digests(&self, _cache: SmolStr) -> BoxFuture<'_, Vec<BucketDigest>> {

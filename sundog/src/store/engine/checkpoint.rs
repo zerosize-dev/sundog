@@ -14,6 +14,8 @@ use crate::wire::WireRecord;
 
 #[cfg(feature = "spill")]
 use super::Lapsed;
+#[cfg(feature = "spill")]
+use super::Live;
 use super::expiry::decode_expiry;
 use super::keys::{hash_key_bytes, stripe_index_from_hash};
 use super::record::{
@@ -50,17 +52,33 @@ pub(crate) struct CheckpointFinalizeCounts {
     pub(crate) dropped_expired: u64,
 }
 
+/// `live`'s pointer when it is spilled.
+#[cfg(feature = "spill")]
+fn spilled_pointer<K, V>(live: &Live<K, V>, stripe: &Stripe<K, V>) -> Option<SpilledPointer> {
+    match &live.state {
+        EntryState::Spilled(loc) => Some((
+            record_key_bytes(&live.record),
+            live.ver(),
+            decode_expiry(
+                live.wall_ms,
+                live.expiry,
+                record_key(&live.record),
+                &stripe.long_ttl,
+            ),
+            *loc,
+        )),
+        EntryState::Resident => None,
+    }
+}
+
 impl<K, V> Engine<K, V>
 where
     K: Hash + Eq + Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
     V: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
 {
-    /// [`Engine::snapshot_records`]'s sibling: every currently-spilled live
-    /// entry's pointer, `(key_bytes, ver, expires_at_ms, loc)`, snapshotted
-    /// under each stripe's read lock alongside `snapshot_records`' pass. A
-    /// spill-aware caller reads these off-lock, via `spawn_blocking` behind
-    /// the tier's read semaphore, and folds the results into the snapshot,
-    /// dropping any whose read comes back `None`.
+    /// Every currently-spilled live entry's pointer, `(key_bytes, ver,
+    /// expires_at_ms, loc)`, snapshotted under each stripe's read lock. A
+    /// checkpoint writes its snapshot of the spill files from this list.
     #[cfg(feature = "spill")]
     pub(crate) fn snapshot_spilled(&self, now_ms: u64) -> Vec<SpilledPointer> {
         let mut out = Vec::new();
@@ -73,23 +91,27 @@ where
                     .filter(|live| {
                         !self.is_absent(live, record_key(&live.record), &stripe.long_ttl, now_ms)
                     })
-                    .filter_map(|live| match &live.state {
-                        EntryState::Spilled(loc) => Some((
-                            record_key_bytes(&live.record),
-                            live.ver(),
-                            decode_expiry(
-                                live.wall_ms,
-                                live.expiry,
-                                record_key(&live.record),
-                                &stripe.long_ttl,
-                            ),
-                            *loc,
-                        )),
-                        EntryState::Resident => None,
-                    }),
+                    .filter_map(|live| spilled_pointer(live, &stripe)),
             );
         }
         out
+    }
+
+    /// Everything a [`super::super::ShardOps::snapshot_chunks`] sends: every
+    /// resident live entry and tombstone as [`WireRecord`]s, and every spilled
+    /// live entry's pointer, for the caller to read off-lock. One read lock per
+    /// stripe covers both, so each live entry is listed once, as one or the
+    /// other, whatever moves between RAM and disk while the pass runs.
+    #[cfg(feature = "spill")]
+    pub(crate) fn snapshot_records_or_spilled(
+        &self,
+        now_ms: u64,
+    ) -> (Vec<WireRecord>, Vec<SpilledPointer>) {
+        let mut spilled = Vec::new();
+        let records = self.snapshot_resident(now_ms, |live, stripe| {
+            spilled.extend(spilled_pointer(live, stripe));
+        });
+        (records, spilled)
     }
 
     /// A warm-reopen checkpoint's other half: every currently-resident live

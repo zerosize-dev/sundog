@@ -11,14 +11,14 @@ use std::time::Duration;
 use futures::{Stream, StreamExt as _};
 use smol_str::SmolStr;
 
-use super::{Cluster, anti_entropy};
+use super::{Cluster, anti_entropy, rebalance};
 use crate::error::CodecError;
 use crate::net::{BucketStreamItem, Mesh};
 use crate::node::NodeId;
 use crate::store::ShardOps;
 use crate::wire::WireRecord;
 
-/// Delay between retrying the same still-live donor after a transient failure.
+/// The wait before the next pass after one in which every candidate declined.
 const RETRY_BACKOFF: Duration = Duration::from_millis(200);
 
 /// How long one donor gets out of `total`: two fifths of it, 8 s at the
@@ -379,10 +379,29 @@ pub(crate) async fn warm_up_task(
     }
 }
 
+/// How long [`transfer_loop`] waits after a pass that landed no snapshot, and
+/// the count of failed passes in a row once it ends: `fruitless` before the
+/// pass, and `failed` whether a donor's transfer failed in it. A pass of
+/// nothing but declines waits [`RETRY_BACKOFF`] and resets the count. Failed
+/// passes wait [`rebalance::group_retry_delay`], from 200 ms doubled up to
+/// 1 s, so a donor that keeps cutting its transfer short, as one whose disk
+/// cannot read a key does, is asked once a second. Pure; unit tested
+/// directly.
+fn pass_backoff(fruitless: u32, failed: bool) -> (u32, Duration) {
+    let fruitless = rebalance::fruitless_after(fruitless, failed, false);
+    let wait = if failed {
+        rebalance::group_retry_delay(fruitless)
+    } else {
+        RETRY_BACKOFF
+    };
+    (fruitless, wait)
+}
+
 /// Tries every live peer in `NodeId` order, one pass at a time, until one
 /// donates. With no peer in sight it first waits [`first_peer_grace`] for
-/// gossip to show one. A pass with a failure backs off and runs again; a
-/// pass in which every peer declines does the same until the grace has
+/// gossip to show one. A pass with a failure backs off and runs again, longer
+/// each time in a row, up to 1 s ([`pass_backoff`]); a pass in which every
+/// peer declines runs again after [`RETRY_BACKOFF`] until the grace has
 /// passed since the loop began, then ends it: no warm donor exists.
 async fn transfer_loop(cluster: &Cluster, shard: &Arc<dyn ShardOps>, cache: &SmolStr) -> Transfer {
     let local_node = cluster.node_id();
@@ -391,6 +410,7 @@ async fn transfer_loop(cluster: &Cluster, shard: &Arc<dyn ShardOps>, cache: &Smo
     let grace = first_peer_grace(budget);
     let started = tokio::time::Instant::now();
     let mut declines = DeclineClock::new(Vec::new(), started);
+    let mut fruitless = 0;
     loop {
         let mut candidates: Vec<NodeId> = cluster
             .live_peer_ids()
@@ -434,14 +454,19 @@ async fn transfer_loop(cluster: &Cluster, shard: &Arc<dyn ShardOps>, cache: &Smo
                 break;
             }
         }
-        match pass_outcome(&results) {
+        let pass = pass_outcome(&results);
+        match pass {
             Pass::Done(idx) => return Transfer::From(candidates[idx]),
             Pass::AllDeclined
                 if declines.note(&candidates, tokio::time::Instant::now()) >= grace =>
             {
                 return Transfer::AllDeclined;
             }
-            Pass::AllDeclined | Pass::Retry => tokio::time::sleep(RETRY_BACKOFF).await,
+            Pass::AllDeclined | Pass::Retry => {
+                let (count, wait) = pass_backoff(fruitless, pass == Pass::Retry);
+                fruitless = count;
+                tokio::time::sleep(wait).await;
+            }
         }
     }
 }
@@ -936,6 +961,27 @@ mod tests {
         assert_eq!(pass_outcome(&[]), Pass::AllDeclined);
         assert_eq!(pass_outcome(&[Declined, Failed]), Pass::Retry);
         assert_eq!(pass_outcome(&[Failed]), Pass::Retry);
+    }
+
+    #[test]
+    fn pass_backoff_grows_only_across_failed_passes() {
+        let ms = Duration::from_millis;
+        for fruitless in [0, 1, 4, u32::MAX] {
+            assert_eq!(pass_backoff(fruitless, false), (0, ms(200)), "{fruitless}");
+        }
+        for (fruitless, count, wait) in [
+            (0, 1, 200),
+            (1, 2, 400),
+            (2, 3, 800),
+            (3, 4, 1000),
+            (u32::MAX, u32::MAX, 1000),
+        ] {
+            assert_eq!(
+                pass_backoff(fruitless, true),
+                (count, ms(wait)),
+                "{fruitless}"
+            );
+        }
     }
 
     #[tokio::test]

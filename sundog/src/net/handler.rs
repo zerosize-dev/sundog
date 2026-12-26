@@ -11,7 +11,7 @@ use futures::stream::BoxStream;
 use smol_str::SmolStr;
 use xxhash_rust::xxh3::xxh3_64;
 
-use super::{AeServeOutcome, FetchManyServe, FetchServe, StServe};
+use super::{AeServeOutcome, FetchManyServe, FetchServe, SnapshotServe, StServe};
 use crate::store::LoadServe;
 use crate::store::{BucketDigest, BucketLen, BucketPart, BucketPartDigests, KeyVersion};
 use crate::wire::WireRecord;
@@ -32,6 +32,17 @@ pub trait RequestHandler: Send + Sync + 'static {
     /// Streams a full snapshot of `cache` in write-sized chunks, for state
     /// transfer on join.
     fn snapshot_chunks(&self, cache: SmolStr) -> BoxStream<'static, Vec<WireRecord>>;
+    /// [`RequestHandler::snapshot_chunks`] with whether this node vouches for
+    /// what it streamed. A snapshot held back ends without its final chunk,
+    /// so the requester asks another donor. Default: `snapshot_chunks`, never
+    /// held back.
+    #[allow(private_interfaces, reason = "see RequestHandler::fetch's doc comment")]
+    fn snapshot_serve(&self, cache: SmolStr) -> SnapshotServe {
+        SnapshotServe {
+            chunks: self.snapshot_chunks(cache),
+            holds_back: Box::new(|| false),
+        }
+    }
     /// Returns `cache`'s current per-bucket digest array.
     fn digests(&self, cache: SmolStr) -> BoxFuture<'_, Vec<BucketDigest>>;
     /// Returns the live key/version listing for one bucket of `cache`.

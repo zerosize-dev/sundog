@@ -248,8 +248,9 @@ pub(super) const GROUP_RETRY_BACKOFF_MAX: Duration = Duration::from_secs(1);
 /// for each of them, up to [`GROUP_RETRY_BACKOFF_MAX`]. Each pass asks a donor
 /// that failed for the same parts again, and the donor sends again whatever
 /// of them it can read, so a donor that keeps failing, as one whose disk
-/// cannot read a key does, is asked once a second. Pure; unit tested
-/// directly.
+/// cannot read a key does, is asked once a second. The failed passes of a
+/// whole-cache transfer (`state_transfer::pass_backoff`) wait the same. Pure;
+/// unit tested directly.
 pub(super) fn group_retry_delay(fruitless: u32) -> Duration {
     let factor = 1u32.checked_shl(fruitless).unwrap_or(u32::MAX);
     GROUP_RETRY_BACKOFF

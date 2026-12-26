@@ -280,6 +280,15 @@ pub(crate) enum AeServeOutcome<T> {
     Unavailable,
 }
 
+/// A [`RequestHandler`]'s snapshot of one cache, for a state transfer.
+pub(crate) struct SnapshotServe {
+    /// The snapshot's records, in write-sized chunks.
+    pub(crate) chunks: BoxStream<'static, Vec<WireRecord>>,
+    /// Whether the responder does not vouch for the snapshot. Asked once
+    /// `chunks` ends.
+    pub(crate) holds_back: Box<dyn Fn() -> bool + Send + Sync>,
+}
+
 /// A [`RequestHandler`]'s answer to a [`crate::wire::Msg::StBuckets`] pull,
 /// decided against one ownership view.
 pub(crate) enum StServe {

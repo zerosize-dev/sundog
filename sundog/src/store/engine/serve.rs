@@ -12,7 +12,7 @@ use crate::wire::WireRecord;
 use super::expiry::decode_expiry;
 use super::keys::{digest_slot, hash_key_bytes, part_index_from_hash};
 use super::record::{record_key, record_key_bytes, record_value_bytes};
-use super::{Engine, is_resident};
+use super::{Engine, Live, Stripe, is_resident};
 
 impl<K, V> Engine<K, V>
 where
@@ -162,35 +162,44 @@ where
             .collect()
     }
 
-    /// Every resident live entry and tombstone as [`WireRecord`]s, for
-    /// [`super::super::ShardOps::snapshot_chunks`]. A currently-spilled entry is
-    /// never included here: see [`Engine::snapshot_spilled`], its sibling,
-    /// for the pointers a spill-aware caller reads off-lock and folds in.
-    ///
+    /// Every resident live entry and tombstone as [`WireRecord`]s, the whole
+    /// of a snapshot without the `spill` feature, where every live entry is
+    /// resident.
+    #[cfg(any(test, not(feature = "spill")))]
     pub(crate) fn snapshot_records(&self, now_ms: u64) -> Vec<WireRecord> {
+        self.snapshot_resident(now_ms, |_, _| {})
+    }
+
+    /// The one pass a snapshot takes over the stripes, each under one read
+    /// lock: every resident live entry and tombstone as a [`WireRecord`], and
+    /// every other live entry handed to `elsewhere` with its stripe.
+    pub(super) fn snapshot_resident(
+        &self,
+        now_ms: u64,
+        mut elsewhere: impl FnMut(&Live<K, V>, &Stripe<K, V>),
+    ) -> Vec<WireRecord> {
         let mut out = Vec::new();
         for stripe_lock in &self.stripes {
             let stripe = stripe_lock.read();
-            out.extend(
-                stripe
-                    .live
-                    .iter()
-                    .filter(|live| {
-                        !self.is_absent(live, record_key(&live.record), &stripe.long_ttl, now_ms)
-                    })
-                    .filter(|&live| is_resident(live))
-                    .map(|live| WireRecord {
-                        key: record_key_bytes(&live.record),
-                        value: Some(record_value_bytes(&live.record)),
-                        ver: live.ver(),
-                        expires_at_ms: decode_expiry(
-                            live.wall_ms,
-                            live.expiry,
-                            record_key(&live.record),
-                            &stripe.long_ttl,
-                        ),
-                    }),
-            );
+            for live in stripe.live.iter().filter(|live| {
+                !self.is_absent(live, record_key(&live.record), &stripe.long_ttl, now_ms)
+            }) {
+                if !is_resident(live) {
+                    elsewhere(live, &stripe);
+                    continue;
+                }
+                out.push(WireRecord {
+                    key: record_key_bytes(&live.record),
+                    value: Some(record_value_bytes(&live.record)),
+                    ver: live.ver(),
+                    expires_at_ms: decode_expiry(
+                        live.wall_ms,
+                        live.expiry,
+                        record_key(&live.record),
+                        &stripe.long_ttl,
+                    ),
+                });
+            }
             out.extend(stripe.tombstones.iter().map(|(key_bytes, t)| WireRecord {
                 key: key_bytes.clone(),
                 value: None,

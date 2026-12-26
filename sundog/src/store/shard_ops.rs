@@ -2,6 +2,7 @@
 //! through, and the scoped digests its anti-entropy answers carry.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 use bytes::Bytes;
 use futures::future::BoxFuture;
@@ -289,8 +290,22 @@ pub trait ShardOps: Send + Sync {
 
     /// Streams the shard's full contents in ~500-record chunks for state
     /// transfer to a joining node, applied on arrival through the same
-    /// versioned [`ShardOps::apply_remote`] path as live traffic.
+    /// versioned [`ShardOps::apply_remote`] path as live traffic. An entry the
+    /// shard cannot read is left out.
     fn snapshot_chunks(&self) -> BoxStream<'static, Vec<WireRecord>>;
+
+    /// [`ShardOps::snapshot_chunks`] for a state transfer: by the time the
+    /// first chunk or the end is yielded, `unread` holds how many entries the
+    /// shard does not vouch for, held spilled entries it could not read and
+    /// records it found damaged. Default: `snapshot_chunks`, leaving `unread`
+    /// untouched, for a shard that reads everything it holds from memory.
+    fn snapshot_chunks_noting(
+        &self,
+        unread: Arc<AtomicUsize>,
+    ) -> BoxStream<'static, Vec<WireRecord>> {
+        drop(unread);
+        self.snapshot_chunks()
+    }
 
     /// Garbage-collects tombstones past `tombstone_ttl`, counted from an
     /// instant all replicas agree on: a delete's version stamp, an expired

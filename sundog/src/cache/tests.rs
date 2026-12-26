@@ -39,6 +39,8 @@ mod spill_gate;
 mod spill_unreadable;
 mod stale_close;
 mod startup;
+#[cfg(all(feature = "spill", not(feature = "sim")))]
+mod transfer_unreadable;
 mod tti_clock;
 mod warm_reconcile;
 mod writes;

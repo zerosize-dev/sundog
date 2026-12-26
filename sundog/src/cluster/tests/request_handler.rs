@@ -1,10 +1,12 @@
 //! Tests for the cluster request handler: fetch, state-transfer and anti-entropy serving.
 
 use super::*;
-use crate::cluster::handler::{ClusterRequestHandler, UnreadIds, holds_back, serve_reply};
+use crate::cluster::handler::{
+    ClusterRequestHandler, UnreadIds, holds_back, holds_back_snapshot, serve_reply,
+};
 use crate::explain::ServeVerdict;
 use crate::hlc::Hlc;
-use crate::net::{AeServeOutcome, FetchServe, StServe};
+use crate::net::{AeServeOutcome, FetchServe, SnapshotServe, StServe};
 use crate::ownership::Granularity;
 use crate::store::{BucketDigest, BucketLen, BucketPart, BucketPartDigests, KeyVersion, PartMask};
 use crate::verdict;
@@ -457,7 +459,7 @@ impl ShardOps for PullDuringRead {
     }
 
     fn snapshot_chunks(&self) -> BoxStream<'static, Vec<WireRecord>> {
-        unimplemented!("the fetch responder never snapshots")
+        self.inner.snapshot_chunks()
     }
 
     fn gc_tombstones(&self, _any_member_absent: bool) -> BoxFuture<'_, ()> {
@@ -1072,4 +1074,118 @@ async fn the_handler_passes_a_batch_requests_budget_to_the_read() {
     assert_eq!(reply.found.len(), 8);
 
     cluster.shutdown().await;
+}
+
+#[test]
+fn holds_back_snapshot_names_any_unread_key() {
+    assert!(!holds_back_snapshot(0));
+    assert!(holds_back_snapshot(1));
+    assert!(holds_back_snapshot(usize::MAX));
+}
+
+/// The record count a snapshot serve streams, and whether it is held back.
+async fn drain_snapshot(handler: &ClusterRequestHandler, cache: &SmolStr) -> (usize, bool) {
+    let SnapshotServe { chunks, holds_back } = handler.snapshot_serve(cache.clone());
+    let records = chunks.map(|chunk| chunk.len()).collect::<Vec<_>>().await;
+    (records.iter().sum(), holds_back())
+}
+
+/// A shard that keeps `ShardOps::snapshot_chunks_noting` at its default
+/// streams what `snapshot_chunks` does and leaves the count untouched, so its
+/// snapshot is never held back.
+#[tokio::test]
+async fn a_shard_on_the_default_snapshot_noting_is_never_held_back() {
+    let name = SmolStr::new("default-noting");
+    let inner = Arc::new(Shard::<u32, String>::new(
+        name.clone(),
+        Mode::Replicated,
+        NodeId::from(1),
+        u64::MAX,
+        None,
+        None,
+    ));
+    inner.insert(1, "one".to_string()).await.expect("insert");
+    let shard = PullDuringRead {
+        inner,
+        residency: Arc::new(crate::ownership::ResidencySet::new()),
+        part: part_of_u32(1),
+        pulled: WireRecord {
+            key: Bytes::from_static(b"unused"),
+            value: None,
+            ver: Hlc {
+                wall_ms: 1,
+                logical: 0,
+                node: NodeId::from(1),
+            },
+            expires_at_ms: None,
+        },
+    };
+    let unread = Arc::new(std::sync::atomic::AtomicUsize::new(7));
+    let chunks: Vec<Vec<WireRecord>> = shard
+        .snapshot_chunks_noting(Arc::clone(&unread))
+        .collect()
+        .await;
+    assert_eq!(chunks.iter().map(Vec::len).sum::<usize>(), 1);
+    assert_eq!(unread.load(std::sync::atomic::Ordering::Relaxed), 7);
+
+    let handler = handler_for(&name, Arc::new(shard));
+    assert_eq!(drain_snapshot(&handler, &name).await, (1, false));
+}
+
+#[cfg(all(feature = "spill", not(feature = "sim")))]
+#[tokio::test]
+async fn the_snapshot_handler_holds_back_for_a_spilled_key_it_cannot_read() {
+    use crate::SpillConfig;
+
+    let name = SmolStr::new("snapshot-unread");
+    let dir = std::env::temp_dir().join(format!(
+        "sundog-handler-snapshot-unread-{}-{}",
+        std::process::id(),
+        crate::store::now_ms()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let shard = Arc::new(
+        Shard::<u32, String>::new(
+            name.clone(),
+            Mode::Replicated,
+            NodeId::from(1),
+            1,
+            None,
+            None,
+        )
+        .with_spill(&SpillConfig::new(&dir, 1 << 20).region_bytes(4096))
+        .expect("tier opens"),
+    );
+    for key in [1, 2] {
+        shard
+            .insert(key, format!("value {key}"))
+            .await
+            .expect("insert");
+    }
+    wait_until(
+        Duration::from_secs(10),
+        "one of the two keys spills",
+        async || {
+            shard.debug_pending_spill_weight() == 0
+                && [1u32, 2]
+                    .iter()
+                    .filter(|&&key| shard.get_sync(&key).is_none())
+                    .count()
+                    == 1
+        },
+    )
+    .await;
+    let handler = handler_for(&name, Arc::clone(&shard) as Arc<dyn ShardOps>);
+
+    shard.debug_fail_spill_reads(true);
+    assert_eq!(drain_snapshot(&handler, &name).await, (1, true));
+
+    shard.debug_fail_spill_reads(false);
+    assert_eq!(drain_snapshot(&handler, &name).await, (2, false));
+
+    assert_eq!(
+        drain_snapshot(&handler, &SmolStr::new("unknown")).await,
+        (0, false)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

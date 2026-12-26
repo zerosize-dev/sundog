@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -13,7 +14,9 @@ use tokio::time::Instant;
 
 use super::{ShardRegistry, ShardRegistryExt, Warmth, fetch_serve};
 use crate::explain::ServeVerdict;
-use crate::net::{AeServeOutcome, FetchManyServe, FetchServe, RequestHandler, StServe};
+use crate::net::{
+    AeServeOutcome, FetchManyServe, FetchServe, RequestHandler, SnapshotServe, StServe,
+};
 use crate::ownership::{Granularity, parts_of_wire_id};
 use crate::store::LoadServe;
 use crate::store::{
@@ -112,6 +115,13 @@ pub(super) fn holds_back(
     unread || parts.into_iter().any(turned_cold)
 }
 
+/// Whether a donor holds a whole-cache snapshot back: it left out `unread`
+/// entries it does not vouch for, and `unread` is not zero. Pure; unit tested
+/// directly.
+pub(super) const fn holds_back_snapshot(unread: usize) -> bool {
+    unread > 0
+}
+
 impl RequestHandler for ClusterRequestHandler {
     fn snapshot_available(&self, cache: SmolStr) -> bool {
         self.warmth.is_warm(&cache)
@@ -121,6 +131,18 @@ impl RequestHandler for ClusterRequestHandler {
         match self.lookup(&cache) {
             Some(shard) => shard.snapshot_chunks(),
             None => stream::empty().boxed(),
+        }
+    }
+
+    fn snapshot_serve(&self, cache: SmolStr) -> SnapshotServe {
+        let unread = Arc::new(AtomicUsize::new(0));
+        let chunks = match self.lookup(&cache) {
+            Some(shard) => shard.snapshot_chunks_noting(Arc::clone(&unread)),
+            None => stream::empty().boxed(),
+        };
+        SnapshotServe {
+            chunks,
+            holds_back: Box::new(move || holds_back_snapshot(unread.load(Ordering::Relaxed))),
         }
     }
 

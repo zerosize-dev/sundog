@@ -57,7 +57,7 @@ addresses once it forms, under `cluster formed`.
 | `sundog_ae_repaired_total{cache}` | entries anti-entropy repaired, counted per batch as each lands: a pushed record counts once its frame is in the peer's outbox, a pulled record once this node takes it in |
 | `sundog_ae_sketch_total{cache, outcome}` | sketch reconciliations of large buckets and of buckets whose listing would pass half a frame, `decoded` or `fallback`; a `fallback` lists the whole bucket, in several frames of about 2 MiB when it is large |
 | `sundog_ae_parts_total{cache, outcome}` | part-level reconciliations, `listing`, `sketch` or `fallback` |
-| `sundog_state_transfer_records_total{cache}` | records a joining node pulled from its donor |
+| `sundog_state_transfer_records_total{cache}` | records of the completed transfers a joining node pulled from its donor |
 | `sundog_clock_skew_rejected_total{cache}` | records refused for a stamp further ahead of this node's clock than `max_clock_skew` |
 | `sundog_clock_skew_held{cache}` | `Distributed` forwards this node refused for clock skew and holds until its clock is within the bound |
 | `sundog_clock_skew_held_bytes{cache}` | the memory those held records take: key, value and 64 bytes each |
@@ -212,21 +212,32 @@ nothing. Give each node its own id, or leave `node_id` unset.
 
 ### Readiness stays at 503
 
-A `Replicated` cache has not finished pulling its snapshot. Check
-`sundog_state_transfer_records_total` for progress and the logs for the
-chosen donor. A cache whose transfer exceeds `state_transfer_budget`
-opens cold and keeps pulling in the background, pausing for one budget
-(at least a second, at most `ae_interval`) after each background pull
-that misses: one that times out or, in a `Distributed` cache, cannot
-verify a warm-reloaded part. If the pulls keep missing, it opens warm
-with what it holds, unverified replayed records included, once at least
-three background pulls have run and two `ae_interval`s have passed
-since the first that missed; raise the budget for large caches. Each of
-those pulls asks for the whole cache, or for a `Distributed` cache
-every part the node owns, again, so a budget too small for the cache
-costs its donors repeated full pulls until then. A `Distributed` part
-gained after open is pulled under the same budget, and a pull that
-times out is retried every `ae_interval` until it lands.
+A `Replicated` cache has not finished pulling its snapshot. Check the
+logs for the chosen donor, and `sundog_state_transfer_records_total`,
+which counts the records of completed transfers only. A cache whose
+transfer exceeds `state_transfer_budget` opens cold and keeps pulling in
+the background, pausing for one budget (at least a second, at most
+`ae_interval`) after each background pull that misses: one that times
+out or, in a `Distributed` cache, cannot verify a warm-reloaded part. If
+the pulls keep missing, it opens warm with what it holds, unverified
+replayed records included, once at least three background pulls have run
+and two `ae_interval`s have passed since the first that missed; raise
+the budget for large caches. Each of those pulls asks for the whole
+cache, or for a `Distributed` cache every part the node owns, again, so
+a budget too small for the cache costs its donors repeated full pulls
+until then. A `Distributed` part gained after open is pulled under the
+same budget, and a pull that times out is retried every `ae_interval`
+until it lands.
+
+A donor whose disk cannot read a spilled key of a `Replicated` cache cuts
+every transfer short. The donor warns `spilled keys unreadable; the snapshot
+is not reported done` and counts
+`sundog_spill_reads_total{outcome="io_error"}` for a read that fails; the
+joiner warns `transfer stream broke mid-transfer`. With no other donor,
+`open` returns cold after `state_transfer_budget` and the cache turns warm
+only once the pulls give up, about two minutes after the open began at the
+default settings. `sundog_state_transfer_records_total` does not move,
+although records land.
 
 ### Writes slow down
 

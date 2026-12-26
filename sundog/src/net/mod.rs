@@ -58,7 +58,8 @@ pub use frames::{bytes_sent_total, frames_sent_total};
 pub use handler::RequestHandler;
 pub(crate) use types::{
     AckVeto, AeRoundOutcome, AeServeOutcome, BucketPull, BucketStreamItem, FetchManyAnswer,
-    FetchManyOutcome, FetchManyServe, FetchOutcome, FetchServe, LoadOutcome, StServe,
+    FetchManyOutcome, FetchManyServe, FetchOutcome, FetchServe, LoadOutcome, SnapshotServe,
+    StServe,
 };
 pub use types::{AeMismatch, AePartReply, InboundMsg, MsgClass};
 

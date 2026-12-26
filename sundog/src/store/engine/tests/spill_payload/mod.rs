@@ -192,6 +192,58 @@ fn snapshot_spilled_reports_pointers_for_spilled_entries_only() {
 }
 
 #[test]
+fn snapshot_records_or_spilled_splits_every_live_entry_and_tombstone() {
+    let engine = engine_u32_string(u64::MAX, None);
+    let spilled_kb = key_bytes(1);
+    let l = loc(0, 0, 4, 0);
+    engine.debug_insert_spilled(&spilled_kb, hlc(1, 1), Some(5_000), l, 0);
+    let lapsed_spilled = key_bytes(2);
+    engine.debug_insert_spilled(&lapsed_spilled, hlc(1, 1), Some(500), loc(0, 4, 4, 0), 0);
+    let resident_kb = key_bytes(3);
+    let _ = put(
+        &engine,
+        3,
+        resident_kb.clone(),
+        "resident".to_string(),
+        hlc(1, 1),
+        None,
+        0,
+    );
+    let _ = put(
+        &engine,
+        4,
+        key_bytes(4),
+        "lapsed".to_string(),
+        hlc(1, 1),
+        Some(500),
+        0,
+    );
+    let _ = put(
+        &engine,
+        5,
+        key_bytes(5),
+        "removed".to_string(),
+        hlc(1, 1),
+        None,
+        0,
+    );
+    let removed_kb = key_bytes(5);
+    let _ = tombstone(&engine, 5, removed_kb.clone(), hlc(2, 1), 0);
+
+    let (records, spilled) = engine.snapshot_records_or_spilled(1_000);
+
+    let mut sent: Vec<(Bytes, bool)> = records
+        .iter()
+        .map(|rec| (rec.key.clone(), rec.value.is_some()))
+        .collect();
+    sent.sort();
+    let mut expected = vec![(resident_kb, true), (removed_kb, false)];
+    expected.sort();
+    assert_eq!(sent, expected, "the resident entry and the tombstone");
+    assert_eq!(spilled, [(spilled_kb, hlc(1, 1), Some(5_000), l)]);
+}
+
+#[test]
 fn records_for_or_spilled_splits_a_resident_and_a_spilled_key() {
     let engine = engine_u32_string(u64::MAX, None);
     let spilled_key = 1u32;

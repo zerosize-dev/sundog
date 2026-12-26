@@ -1,6 +1,7 @@
 //! Tests for a spilled entry whose record a read cannot use: one that fails its checksum, lies past the end of its region file or no longer decodes is dropped, so the node stops counting and advertising it, and one behind any other I/O error is kept for the next read.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -8,6 +9,7 @@ use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
 use tracing_subscriber::layer::SubscriberExt as _;
 
 use super::*;
+use crate::store::shard_serve::{keys_without_record, read_for_snapshot};
 use crate::verdict::CopyRead;
 
 /// A `Mode::Replicated` shard over a fresh tier, holding `1 => "one"` and
@@ -51,8 +53,8 @@ struct Distributed {
     key: u32,
     value: String,
     dir: PathBuf,
-    /// Keeps the tracker's sender alive.
-    _views: tokio::sync::watch::Sender<Arc<OwnershipView>>,
+    /// The tracker's sender, held so the view channel stays open.
+    views: tokio::sync::watch::Sender<Arc<OwnershipView>>,
 }
 
 impl Distributed {
@@ -112,7 +114,7 @@ async fn distributed_with_one_spilled(label: &str) -> Distributed {
         key,
         value,
         dir,
-        _views: views,
+        views,
     };
     assert!(
         !rig.shard.is_cold_part(rig.part()),
@@ -297,6 +299,67 @@ async fn a_spilled_record_past_the_end_of_a_region_cut_short_drops_the_entry() {
         "a later read would not find it either, so it is corrupt, not an I/O error"
     );
     assert!(!shard.contains_key(&key).await, "the entry is dropped");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The fields of each warning this thread logs, one string an event.
+#[derive(Clone, Default)]
+struct Warnings(Arc<Mutex<Vec<String>>>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if *event.metadata().level() != tracing::Level::WARN {
+            return;
+        }
+        let mut fields = String::new();
+        event.record(
+            &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                write!(fields, "{}={value:?};", field.name()).expect("a string takes a write");
+            },
+        );
+        self.0.lock().expect("lock").push(fields);
+    }
+}
+
+#[tokio::test]
+async fn a_batch_of_failed_reads_logs_one_warning_with_its_count() {
+    let warnings = Warnings::default();
+    let _guard = crate::cluster::test_support::scoped_subscriber(
+        tracing_subscriber::registry().with(warnings.clone()),
+    );
+    let (shard, dir) = spill_shard_in("one-warning", "unreadable", Mode::Replicated, 1);
+    let keys: Vec<u32> = (1..=4).collect();
+    for &key in &keys {
+        shard.insert(key, format!("v{key}")).await.expect("insert");
+    }
+    assert!(
+        poll_until(POLL_TIMEOUT, || {
+            shard.engine.debug_pending_spill_weight() == 0
+                && keys
+                    .iter()
+                    .filter(|key| shard.get_sync(key).is_none())
+                    .count()
+                    == 3
+        })
+        .await,
+        "three keys spill"
+    );
+    shard.engine.spill().expect("a tier").fail_reads(true);
+    warnings.0.lock().expect("lock").clear();
+
+    let wanted: Vec<Bytes> = keys.iter().map(key_bytes).collect();
+    let records = shard.records_for(wanted).await;
+
+    assert_eq!(records.len(), 1, "only the resident key answers");
+    let seen = warnings.0.lock().expect("lock").clone();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(seen[0].contains("read failed"), "{seen:?}");
+    assert!(seen[0].contains("keys=3;"), "{seen:?}");
+    assert!(seen[0].contains("error="), "{seen:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1518,4 +1581,246 @@ async fn a_rearm_from_an_older_record_writes_nothing_over_an_unreadable_entry_or
     assert_eq!(shard.engine.tombstone_count(), 1);
     assert_eq!(queue.len(), 0);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What a state transfer reads off `shard`: the records it sends and how many
+/// entries it does not vouch for.
+async fn snapshot_noting(shard: &Shard<u32, String>) -> (Vec<WireRecord>, usize) {
+    let unread = Arc::new(AtomicUsize::new(0));
+    let records = ShardOps::snapshot_chunks_noting(shard, Arc::clone(&unread))
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
+    (records, unread.load(Ordering::Relaxed))
+}
+
+#[tokio::test]
+async fn a_snapshot_counts_a_spilled_key_it_cannot_read() {
+    let (shard, key, _value, dir) = replicated_with_one_spilled("snapshot-io-error").await;
+    let resident = key_bytes(&(3 - key));
+    let tier = Arc::clone(shard.engine.spill().expect("a tier"));
+    tier.fail_reads(true);
+
+    let (records, unread) = snapshot_noting(&shard).await;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].key, resident);
+    assert_eq!(unread, 1);
+    assert!(shard.contains_key(&key).await, "the entry is kept");
+
+    tier.fail_reads(false);
+    let (records, unread) = snapshot_noting(&shard).await;
+    assert_eq!(records.len(), 2);
+    assert_eq!(unread, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_snapshot_takes_a_second_look_before_it_counts_a_key() {
+    let (shard, _key, _value, dir) = replicated_with_one_spilled("snapshot-second-look").await;
+    shard.engine.spill().expect("a tier").fail_next_reads(1);
+
+    let (records, unread) = snapshot_noting(&shard).await;
+    assert_eq!(records.len(), 2);
+    assert_eq!(unread, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_snapshot_counts_a_held_key_whose_reads_report_rotated() {
+    let (shard, key, _value, dir) = replicated_with_one_spilled("snapshot-rotated").await;
+    shard.engine.spill().expect("a tier").rotate_reads(true);
+
+    let (records, unread) = snapshot_noting(&shard).await;
+    assert_eq!(records.len(), 1);
+    assert_eq!(unread, 1);
+    assert!(shard.contains_key(&key).await, "the entry is kept");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_snapshot_counts_a_damaged_record_once_then_completes() {
+    let (shard, key, value, dir) = replicated_with_one_spilled("snapshot-damaged").await;
+    corrupt_on_disk(&dir, &value);
+
+    let (records, unread) = snapshot_noting(&shard).await;
+    assert_eq!(records.len(), 1);
+    assert_eq!(unread, 1);
+    assert!(!shard.contains_key(&key).await, "the entry is dropped");
+
+    let (records, unread) = snapshot_noting(&shard).await;
+    assert_eq!(records.len(), 1);
+    assert_eq!(unread, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_snapshot_does_not_count_a_key_removed_while_its_read_waits() {
+    let (shard, key, _value, dir) = replicated_with_one_spilled("snapshot-removed").await;
+    let held = hold_spill_reads(&shard).await;
+    shard.engine.spill().expect("a tier").fail_reads(true);
+
+    let unread = Arc::new(AtomicUsize::new(0));
+    let mut stream = ShardOps::snapshot_chunks_noting(&shard, Arc::clone(&unread));
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(
+        stream.poll_next_unpin(&mut context).is_pending(),
+        "the snapshot has listed the key and waits for a read permit"
+    );
+    shard.invalidate_local(&key).await;
+    drop(held);
+
+    let records: Vec<WireRecord> = stream.collect::<Vec<_>>().await.concat();
+    assert_eq!(records.len(), 1, "the resident key alone");
+    assert_eq!(unread.load(Ordering::Relaxed), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The residency filter runs before the reads: a spilled entry of a part the
+/// shard does not serve is neither read nor counted.
+#[tokio::test]
+async fn a_snapshot_neither_reads_nor_counts_a_key_it_does_not_serve() {
+    let rig = distributed_with_one_spilled("snapshot-unserved").await;
+    // A one-owner view in which a peer, not this node, owns the spilled
+    // key's part.
+    let me = NodeId::from(1u64);
+    let elsewhere = (2..100u64)
+        .map(|peer| OwnershipView::compute(me, vec![me, NodeId::from(peer)], NonZeroU8::MIN))
+        .find(|view| !view.owns(rig.part()))
+        .expect("some peer outranks this node for the part");
+    rig.views
+        .send(Arc::new(elsewhere))
+        .expect("the tracker holds a receiver");
+    let tier = Arc::clone(rig.shard.engine.spill().expect("a tier"));
+    tier.fail_reads(true);
+    let before = tier.read_calls();
+
+    let (records, unread) = snapshot_noting(&rig.shard).await;
+    let unserved = key_bytes(&rig.key);
+    assert!(records.iter().all(|rec| rec.key != unserved));
+    assert_eq!(unread, 0);
+    assert_eq!(tier.read_calls(), before);
+    let _ = std::fs::remove_dir_all(&rig.dir);
+}
+
+/// One look's answer for the key `1`, or one read's for its pointer.
+#[derive(Debug, Clone, Copy)]
+enum Answer {
+    /// A live record.
+    Record,
+    /// A tombstone.
+    Tombstone,
+    /// Neither a record nor a pointer: a failed read, or a look at a key that
+    /// is gone.
+    Nothing,
+    /// A read that finds the record damaged.
+    Damaged,
+    /// A look that finds the key spilled.
+    Spilled,
+}
+
+/// [`read_for_snapshot`] over one spilled key, with each look and read
+/// answering the next of `looks` and `reads`: the values of the records it
+/// returns, its count, and how many looks and reads it took.
+async fn scripted_snapshot(reads: &[Answer], looks: &[Answer]) -> (Vec<bool>, usize, usize, usize) {
+    let record = |answer: Answer| match answer {
+        Answer::Record | Answer::Tombstone => Some(WireRecord {
+            key: key_bytes(&1u32),
+            value: matches!(answer, Answer::Record).then(|| Bytes::from_static(b"v")),
+            ver: Hlc {
+                wall_ms: 1,
+                logical: 0,
+                node: NodeId::from(1u64),
+            },
+            expires_at_ms: None,
+        }),
+        Answer::Nothing | Answer::Damaged | Answer::Spilled => None,
+    };
+    let looked = AtomicUsize::new(0);
+    let read = AtomicUsize::new(0);
+    let (records, counted) = read_for_snapshot(
+        vec![key_bytes(&1u32)],
+        Bytes::clone,
+        |keys| {
+            assert_eq!(keys, [key_bytes(&1u32)]);
+            let answer = looks[looked.fetch_add(1, Ordering::Relaxed)];
+            let spilled = matches!(answer, Answer::Spilled).then(|| keys[0].clone());
+            (
+                record(answer).into_iter().collect(),
+                spilled.into_iter().collect(),
+            )
+        },
+        |pointers| {
+            assert_eq!(pointers, [key_bytes(&1u32)]);
+            let answer = reads[read.fetch_add(1, Ordering::Relaxed)];
+            std::future::ready((
+                record(answer).into_iter().collect(),
+                usize::from(matches!(answer, Answer::Damaged)),
+            ))
+        },
+    )
+    .await;
+    (
+        records.iter().map(|rec| rec.value.is_some()).collect(),
+        counted,
+        looked.into_inner(),
+        read.into_inner(),
+    )
+}
+
+/// A scripted [`read_for_snapshot`] case: the reads' and the looks' answers,
+/// then whether each record sent holds a value, and the count.
+type SnapshotCase = (&'static [Answer], &'static [Answer], &'static [bool], usize);
+
+#[tokio::test]
+async fn read_for_snapshot_counts_only_what_is_still_held() {
+    use Answer::{Damaged, Nothing, Record, Spilled, Tombstone};
+
+    // Every scripted answer is taken, and no more.
+    let cases: [SnapshotCase; 10] = [
+        (&[Record], &[], &[true], 0),
+        (&[Nothing], &[Record], &[true], 0),
+        (&[Nothing], &[Tombstone], &[false], 0),
+        (&[Nothing], &[Nothing], &[], 0),
+        (&[Nothing, Record], &[Spilled], &[true], 0),
+        (&[Nothing, Nothing], &[Spilled, Spilled], &[], 1),
+        (&[Nothing, Nothing], &[Spilled, Nothing], &[], 0),
+        (&[Nothing, Nothing], &[Spilled, Record], &[true], 0),
+        (&[Damaged], &[Nothing], &[], 1),
+        (&[Nothing, Damaged], &[Spilled, Nothing], &[], 1),
+    ];
+    for (reads, looks, sent, counted) in cases {
+        assert_eq!(
+            scripted_snapshot(reads, looks).await,
+            (sent.to_vec(), counted, looks.len(), reads.len()),
+            "reads {reads:?}, looks {looks:?}"
+        );
+    }
+}
+
+#[test]
+fn keys_without_record_keeps_the_keys_no_record_names() {
+    let record = |key: &'static str, value: Option<&'static str>| WireRecord {
+        key: Bytes::from_static(key.as_bytes()),
+        value: value.map(|v| Bytes::from_static(v.as_bytes())),
+        ver: Hlc {
+            wall_ms: 1,
+            logical: 0,
+            node: NodeId::from(1u64),
+        },
+        expires_at_ms: None,
+    };
+    let cases: [(&[&str], Vec<WireRecord>, &[&str]); 5] = [
+        (&[], vec![record("a", Some("v"))], &[]),
+        (&["a", "b"], vec![], &["a", "b"]),
+        (&["a", "b", "c"], vec![record("b", Some("v"))], &["a", "c"]),
+        (&["a"], vec![record("a", None)], &[]),
+        (&["a"], vec![record("z", Some("v"))], &["a"]),
+    ];
+    for (keys, records, kept) in cases {
+        let mut missing: Vec<Bytes> = keys.iter().map(|&k| Bytes::from(k)).collect();
+        keys_without_record(&mut missing, &records);
+        assert_eq!(missing, kept, "{keys:?} against {records:?}");
+    }
 }

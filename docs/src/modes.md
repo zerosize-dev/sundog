@@ -65,8 +65,11 @@ read answers from local memory.
 
 A node that opens a `Replicated` cache pulls a full snapshot from a peer
 that already holds it before `open` returns, then runs one anti-entropy
-round against that peer to catch writes made during the pull. A background anti-entropy loop keeps the copies equal
-while the cache is open.
+round against that peer and each other live peer to catch writes made during
+the pull. A donor that cannot read one of its spilled entries does not report
+the transfer done, and the node asks another peer (see
+[guarantees](guarantees.md)). A background anti-entropy loop keeps the copies
+equal while the cache is open.
 
 A `Replicated` cache takes no `tti`, and takes a finite `max_capacity` only
 with a spill tier: evicting an entry on one node would only have

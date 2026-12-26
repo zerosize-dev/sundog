@@ -407,7 +407,8 @@ fn is_spilled<K, V>(live: &Live<K, V>) -> bool {
 /// A currently-spilled entry's pointer: key bytes, version, expiry, and
 /// the disk location, the bits an off-lock disk read and, where
 /// applicable, a `WireRecord` need. Reported to a spill-aware caller by
-/// [`Engine::snapshot_spilled`] and [`Engine::records_for_or_spilled`].
+/// [`Engine::snapshot_spilled`], [`Engine::snapshot_records_or_spilled`] and
+/// [`Engine::records_for_or_spilled`].
 #[cfg(feature = "spill")]
 pub(crate) type SpilledPointer = (Bytes, Hlc, Option<u64>, SpillLoc);
 

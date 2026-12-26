@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 use super::framing::{
     PeerFramed, key_versions_to_wire, recv_msg, send_batch_or_cancelled, send_or_cancelled,
 };
-use crate::net::{AeServeOutcome, FetchManyServe, MeshInner, RequestHandler};
+use crate::net::{AeServeOutcome, FetchManyServe, MeshInner, RequestHandler, SnapshotServe};
 use crate::node::NodeId;
 use crate::store::LoadServe;
 use crate::store::{BucketDigest, BucketEntries, BucketPart, BucketPartDigests, KeyVersion};
@@ -19,7 +19,9 @@ use crate::wire::{self, AE_ENTRY_MAX_WIRE_LEN, MAX_FRAME, Msg, WireRecord};
 
 /// Serves one state-transfer request. Returns `true` when this connection
 /// is done, `false` once the final `done: true` chunk
-/// sent cleanly and the connection remains reusable.
+/// sent cleanly and the connection remains reusable. The connection is done
+/// too when the responder holds the snapshot back, which ends the stream
+/// without its final chunk.
 pub(super) async fn serve_state_transfer(
     framed: &mut PeerFramed,
     cache: SmolStr,
@@ -38,7 +40,10 @@ pub(super) async fn serve_state_transfer(
             "state transfer requested before this node is warm by a peer that cannot be declined; serving"
         );
     }
-    let mut chunks = handler.snapshot_chunks(cache.clone());
+    let SnapshotServe {
+        mut chunks,
+        holds_back,
+    } = handler.snapshot_serve(cache.clone());
     loop {
         let next = tokio::select! {
             biased;
@@ -54,6 +59,12 @@ pub(super) async fn serve_state_transfer(
         if send_or_cancelled(framed, &msg, cancel).await {
             return true;
         }
+    }
+    // Every chunk is flushed, and the requester writes nothing after its
+    // request, so closing here delivers what was sent.
+    if holds_back() {
+        tracing::debug!(%cache, "state transfer left unfinished: the snapshot is held back");
+        return true;
     }
     send_or_cancelled(
         framed,

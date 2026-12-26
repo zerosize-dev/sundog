@@ -67,6 +67,10 @@ enum AeScopedFixture {
     Unavailable,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag scripts one independent donor behavior for a test"
+)]
 struct FixtureHandler {
     records: Vec<WireRecord>,
     digests: Vec<(u16, u64)>,
@@ -79,6 +83,9 @@ struct FixtureHandler {
     /// Declines every state-transfer request, the way a node still
     /// warming does.
     snapshot_unavailable: bool,
+    /// Holds every snapshot back, the way a donor does that cannot read a
+    /// key, and sends it one record to a chunk.
+    snapshot_held_back: bool,
     ownership_view_hash: Option<u64>,
     fetch_fixture: FetchFixture,
     load_fixture: LoadFixture,
@@ -102,6 +109,7 @@ impl Default for FixtureHandler {
             part_entries: Vec::new(),
             ae_part_min_bucket: ClusterConfig::default().ae_part_min_bucket,
             snapshot_unavailable: false,
+            snapshot_held_back: false,
             ownership_view_hash: None,
             fetch_fixture: FetchFixture::Unavailable,
             load_fixture: LoadFixture::Unavailable,
@@ -120,7 +128,20 @@ impl RequestHandler for FixtureHandler {
     }
 
     fn snapshot_chunks(&self, _cache: SmolStr) -> BoxStream<'static, Vec<WireRecord>> {
-        Box::pin(futures::stream::iter(vec![self.records.clone()]))
+        let chunks = if self.snapshot_held_back {
+            self.records.iter().map(|rec| vec![rec.clone()]).collect()
+        } else {
+            vec![self.records.clone()]
+        };
+        Box::pin(futures::stream::iter(chunks))
+    }
+
+    fn snapshot_serve(&self, cache: SmolStr) -> SnapshotServe {
+        let held = self.snapshot_held_back;
+        SnapshotServe {
+            chunks: self.snapshot_chunks(cache),
+            holds_back: Box::new(move || held),
+        }
     }
 
     fn digests(&self, _cache: SmolStr) -> BoxFuture<'_, Vec<BucketDigest>> {

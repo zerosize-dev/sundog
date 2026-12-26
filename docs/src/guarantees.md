@@ -486,14 +486,15 @@ An entry spilled to a node's disk that the node cannot read never answers a
 fetch or a re-arm. `fetch`, `fetch_many`, `expire`, `touch` and `persist` on
 that node ask the key's other owners, as for a cold part, and end in
 `CacheError::FetchUnavailable` when none of them can answer; the node
-declines a peer's fetch of it, and does not report its part done to a node
-that pulls it (below). `get` and `get_many` ask no other node and
-have no error to return, so such a key is a miss to them until this node
-holds a copy it can read. A damaged record is dropped by the read that finds
-it, and the node counts the key's part as cold until it pulls the part from a
-co-owner, which it attempts every anti-entropy interval: meanwhile, for a key
-of the part it does not hold, its `fetch`, `fetch_many`, `expire`, `touch`
-and `persist` ask the other owners and it declines a peer's miss. A warm-up that gives up on missed pulls
+declines a peer's fetch of it, and reports neither its part done to a node
+that pulls it nor a whole-cache transfer done to a node that joins (below).
+`get` and `get_many` ask no other node and have no error to return, so such a
+key is a miss to them until this node holds a copy it can read. A damaged
+record is dropped by the read that finds it, and the node counts the key's
+part as cold until it pulls the part from a co-owner, which it attempts every
+anti-entropy interval: meanwhile, for a key of the part it does not hold, its
+`fetch`, `fetch_many`, `expire`, `touch` and `persist` ask the other owners
+and it declines a peer's miss. A warm-up that gives up on missed pulls
 (below) does not serve such a part. A part with no other owner serves again
 within an anti-entropy interval, or, where the failure detector dropped a
 member that would co-own it, once that member has been gone for
@@ -521,6 +522,20 @@ there, and when every donor declines this way the node converges with each by
 anti-entropy and, once it has reached them all, serves the parts it asked for,
 except warm-reloaded ones that nothing has verified. Anti-entropy does not
 carry a key the donor cannot read.
+
+A node donating its whole `Replicated` cache to a joiner sends every record it
+can read, looking once more at a spilled entry the first read does not answer.
+It reports the transfer done only when it has read every spilled entry it
+still holds and found no record damaged. Otherwise it ends the transfer
+without its final chunk. The joiner keeps what arrived and takes the cache
+from another donor. Where no donor completes, the joiner stays cold: it is not
+ready and donates to nobody, while its anti-entropy rounds carry what its
+peers can read. It warms when a donor's transfer completes, or when the
+warm-up gives up on missed pulls (below), and then serves and donates what
+landed, without any key that did not arrive. Two donors that each cannot read
+a different key deliver both between them, and neither completes. A damaged
+record is dropped by the read that finds it, so a later transfer from that
+donor completes without it, unless the donor has it back by then.
 
 A change of owners never makes `fetch` or `fetch_many` return a miss for a
 key a live owner holds. It can make them return a stale value, an older one

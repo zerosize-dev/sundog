@@ -15,7 +15,7 @@ use super::*;
 use crate::store::part::PART_SPACE;
 
 /// One series of a recorder snapshot.
-type SeriesSnapshot = (
+pub(super) type SeriesSnapshot = (
     CompositeKey,
     Option<metrics::Unit>,
     Option<SharedString>,
@@ -962,7 +962,7 @@ async fn a_joiner_takes_a_part_from_another_owner_when_its_first_donor_drops_a_d
 }
 
 /// The counter `name` summed over the series of `seen` that carry `label`.
-fn counter_total(seen: &[SeriesSnapshot], name: &str, label: (&str, &str)) -> u64 {
+pub(super) fn counter_total(seen: &[SeriesSnapshot], name: &str, label: (&str, &str)) -> u64 {
     seen.iter()
         .filter(|(key, ..)| {
             key.key().name() == name && key.key().labels().any(|l| (l.key(), l.value()) == label)

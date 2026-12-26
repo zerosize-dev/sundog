@@ -3,6 +3,9 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::hash::Hash;
+use std::sync::atomic::AtomicUsize;
+#[cfg(feature = "spill")]
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
 use bytes::Bytes;
@@ -637,15 +640,14 @@ where
         spilled: Vec<engine::SpilledPointer>,
     ) -> Vec<WireRecord> {
         if !spilled.is_empty() {
-            records.extend(
-                read_spilled_batch(
-                    self.engine.as_ref(),
-                    self.spill_read.get(),
-                    &self.name,
-                    spilled,
-                )
-                .await,
-            );
+            let (read, _) = read_spilled_batch(
+                self.engine.as_ref(),
+                self.spill_read.get(),
+                &self.name,
+                spilled,
+            )
+            .await;
+            records.extend(read);
         }
         records
     }
@@ -660,36 +662,39 @@ where
 /// out like an absent key. A checksum mismatch or an undecodable value also
 /// drops the entry, as [`Shard::get`]'s read does, so the node stops
 /// advertising a key it cannot serve and a peer is not sent bytes it cannot
-/// use. Nothing here promotes.
-/// Returns `Vec::new()` with no read attempted if this shard never attached
-/// a tier.
+/// use. The I/O errors of a batch are logged in one warning, with their count
+/// and the first of them. Nothing here promotes.
+/// Also returns how many records the reads found damaged or undecodable.
+/// Returns no record and a count of `0`, with no read attempted, if this shard
+/// never attached a tier.
 #[cfg(feature = "spill")]
 pub(super) async fn read_spilled_batch<K, V>(
     engine: &engine::Engine<K, V>,
     spill_read: Option<&SpillRead>,
     cache_name: &str,
     spilled: Vec<engine::SpilledPointer>,
-) -> Vec<WireRecord>
+) -> (Vec<WireRecord>, usize)
 where
     K: Hash + Eq + Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
     V: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
 {
     let Some(spill_read) = spill_read else {
-        return Vec::new();
+        return (Vec::new(), 0);
     };
     let Some(tier) = engine.spill() else {
-        return Vec::new();
+        return (Vec::new(), 0);
     };
     let tier = Arc::clone(tier);
     let Ok(permit) = Arc::clone(&spill_read.semaphore).acquire_owned().await else {
-        return Vec::new();
+        return (Vec::new(), 0);
     };
     let reader = spill_read.clone();
-    let name = cache_name.to_string();
-    let (out, corrupt) = tokio::task::spawn_blocking(move || {
+    let (out, corrupt, failed) = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let mut out = Vec::with_capacity(spilled.len());
         let mut corrupt = Vec::new();
+        // How many reads hit an I/O error, and the first of those errors.
+        let mut failed = None;
         for (key_bytes, ver, expires_at_ms, loc) in spilled {
             let started = std::time::Instant::now();
             match tier.read_record(loc) {
@@ -716,24 +721,82 @@ where
                     corrupt.push((key_bytes, loc, Unreadable::Damaged));
                 }
                 Err(err) => {
-                    tracing::warn!(
-                        cache = %name,
-                        error = %err,
-                        "sundog spill: anti-entropy/snapshot read failed"
-                    );
+                    failed.get_or_insert((0_usize, err)).0 += 1;
                     reader.finish(&reader.reads_io_error, started);
                 }
             }
         }
-        (out, corrupt)
+        (out, corrupt, failed)
     })
     .await
     .unwrap_or_default();
+    // Logged here and not on the blocking thread, so it reaches the caller's
+    // subscriber.
+    if let Some((keys, err)) = failed {
+        tracing::warn!(
+            cache = %cache_name,
+            keys,
+            error = %err,
+            "sundog spill: anti-entropy/snapshot read failed"
+        );
+    }
+    let damaged = corrupt.len();
     for (key_bytes, loc, why) in corrupt {
         let hash = engine::hash_key_bytes(&key_bytes);
         engine.drop_unreadable_spilled(&key_bytes, hash, loc, why);
     }
-    out
+    (out, damaged)
+}
+
+/// Keeps in `keys` each key that no record in `records` names.
+#[cfg(feature = "spill")]
+pub(super) fn keys_without_record(keys: &mut Vec<Bytes>, records: &[WireRecord]) {
+    let got: HashSet<&Bytes> = records.iter().map(|rec| &rec.key).collect();
+    keys.retain(|key| !got.contains(key));
+}
+
+/// The records a snapshot sends for `spilled`, and how many entries it does not
+/// vouch for: records a read found damaged, plus entries still spilled after
+/// two reads. `key_of` names a pointer's key, `look` answers keys as resident
+/// records and spilled pointers, and `read` reads pointers, returning the
+/// records it got and how many it found damaged.
+///
+/// A key the first read does not answer is looked up again, since it can be
+/// resident, deleted or spilled at another place by then, and read again where
+/// it is spilled. A key still unanswered is looked up a third time without a
+/// read, and counted only if it is still spilled, so an entry evicted, removed
+/// or expired meanwhile is not counted.
+#[cfg(feature = "spill")]
+pub(super) async fn read_for_snapshot<P, F>(
+    spilled: Vec<P>,
+    key_of: impl Fn(&P) -> Bytes,
+    look: impl Fn(&[Bytes]) -> (Vec<WireRecord>, Vec<P>),
+    read: impl Fn(Vec<P>) -> F,
+) -> (Vec<WireRecord>, usize)
+where
+    F: Future<Output = (Vec<WireRecord>, usize)>,
+{
+    let mut missing: Vec<Bytes> = spilled.iter().map(&key_of).collect();
+    let (mut records, mut damaged) = read(spilled).await;
+    keys_without_record(&mut missing, &records);
+    if missing.is_empty() {
+        return (records, damaged);
+    }
+    let (resident, again) = look(&missing);
+    records.extend(resident);
+    missing = again.iter().map(&key_of).collect();
+    if !again.is_empty() {
+        let (answered, more_damaged) = read(again).await;
+        damaged += more_damaged;
+        keys_without_record(&mut missing, &answered);
+        records.extend(answered);
+    }
+    if missing.is_empty() {
+        return (records, damaged);
+    }
+    let (resident, held) = look(&missing);
+    records.extend(resident);
+    (records, damaged + held.len())
 }
 
 impl<K, V> ShardOps for Shard<K, V>
@@ -953,17 +1016,13 @@ where
                 if records.len() == wanted {
                     return (records, Vec::new());
                 }
-                let held = |records: &[WireRecord], unreadable: &mut Vec<Bytes>| {
-                    let got: HashSet<&Bytes> = records.iter().map(|rec| &rec.key).collect();
-                    unreadable.retain(|key| !got.contains(key));
-                };
-                held(&records, &mut unreadable);
+                keys_without_record(&mut unreadable, &records);
                 if !unreadable.is_empty() {
                     let (resident, spilled) = self
                         .engine
                         .records_for_or_spilled(&unreadable, self.now_ms());
                     let again = self.with_spilled_reads(resident, spilled).await;
-                    held(&again, &mut unreadable);
+                    keys_without_record(&mut unreadable, &again);
                     records.extend(again);
                 }
                 (records, unreadable)
@@ -975,10 +1034,21 @@ where
         }
     }
 
-    /// [`ShardOps::records_for`]'s note applies here too: a spilled entry is
-    /// read off-lock and folded in, never promoted. A record larger than one
-    /// frame is left out of the snapshot ([`ShardOps::skip_unframeable`]).
+    /// [`ShardOps::snapshot_chunks_noting`] with nothing asking for the count.
     fn snapshot_chunks(&self) -> BoxStream<'static, Vec<WireRecord>> {
+        self.snapshot_chunks_noting(Arc::default())
+    }
+
+    /// [`ShardOps::records_for`]'s note applies here too: a spilled entry is
+    /// read off-lock and folded in, never promoted. One the first read does not
+    /// answer is read once more, as `read_for_snapshot` has it. A record
+    /// larger than one frame is left out of the snapshot
+    /// ([`ShardOps::skip_unframeable`]). Without the `spill` feature `unread`
+    /// stays untouched.
+    fn snapshot_chunks_noting(
+        &self,
+        unread: Arc<AtomicUsize>,
+    ) -> BoxStream<'static, Vec<WireRecord>> {
         let engine = Arc::clone(&self.engine);
         let skips = self.sync_skips.clone();
         let now = self.now_ms();
@@ -987,16 +1057,40 @@ where
         let spill_read = self.spill_read.get().cloned();
         #[cfg(feature = "spill")]
         let name = self.name.to_string();
+        #[cfg(not(feature = "spill"))]
+        drop(unread);
         let fut = async move {
+            #[cfg(not(feature = "spill"))]
             let records = engine.snapshot_records(now);
             #[cfg(feature = "spill")]
             let records = {
-                let spilled = engine.snapshot_spilled(now);
-                let mut records = records;
+                let (mut records, mut spilled) = engine.snapshot_records_or_spilled(now);
+                // A key this shard does not serve is neither read nor counted.
+                if let Some(residency) = &residency {
+                    spilled.retain(|pointer| {
+                        Self::is_resident_part(residency, PartId::of_key(pointer.0.as_ref()))
+                    });
+                }
+                let mut gap = 0;
                 if !spilled.is_empty() {
-                    records.extend(
-                        read_spilled_batch(engine.as_ref(), spill_read.as_ref(), &name, spilled)
-                            .await,
+                    let engine = engine.as_ref();
+                    let (spill_read, name) = (spill_read.as_ref(), name.as_str());
+                    let (read, unanswered) = read_for_snapshot(
+                        spilled,
+                        |pointer: &engine::SpilledPointer| pointer.0.clone(),
+                        |keys| engine.records_for_or_spilled(keys, now),
+                        move |pointers| read_spilled_batch(engine, spill_read, name, pointers),
+                    )
+                    .await;
+                    records.extend(read);
+                    gap = unanswered;
+                }
+                unread.store(gap, Ordering::Relaxed);
+                if gap > 0 {
+                    tracing::warn!(
+                        cache = %name,
+                        keys = gap,
+                        "spilled keys unreadable; the snapshot is not reported done"
                     );
                 }
                 records

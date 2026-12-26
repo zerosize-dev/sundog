@@ -28,6 +28,23 @@ async fn snapshot_chunks_covers_all_live_entries() {
 }
 
 #[tokio::test]
+async fn snapshot_chunks_noting_counts_nothing_for_a_shard_held_in_memory() {
+    let s = shard::<u32, String>(1);
+    for i in 0..5u32 {
+        s.insert(i, i.to_string()).await.expect("insert");
+    }
+    let unread = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let noted: Vec<Vec<WireRecord>> =
+        ShardOps::snapshot_chunks_noting(&s, std::sync::Arc::clone(&unread))
+            .collect()
+            .await;
+    let plain: Vec<Vec<WireRecord>> = ShardOps::snapshot_chunks(&s).collect().await;
+    assert_eq!(noted, plain);
+    assert_eq!(noted.iter().map(Vec::len).sum::<usize>(), 5);
+    assert_eq!(unread.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
 async fn snapshot_chunks_splits_by_byte_size_not_just_record_count() {
     let s = shard::<u32, Vec<u8>>(1);
     let value_size = 100_000;
