@@ -1539,6 +1539,14 @@ where
     /// when this returns. Closing the spill tier lets its flusher thread
     /// drain its queue and exit on its own.
     ///
+    /// A `Mode::Distributed` close also hands the forwards held for clock
+    /// skew to the other owners of their parts. It can wait, for up to the
+    /// shorter of [`ClusterConfig::fan_out_stall_timeout`] and 10 s, for an
+    /// owner missing from the peer table. A held forward it can hand to no
+    /// owner counts in `sundog_fan_out_lost_writes_total{cache}`, an upper
+    /// bound on the loss since an owner that received the same forward from
+    /// the writer holds its own copy.
+    ///
     /// Closing is idempotent: a close from another clone, or from
     /// [`Cluster::shutdown`], waits for the first close to finish and then
     /// does nothing, and a close that comes after the name was reopened

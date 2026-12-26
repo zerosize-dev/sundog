@@ -198,10 +198,15 @@ where
 
     /// Hands every held record to the fan-out as a forward and closes the
     /// hold, for a cache that is closing: the other owners of each record's
-    /// part take it over, applying it or holding it in turn. A node that is
-    /// the only owner of a part has nobody to hand to, and its held records
-    /// are lost, as they are in a crash. Run before the fan-out queue is
-    /// sealed, so the final drain sends them.
+    /// part take it over, applying it or holding it in turn. The fan-out waits
+    /// for an owner missing from the peer table, for the shorter of
+    /// `fan_out_stall_timeout` and 10 s from here. A record no owner's outbox
+    /// takes, one of a part this node solely owns among them, counts in
+    /// `sundog_fan_out_lost_writes_total{cache}`: an upper bound on the loss,
+    /// since an owner that received the same forward from the writer holds its
+    /// own copy. A sole owner has nobody to hand to, and its held records are
+    /// lost, as they are in a crash. Run before the fan-out queue is sealed,
+    /// so the final drain sends them.
     pub(crate) fn hand_off_skew_hold(&self) {
         let mut hold = self
             .skew_hold
@@ -215,9 +220,10 @@ where
             return;
         }
         tracing::debug!(cache = %self.name, handed = handed.len(), "handing held forwards to the fan-out on close");
+        let at = tokio::time::Instant::now();
         let _ = self
             .fan_out
-            .extend(handed.into_iter().map(FanOutItem::Forward));
+            .extend(handed.into_iter().map(|rec| FanOutItem::HandOff(rec, at)));
     }
 
     /// Stops accepting writes: applies every [`Shard::merge`] fold still

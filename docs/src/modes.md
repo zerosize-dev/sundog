@@ -102,7 +102,11 @@ changed still reaches every current owner. A forwarded write is held by no
 replica until an owner applies it, so anti-entropy cannot repair it. One whose
 owners all stay live but take nothing for `fan_out_stall_timeout`, 10 seconds
 by default, is dropped and counted in `sundog_fan_out_lost_writes_total{cache}`
-(see [guarantees](guarantees.md#per-mode)). A
+(see [guarantees](guarantees.md#per-mode)). The same counter takes each
+forward a closing node holds for clock skew and can hand to no owner: one
+missing from its peer table past the hand-off's wait, stalled, or absent from
+its view. That count is an upper bound on the loss, since an owner that
+received the forward from the writer holds its own copy. A
 forwarded delete counts its retention from its stamp at the owner, so one that
 waits in the send queue for more than `tombstone_ttl` is ignored there (see
 [guarantees](guarantees.md#deletes)). An owner

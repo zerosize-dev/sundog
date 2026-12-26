@@ -13,6 +13,8 @@
 //! node with no live peer, or of a part this node solely owns, is left
 //! unread, so it costs no disk read when its value is spilled.
 
+mod owner_send;
+
 use std::hash::Hash;
 use std::sync::Arc;
 
@@ -23,6 +25,9 @@ use serde::de::DeserializeOwned;
 use smol_str::SmolStr;
 use tokio_util::sync::CancellationToken;
 
+use self::owner_send::{
+    FrameKind, OwnerFrame, frames_by_owner, hand_off_wait, lost_writes, send_to_owner,
+};
 use super::turns::in_turns;
 use super::{Cluster, group_in_order};
 use crate::hlc::Hlc;
@@ -228,71 +233,101 @@ pub(super) fn encode_frames_for(mesh: &Mesh, peers: &[NodeId], msgs: Vec<Msg>) -
     frames
 }
 
-/// One frame of a `Mode::Distributed` batch and the owners it goes to.
-#[derive(Debug, Clone)]
-struct OwnerFrame {
-    frame: OutFrame,
-    /// The owners it goes to, this node excluded.
-    targets: Vec<NodeId>,
-    /// A departed write's invalidation, lost when any target misses it: a
-    /// target that keeps the older value hands it back through
-    /// anti-entropy. Otherwise a batch of records, lost when no target takes
-    /// it and this node does not store them.
-    invalidation: bool,
+/// What one `Mode::Distributed` batch sends to owners.
+#[derive(Default)]
+struct Outgoing {
+    /// The records of writes and forwards.
+    records: Vec<WireRecord>,
+    /// The invalidations of departed writes.
+    departed: Vec<DepartedSend>,
+    /// The forwards the skew hold of a closing node handed off.
+    hand_off: Option<HandOff>,
 }
 
-/// Groups `records` by the exact target-peer set each replicates to: its
-/// part's live owners under `view`, self excluded, as `ForwardBatch` frames
-/// stamped with `view`'s hash, and follows them with an invalidation per
-/// `departed` write for that write's other owners. Each owner then gets one
-/// send of its frames in that order ([`frames_by_owner`],
-/// [`Mesh::send_frames_within`]), every owner at once under `budget`: a
-/// send waits for outbox space rather than dropping on overflow, since a
-/// forwarded write's only copy is the frame, and ends once the owner's
-/// outbox takes nothing for the budget's idle time. Its frames left then
-/// are dropped and the owner marked dirty, which anti-entropy repairs for a
-/// record this node stores; a forwarded write no owner took, and a departed
-/// write's invalidation an owner missed, are lost, counted in
-/// `sundog_fan_out_lost_writes_total{cache}` ([`lost_writes`]). The single
-/// function both an owner's normal fan-out and a non-owner's forwarded
-/// writes route through: "group by owner set instead of broadcast" has one
-/// implementation, not two.
+/// Held forwards of a closing node and how long an owner of theirs that is
+/// missing from the peer table is waited for ([`send_to_owner`]).
+struct HandOff {
+    records: Vec<WireRecord>,
+    wait_until: tokio::time::Instant,
+}
+
+/// Groups `outgoing`'s records by the exact target-peer set each replicates
+/// to, its part's live owners under `view`, self excluded, as `ForwardBatch`
+/// frames stamped with `view`'s hash: first the records, then the handed
+/// forwards in frames of their own, then an invalidation per departed write
+/// for that write's other owners. Each owner then gets one send of its frames
+/// in that order ([`frames_by_owner`], [`send_to_owner`]), every owner at once
+/// under `budget`: a send waits for outbox space rather than dropping on
+/// overflow, since a forwarded write's only copy is the frame, and ends once
+/// the owner's outbox takes nothing for the budget's idle time. Its frames
+/// left then are dropped and the owner marked dirty, which anti-entropy
+/// repairs for a record this node stores; a forwarded write no owner took,
+/// and a departed write's invalidation an owner missed, are lost, counted in
+/// `sundog_fan_out_lost_writes_total{cache}` ([`lost_writes`]). That counter
+/// includes each handed forward no owner took, one whose part has no other
+/// owner under `view` among them, an upper bound on the loss since an owner
+/// that received the same forward from the writer holds its own copy. An owner
+/// of handed forwards that is missing from the peer table is waited for until
+/// [`HandOff::wait_until`], and every other frame for that owner waits with
+/// them. The single function both an owner's normal fan-out and a non-owner's
+/// forwarded writes route through: "group by owner set instead of broadcast"
+/// has one implementation, not two.
 async fn fan_out_to_owners(
     mesh: &Mesh,
     cache_name: &SmolStr,
     view: &OwnershipView,
     self_node: NodeId,
-    records: Vec<WireRecord>,
-    departed: Vec<DepartedSend>,
+    outgoing: Outgoing,
     budget: SendBudget,
 ) {
+    let Outgoing {
+        records,
+        departed,
+        hand_off,
+    } = outgoing;
     let mut frames: Vec<OwnerFrame> = Vec::new();
-    for OwnerGroup { owners, records } in group_by_owner_set(view, self_node, records) {
-        if owners.is_empty() {
-            continue;
-        }
-        let msgs = batch_forward(cache_name, view.view_hash(), 0, records);
-        for frame in encode_frames_for(mesh, &owners, msgs) {
+    let mut push = |targets: &[NodeId], msgs: Vec<Msg>, kind: FrameKind| {
+        for frame in encode_frames_for(mesh, targets, msgs) {
             frames.push(OwnerFrame {
                 frame,
-                targets: owners.clone(),
-                invalidation: false,
+                targets: targets.to_vec(),
+                kind,
             });
+        }
+    };
+    let forwards = |records| batch_forward(cache_name, view.view_hash(), 0, records);
+    for OwnerGroup { owners, records } in group_by_owner_set(view, self_node, records) {
+        if !owners.is_empty() {
+            push(&owners, forwards(records), FrameKind::Records);
+        }
+    }
+    let mut wait_until = None;
+    if let Some(hand_off) = hand_off {
+        wait_until = Some(hand_off.wait_until);
+        // A group with no owner stays, as a frame nobody takes, so it counts.
+        for OwnerGroup { owners, records } in group_by_owner_set(view, self_node, hand_off.records)
+        {
+            push(&owners, forwards(records), FrameKind::HandOff);
         }
     }
     for DepartedSend { targets, records } in departed {
-        for frame in encode_frames_for(mesh, &targets, invalidations(cache_name, records)) {
-            frames.push(OwnerFrame {
-                frame,
-                targets: targets.clone(),
-                invalidation: true,
-            });
-        }
+        push(
+            &targets,
+            invalidations(cache_name, records),
+            FrameKind::Invalidation,
+        );
     }
     let by_owner = frames_by_owner(&frames);
     let placed = join_all(by_owner.iter().map(|(peer, ids)| {
         let owner_frames = ids.iter().map(|&i| frames[i].frame.clone()).collect();
-        mesh.send_frames_within(*peer, owner_frames, budget)
+        let waits = ids.iter().any(|&i| frames[i].kind == FrameKind::HandOff);
+        send_to_owner(
+            mesh,
+            *peer,
+            owner_frames,
+            budget,
+            wait_until.filter(|_| waits),
+        )
     }))
     .await;
     let mut delivered = vec![0usize; frames.len()];
@@ -310,47 +345,10 @@ async fn fan_out_to_owners(
         tracing::warn!(
             cache = %cache_name,
             lost,
-            "writes whose only record was a fan-out frame missed an owner; they are lost"
+            "fan-out frames missed their owners; the writes only they carried from this node are \
+             counted as lost"
         );
     }
-}
-
-/// Each owner `frames` targets, with the indices of its frames in order.
-/// Pure; unit tested directly.
-fn frames_by_owner(frames: &[OwnerFrame]) -> Vec<(NodeId, Vec<usize>)> {
-    let mut by_owner: std::collections::BTreeMap<NodeId, Vec<usize>> =
-        std::collections::BTreeMap::new();
-    for (i, frame) in frames.iter().enumerate() {
-        for &owner in &frame.targets {
-            by_owner.entry(owner).or_default().push(i);
-        }
-    }
-    by_owner.into_iter().collect()
-}
-
-/// How many writes `frames` lost, given how many of its targets took each
-/// frame (`delivered`): the records of a record frame no target took that
-/// this node does not store (`!stored`), whose only copy was the frame,
-/// and the write of an invalidation frame some target missed. A record this
-/// node stores is not lost: the owners it missed are marked dirty and
-/// anti-entropy carries it. Pure; unit tested directly.
-fn lost_writes(
-    frames: &[OwnerFrame],
-    delivered: &[usize],
-    stored: impl Fn(&WireRecord) -> bool,
-) -> u64 {
-    frames
-        .iter()
-        .zip(delivered)
-        .map(|(frame, &took)| match &frame.frame.msg {
-            Msg::Invalidate { .. } if frame.invalidation && took < frame.targets.len() => 1,
-            Msg::ForwardBatch { recs, .. } if !frame.invalidation && took == 0 => {
-                recs.iter().filter(|rec| !stored(rec)).count()
-            }
-            _ => 0,
-        })
-        .map(|n| u64::try_from(n).unwrap_or(u64::MAX))
-        .sum()
 }
 
 /// The peers that hear of one set of departed writes.
@@ -554,14 +552,22 @@ pub(crate) async fn fan_out_batch<K, V>(
     // as-is, with nothing to re-fetch.
     let mut applied: Vec<(K, Hlc)> = Vec::new();
     let mut forwarded: Vec<WireRecord> = Vec::new();
+    // The forwards a closing node's skew hold handed off, and when the first
+    // of them was.
+    let mut handed: Vec<WireRecord> = Vec::new();
+    let mut handed_at: Option<tokio::time::Instant> = None;
     for item in notified {
         match item {
             FanOutItem::Applied(key, ver) => applied.push((key, ver)),
             FanOutItem::Forward(rec) => forwarded.push(rec),
+            FanOutItem::HandOff(rec, at) => {
+                handed.push(rec);
+                handed_at = Some(handed_at.map_or(at, |first| first.min(at)));
+            }
         }
     }
     let mut unheard = newest_per_key(applied);
-    if unheard.is_empty() && forwarded.is_empty() {
+    if unheard.is_empty() && forwarded.is_empty() && handed.is_empty() {
         return;
     }
 
@@ -587,7 +593,7 @@ pub(crate) async fn fan_out_batch<K, V>(
     // not applied.
     let read_back = records.len();
     records.extend(forwarded);
-    if records.is_empty() && departed.is_empty() {
+    if records.is_empty() && departed.is_empty() && handed.is_empty() {
         return;
     }
 
@@ -604,6 +610,7 @@ pub(crate) async fn fan_out_batch<K, V>(
             // node kept.
             let mine: Vec<WireRecord> = records[read_back..]
                 .iter()
+                .chain(&handed)
                 .filter(|rec| view.owns(PartId::of_key(rec.key.as_ref())))
                 .cloned()
                 .collect();
@@ -618,14 +625,22 @@ pub(crate) async fn fan_out_batch<K, V>(
                 shard.merges(),
                 departed,
             );
+            let stall_timeout = cluster.config().fan_out_stall_timeout;
+            let outgoing = Outgoing {
+                records,
+                departed: plan,
+                hand_off: handed_at.map(|at| HandOff {
+                    records: handed,
+                    wait_until: at + hand_off_wait(stall_timeout),
+                }),
+            };
             fan_out_to_owners(
                 cluster.mesh(),
                 cache_name,
                 &view,
                 cluster.node_id(),
-                records,
-                plan,
-                SendBudget::Idle(cluster.config().fan_out_stall_timeout),
+                outgoing,
+                SendBudget::Idle(stall_timeout),
             )
             .await;
         }
@@ -1187,7 +1202,9 @@ mod tests {
                 .into_iter()
                 .map(|item| match item {
                     FanOutItem::Applied(key, ver) => (key, ver),
-                    FanOutItem::Forward(_) => unreachable!("a local write queues as applied"),
+                    FanOutItem::Forward(_) | FanOutItem::HandOff(..) => {
+                        unreachable!("a local write queues as applied")
+                    }
                 })
                 .collect(),
         )
@@ -1502,8 +1519,10 @@ mod tests {
                 &SmolStr::new("c"),
                 &view,
                 self_node,
-                vec![too_large_value(1)],
-                Vec::new(),
+                Outgoing {
+                    records: vec![too_large_value(1)],
+                    ..Outgoing::default()
+                },
                 SendBudget::Idle(Duration::from_secs(10)),
             )
             .await;
@@ -1579,8 +1598,10 @@ mod tests {
                         &SmolStr::new("c"),
                         &view,
                         self_node,
-                        Vec::new(),
-                        plan,
+                        Outgoing {
+                            departed: plan,
+                            ..Outgoing::default()
+                        },
                         SendBudget::Idle(Duration::from_secs(10)),
                     )
                     .await;
@@ -1591,79 +1612,6 @@ mod tests {
                 assert_peer_marked_and_counted(&mesh, &snapshotter, PEER, 1);
             }
         }
-    }
-
-    /// An [`OwnerFrame`] for `msg`, sent to `targets`.
-    fn owner_frame(msg: Msg, targets: &[u64], invalidation: bool) -> OwnerFrame {
-        OwnerFrame {
-            frame: OutFrame::new(msg).expect("encodes"),
-            targets: targets.iter().copied().map(NodeId::from).collect(),
-            invalidation,
-        }
-    }
-
-    /// A one-record `ForwardBatch` for `key`.
-    fn forward_of(key: u32) -> Msg {
-        batch_forward(&SmolStr::new("c"), 7, 0, vec![wire_record_for_u32(key)]).remove(0)
-    }
-
-    /// An invalidation of `key`.
-    fn invalidation_of(key: u32) -> Msg {
-        invalidations(&SmolStr::new("c"), vec![wire_record_for_u32(key)]).remove(0)
-    }
-
-    #[test]
-    fn frames_by_owner_lists_each_owner_s_frames_in_batch_order() {
-        let frames = [
-            owner_frame(forward_of(1), &[2, 3], false),
-            owner_frame(forward_of(2), &[3], false),
-            owner_frame(invalidation_of(3), &[2], true),
-            owner_frame(invalidation_of(4), &[3, 4], true),
-        ];
-        assert_eq!(
-            frames_by_owner(&frames),
-            vec![
-                (NodeId::from(2), vec![0, 2]),
-                (NodeId::from(3), vec![0, 1, 3]),
-                (NodeId::from(4), vec![3]),
-            ],
-            "an owner's records come before its invalidations, in the order they were built"
-        );
-        assert_eq!(frames_by_owner(&[]), Vec::new());
-    }
-
-    #[test]
-    fn lost_writes_counts_unstored_records_no_owner_took_and_invalidations_an_owner_missed() {
-        let stored_even = |rec: &WireRecord| {
-            let key: u32 = postcard::from_bytes(&rec.key).expect("a u32 key");
-            key.is_multiple_of(2)
-        };
-        let frames = [
-            owner_frame(forward_of(1), &[2, 3], false),
-            owner_frame(forward_of(2), &[2, 3], false),
-            owner_frame(invalidation_of(3), &[2, 3], true),
-        ];
-        // (how many targets took each frame, writes lost)
-        let table: [([usize; 3], u64); 6] = [
-            ([2, 2, 2], 0),
-            ([1, 1, 2], 0),
-            ([0, 2, 2], 1),
-            ([0, 0, 2], 1),
-            ([2, 2, 1], 1),
-            ([0, 0, 0], 2),
-        ];
-        for (delivered, lost) in table {
-            assert_eq!(
-                lost_writes(&frames, &delivered, stored_even),
-                lost,
-                "delivered {delivered:?}"
-            );
-        }
-        assert_eq!(
-            lost_writes(&frames[..2], &[0, 0], |_| false),
-            2,
-            "a non-owner stores none of what it forwards"
-        );
     }
 
     /// Owners that stay live in the peer table but take no frame, under
@@ -1809,8 +1757,10 @@ mod tests {
                         &cache,
                         &view,
                         NodeId::from(SELF),
-                        vec![lost, stored, also_stored, reached],
-                        Vec::new(),
+                        Outgoing {
+                            records: vec![lost, stored, also_stored, reached],
+                            ..Outgoing::default()
+                        },
                         SendBudget::Idle(stall_timeout),
                     ),
                 ),
@@ -1890,8 +1840,11 @@ mod tests {
                     &SmolStr::new("c"),
                     &view,
                     NodeId::from(SELF),
-                    vec![stored, shared.clone()],
-                    departed,
+                    Outgoing {
+                        records: vec![stored, shared.clone()],
+                        departed,
+                        ..Outgoing::default()
+                    },
                     SendBudget::Idle(stall_timeout),
                 ),
             )

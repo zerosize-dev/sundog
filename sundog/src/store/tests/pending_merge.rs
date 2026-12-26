@@ -415,7 +415,7 @@ fn forwarded(items: Vec<FanOutItem<u32>>) -> Vec<WireRecord> {
     items
         .into_iter()
         .map(|item| match item {
-            FanOutItem::Forward(rec) => rec,
+            FanOutItem::Forward(rec) | FanOutItem::HandOff(rec, _) => rec,
             FanOutItem::Applied(key, _) => panic!("a non-owner queues only forwards: {key}"),
         })
         .collect()
@@ -485,7 +485,9 @@ async fn an_owner_clear_discards_a_pending_fold_and_tombstones_the_key() {
     let forwarded_keys: Vec<_> = queued
         .iter()
         .filter_map(|item| match item {
-            FanOutItem::Forward(rec) => Some((rec.key.clone(), rec.is_tombstone())),
+            FanOutItem::Forward(rec) | FanOutItem::HandOff(rec, _) => {
+                Some((rec.key.clone(), rec.is_tombstone()))
+            }
             FanOutItem::Applied(..) => None,
         })
         .collect();
@@ -725,7 +727,7 @@ async fn sealing_for_close_forwards_a_non_owners_pending_fold_into_the_backlog()
     for item in queued {
         match item {
             FanOutItem::Applied(key, _) => assert_eq!(key, owned),
-            FanOutItem::Forward(rec) => {
+            FanOutItem::Forward(rec) | FanOutItem::HandOff(rec, _) => {
                 assert_eq!(rec.key, key_bytes(&unowned));
                 assert_eq!(
                     rec.value.as_deref(),

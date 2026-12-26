@@ -59,7 +59,7 @@ fn forwarded_lists(items: Vec<FanOutItem<u32>>) -> Vec<Vec<u64>> {
     items
         .into_iter()
         .map(|item| match item {
-            FanOutItem::Forward(rec) => {
+            FanOutItem::Forward(rec) | FanOutItem::HandOff(rec, _) => {
                 postcard::from_bytes(rec.value.as_deref().expect("a forwarded value"))
                     .expect("a list")
             }

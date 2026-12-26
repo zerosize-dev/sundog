@@ -57,9 +57,17 @@ counted with reason `horizon`. Both count in
 and no spill snapshot or checkpoint carries it. `Cache::close` and
 `Cluster::shutdown` hand the held records to the other owners of their parts,
 which hold them in turn; the hand-off is a forward like any other, queued to
-each owner's outbox and not acknowledged. A crash, a kill, an out-of-memory
-stop or a process that ends without either call loses the hold, as does a
-close of the only live owner of a part, which has nobody to hand to. A
+each owner's outbox and not acknowledged. For an owner missing from the peer
+table, as when the failure detector marks it down for a moment, the close
+waits for it to return, for at most the shorter of `fan_out_stall_timeout` and
+10 seconds from the hand-off. A held record no owner's outbox takes counts in
+`sundog_fan_out_lost_writes_total{cache}`, including one whose part has no
+other owner in the closing node's view. The count is an upper bound on the
+loss: an owner that received the same forward from the writer holds its own
+copy. A crash, a kill, an out-of-memory
+stop or a process that ends without either call loses the hold, uncounted. A
+close of the only live owner of a part, which has nobody to hand to, loses it
+too, and counts it. A
 dropped `Cache` handle leaves the cache open in its cluster, and the cluster's
 shutdown hands the hold off. The writer kept no copy of these forwards and
 nothing acknowledges them, so a held write is lost only when every live owner
@@ -435,13 +443,16 @@ fan-out batch until its outbox has taken nothing for `fan_out_stall_timeout`,
 it keeps taking frames. Its writer takes the outbox at most 1 MiB at a time,
 so an owner reading less than 1 MiB per `fan_out_stall_timeout` counts as
 stalled. Past the timeout, sundog drops the frames left for that owner and
-marks it for anti-entropy, which carries it every write this node stores. Two
-kinds of write have no copy but the frame and are lost instead: a forwarded
-write that no owner took, and a write whose entry left this node before it
-fanned out, by a sweep, a release or an unreadable spill, whose invalidation
-an owner missed. That owner keeps the value the write replaced, and
-anti-entropy brings it back to the other owners.
-`sundog_fan_out_lost_writes_total{cache}` counts both. Set
+marks it for anti-entropy, which carries it every write this node stores. Three
+kinds of write have no copy on this node but the frame, and are counted as
+lost instead: a forwarded write that no owner took; a held forward that a
+closing node hands off and no owner takes; and a write whose entry left this
+node before it fanned out, by a sweep, a release or an unreadable spill, whose
+invalidation an owner missed. In the last case that owner keeps the value the
+write replaced, and anti-entropy brings it back to the other owners.
+`sundog_fan_out_lost_writes_total{cache}` counts all three. For a held forward
+it is an upper bound on the loss, since an owner that received the same
+forward from the writer holds its own copy. Set
 `fan_out_stall_timeout` to `Duration::MAX` to wait instead for as long as the
 owner stays live, with the fan-out backlog growing meanwhile.
 

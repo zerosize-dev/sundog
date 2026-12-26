@@ -167,7 +167,7 @@ fn applied_writes<K: std::fmt::Debug>(items: Vec<FanOutItem<K>>) -> Vec<(K, Hlc)
         .into_iter()
         .map(|item| match item {
             FanOutItem::Applied(key, ver) => (key, ver),
-            FanOutItem::Forward(rec) => {
+            FanOutItem::Forward(rec) | FanOutItem::HandOff(rec, _) => {
                 panic!("expected only FanOutItem::Applied, found a forwarded record: {rec:?}")
             }
         })

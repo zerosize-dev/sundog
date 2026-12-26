@@ -1,5 +1,6 @@
 //! The gauges of a closed cache and of a shut-down cluster read 0.
 
+use crate::pins::SKEW_HOLD_PIN_CAPACITY;
 use crate::support::{scrape_metrics, scraped_metric_value, scraped_unlabelled_value};
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -233,7 +234,9 @@ async fn closed_spill_gauge_pins(cluster: &Cluster, metrics_addr: SocketAddr) {
 }
 
 /// Closes the cache holding the skew hold's records and pins the hold's
-/// gauges at 0.
+/// gauges at 0. Its node owns every part alone, so the hand-off has no owner
+/// to reach and each held record counts in
+/// `sundog_fan_out_lost_writes_total`.
 pub(crate) async fn closed_skew_hold_gauge_pins(
     cache: Cache<u32, String>,
     metrics_addr: SocketAddr,
@@ -247,4 +250,13 @@ pub(crate) async fn closed_skew_hold_gauge_pins(
             "{metric} reads 0 once the cache is closed; body:\n{body}"
         );
     }
+    assert_eq!(
+        scraped_metric_value(
+            &body,
+            "sundog_fan_out_lost_writes_total",
+            &[("cache", "skew-hold-pin")]
+        ),
+        Some(f64::from(SKEW_HOLD_PIN_CAPACITY)),
+        "every held record a sole owner closes over counts; body:\n{body}"
+    );
 }

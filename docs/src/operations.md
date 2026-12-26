@@ -95,7 +95,7 @@ are per node; see [Two nodes share a node id](#two-nodes-share-a-node-id).
 | `sundog_fetch_total{cache, outcome}` | keys read by `fetch` and `fetch_many`, by outcome: `local`, `remote`, `miss` or `error`. A `fetch_many` counts each distinct key, not the call |
 | `sundog_fetch_duration_seconds{cache, outcome}` | histogram of every `fetch` that asked an owner, under its outcome: `remote`, `miss`, `error`, or `local` after a view change. A `fetch_many` records one sample for each key it queues for an owner, the time from the start of the call to the moment the key ended: an owner's reply, or this node's own read or decision |
 | `sundog_forwarded_writes_total{cache}` | writes sent on to a part's owners, or passed on because they arrived under another node's view |
-| `sundog_fan_out_lost_writes_total{cache}` | writes whose only copy was a fan-out frame that missed: a forwarded write no owner's outbox took, and a departed write's invalidation an owner missed, because the owners stalled past `fan_out_stall_timeout` or left the mesh |
+| `sundog_fan_out_lost_writes_total{cache}` | writes whose only copy was a fan-out frame that missed: a forwarded write no owner's outbox took, and a departed write's invalidation an owner missed, because the owners stalled past `fan_out_stall_timeout` or left the mesh; and a held forward a closing node handed off that no owner's outbox took (owners missing from the peer table past the hand-off wait, stalled, or none in the view), an upper bound on the loss since an owner that received the same forward holds its own copy |
 | `sundog_stale_view_total{cache}` | anti-entropy rounds a peer declined over a different ownership view, or because it holds no open cache of that name |
 | `sundog_unowned_inbound_dropped_total{cache}` | inbound records dropped for a part this node does not own |
 
@@ -249,7 +249,13 @@ first one that places whole marks it for anti-entropy again. A write this node o
 owner through anti-entropy. A forwarded write that no owner took, and a
 departed write's invalidation an owner missed, are lost, counted in
 `sundog_fan_out_lost_writes_total{cache}` and logged at `warn` (see
-[guarantees](guarantees.md#per-mode)). A peer that stops reading delays only
+[guarantees](guarantees.md#per-mode)). A closing cache hands the forwards it
+holds for clock skew to their other owners, and waits for one missing from the
+peer table for up to the shorter of `fan_out_stall_timeout` and 10 s. A held
+forward no owner takes counts there too, including one whose part has no other
+owner in the closing node's view, which misses no owner. That count is an
+upper bound on the loss, since an owner that received the same forward holds
+its own copy. A peer that stops reading delays only
 the writes and re-forwards aimed at it: a node keeps applying what every other
 peer sends, and a re-forward waits in a lane for that peer alone.
 

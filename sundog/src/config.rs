@@ -435,6 +435,11 @@ pub struct ClusterConfig {
     /// forwarded
     /// write that no owner took, and a departed write's invalidation an owner
     /// missed, are lost, counted in `sundog_fan_out_lost_writes_total{cache}`.
+    /// A closing cache that has forwards held for clock skew to hand off
+    /// waits for an owner of theirs missing from the peer table, for the
+    /// shorter of this and 10 s. A held forward it can hand to no owner is
+    /// counted with the rest, an upper bound on the loss since an owner that
+    /// received the same forward from the writer holds its own copy.
     /// `Duration::MAX` waits for as long as the owner stays live. Must be
     /// nonzero: `ClusterBuilder::build` rejects zero. Default: 10s.
     pub fan_out_stall_timeout: Duration,

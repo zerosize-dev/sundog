@@ -622,3 +622,372 @@ async fn the_release_task_applies_a_record_when_it_comes_due_and_ends_on_cancel(
         .expect("the task ends on cancel with a record held")
         .expect("the task does not panic");
 }
+
+/// A forward drained after its hand-off applies here when this node owns the
+/// part: a due record is stored, and one still ahead of this node's clock
+/// keeps nothing, the hold being closed. A sole owner has nobody to hand
+/// either to, so each counts once in `sundog_fan_out_lost_writes_total`.
+#[tokio::test]
+async fn a_handed_forward_drained_by_its_owner_applies_and_counts_once() {
+    use crate::cluster::fan_out::fan_out_batch;
+    use crate::ownership::{OwnershipTracker, ResidencySet};
+    use crate::store::FanOutItem;
+
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let name = "cache-it-forward-skew-drain-handed";
+    let cluster = Cluster::builder(name)
+        .seeds(std::iter::empty())
+        .config(loopback_config())
+        .build()
+        .await
+        .expect("cluster builds");
+    let (tracker, _tx) = OwnershipTracker::seed(
+        cluster.node_id(),
+        &[],
+        &std::collections::HashMap::new(),
+        &SmolStr::new(name),
+        NonZeroU8::new(2).expect("nonzero"),
+    );
+    let shard = Shard::<u32, String>::new(
+        SmolStr::new(name),
+        Mode::distributed(),
+        cluster.node_id(),
+        u64::MAX,
+        None,
+        None,
+    )
+    .with_max_clock_skew(Some(Duration::from_millis(SKEW_MS)))
+    .with_ownership(tracker, Arc::new(ResidencySet::new()));
+    shard.seal_for_close();
+    let due = test_record(1, "due", NodeId::from(77));
+    let mut skewed = test_record(2, "skewed", NodeId::from(77));
+    skewed.ver.wall_ms = now_ms() + 3_600_000;
+    let at = tokio::time::Instant::now();
+
+    for (record, lost) in [(skewed, 1), (due, 1)] {
+        fan_out_batch(
+            &shard,
+            &cluster,
+            &SmolStr::new(name),
+            Mode::distributed(),
+            vec![FanOutItem::HandOff(record, at)],
+        )
+        .await;
+        assert_eq!(lost_writes_of(&snapshotter, name), lost);
+    }
+
+    assert_eq!(shard.get(&1).await.as_deref(), Some("due"));
+    assert_eq!(shard.get(&2).await, None);
+    assert_eq!(shard.skew_held().0, 0);
+    cluster.shutdown().await;
+}
+
+/// `sundog_fan_out_lost_writes_total{cache}` as counted since the last call:
+/// a snapshot reads the counter out.
+fn lost_writes_of(snapshotter: &metrics_util::debugging::Snapshotter, cache: &str) -> u64 {
+    snapshotter
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .filter(|(key, ..)| {
+            key.key().name() == "sundog_fan_out_lost_writes_total"
+                && key
+                    .key()
+                    .labels()
+                    .any(|label| label.key() == "cache" && label.value() == cache)
+        })
+        .map(|(_, _, _, value)| match value {
+            metrics_util::debugging::DebugValue::Counter(n) => n,
+            other => panic!("a counter: {other:?}"),
+        })
+        .sum()
+}
+
+/// Two `Mode::Distributed` nodes that both own every part, `a` about to
+/// close with one forward in its skew hold that never reached `b`.
+struct ClosingPair {
+    a: Cluster,
+    cache_a: Cache<u32, String>,
+    b: Cluster,
+    cache_b: Cache<u32, String>,
+}
+
+impl ClosingPair {
+    /// The pair on `config`, with `a`'s `fan_out_stall_timeout` set to
+    /// `stall`, once `a` holds the record.
+    async fn open(
+        name: &'static str,
+        config: fn() -> ClusterConfig,
+        stall: Option<Duration>,
+    ) -> Self {
+        let skewed = || config().with(|c| c.max_clock_skew = Some(Duration::from_millis(SKEW_MS)));
+        let a = Cluster::builder(name)
+            .seeds(std::iter::empty())
+            .config(skewed().with(|c| {
+                c.fan_out_stall_timeout = stall.unwrap_or(c.fan_out_stall_timeout);
+            }))
+            .build()
+            .await
+            .expect("a builds");
+        let cache_a = a
+            .cache::<u32, String>(name)
+            .mode(Mode::distributed())
+            .open()
+            .await
+            .expect("a opens");
+        let b = Cluster::builder(name)
+            .seeds([a.local_gossip_addr()])
+            .config(skewed())
+            .build()
+            .await
+            .expect("b builds");
+        wait_for_peer_count(&b, 1).await;
+        let cache_b = b
+            .cache::<u32, String>(name)
+            .mode(Mode::distributed())
+            .open()
+            .await
+            .expect("b opens");
+        wait_until(
+            Duration::from_secs(30),
+            "both views rank both nodes",
+            async || {
+                [&cache_a, &cache_b].iter().all(|cache| {
+                    cache
+                        .shard
+                        .ownership_view()
+                        .is_some_and(|view| view.eligible().len() == 2)
+                })
+            },
+        )
+        .await;
+
+        // Ten minutes ahead, so it does not come due while a test runs.
+        let mut rec = test_record(1, "handed", NodeId::from(77));
+        rec.ver.wall_ms = now_ms() + 600_000;
+        ShardOps::apply_forwarded_batch(cache_a.shard.as_ref(), vec![rec]).await;
+        assert_eq!(cache_a.shard.skew_held().0, 1, "a holds it");
+        assert_eq!(cache_b.shard.skew_held().0, 0, "b never saw it");
+        Self {
+            a,
+            cache_a,
+            b,
+            cache_b,
+        }
+    }
+
+    /// Stops `a`'s gossip and takes `b` out of its peer table, as a failure
+    /// detector that marks `b` down does, with `a`'s view still naming it.
+    /// Answers the peers to put back.
+    async fn take_b_out_of_the_table(&self) -> Vec<crate::membership::Peer> {
+        let saved = self.a.peers();
+        feed_mesh_by_hand(&self.a, Vec::new()).await;
+        assert_eq!(saved.len(), 1, "a knows b");
+        assert_eq!(
+            self.cache_a
+                .shard
+                .ownership_view()
+                .expect("distributed")
+                .eligible()
+                .len(),
+            2,
+            "a's view still names b"
+        );
+        saved
+    }
+}
+
+/// Waits until the fan-out of `cache` has taken the hand-off off its queue.
+async fn hand_off_drained(cache: &Arc<Shard<u32, String>>) {
+    wait_until(
+        Duration::from_secs(30),
+        "the fan-out takes the hand-off",
+        async || cache.skew_held().0 == 0 && cache.fan_out_queue().len() == 0,
+    )
+    .await;
+}
+
+/// A close hands its held forward to an owner the peer table is missing for a
+/// moment: the close waits for it, and delivers once it is back.
+#[tokio::test]
+async fn a_close_delivers_a_held_forward_to_an_owner_briefly_missing_from_the_peer_table() {
+    let pair = ClosingPair::open("cache-it-forward-skew-close-absent", steady_config, None).await;
+    let saved = pair.take_b_out_of_the_table().await;
+    let ClosingPair {
+        a,
+        cache_a,
+        b,
+        cache_b,
+    } = pair;
+    let shard_a = Arc::clone(&cache_a.shard);
+    let close = tokio::spawn(cache_a.close());
+
+    hand_off_drained(&shard_a).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!close.is_finished(), "the close waits for b");
+    a.mesh().update_peers(saved);
+
+    tokio::time::timeout(Duration::from_secs(30), close)
+        .await
+        .expect("the close ends")
+        .expect("the close does not panic");
+    wait_until(CONVERGE_BUDGET, "b takes the hand-off", async || {
+        cache_b.shard.skew_held().0 == 1
+    })
+    .await;
+    cache_b.close().await;
+    b.shutdown().await;
+    a.shutdown().await;
+}
+
+/// The wait for an absent owner runs from the hand-off, not from the send: a
+/// drain that reaches a held forward after the wait has passed sends nothing
+/// and counts it at once.
+#[tokio::test]
+async fn a_hand_off_older_than_the_wait_is_not_waited_for_again() {
+    use crate::cluster::fan_out::fan_out_batch;
+    use crate::store::FanOutItem;
+
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let name = "cache-it-forward-skew-close-late";
+    let pair = ClosingPair::open(name, steady_config, None).await;
+    let saved = pair.take_b_out_of_the_table().await;
+    // The wait is ten seconds here, the default stall timeout.
+    let at = tokio::time::Instant::now()
+        .checked_sub(Duration::from_secs(20))
+        .expect("a recent instant");
+
+    let started = tokio::time::Instant::now();
+    fan_out_batch(
+        pair.cache_a.shard.as_ref(),
+        &pair.a,
+        &SmolStr::new(name),
+        Mode::distributed(),
+        vec![FanOutItem::HandOff(
+            test_record(2, "late", NodeId::from(77)),
+            at,
+        )],
+    )
+    .await;
+
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(lost_writes_of(&snapshotter, name), 1);
+    // With b back, the close below hands off its own held record at once.
+    pair.a.mesh().update_peers(saved);
+    pair.cache_a.close().await;
+    pair.cache_b.close().await;
+    pair.b.shutdown().await;
+    pair.a.shutdown().await;
+}
+
+/// An owner that stays out of the peer table is waited for no longer than the
+/// stall timeout, and the held forward counts as lost.
+#[tokio::test]
+async fn a_close_counts_a_held_forward_whose_owner_stays_out_of_the_peer_table() {
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let name = "cache-it-forward-skew-close-gone";
+    let stall = Duration::from_secs(1);
+    let pair = ClosingPair::open(name, steady_config, Some(stall)).await;
+    pair.take_b_out_of_the_table().await;
+    let ClosingPair {
+        a,
+        cache_a,
+        b,
+        cache_b,
+    } = pair;
+
+    let started = tokio::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(30), cache_a.close())
+        .await
+        .expect("the wait is bounded");
+
+    assert!(started.elapsed() >= stall, "{:?}", started.elapsed());
+    assert_eq!(lost_writes_of(&snapshotter, name), 1);
+    cache_b.close().await;
+    b.shutdown().await;
+    a.shutdown().await;
+}
+
+/// Once the failure detector has dropped the only other owner from the
+/// closing node's view, its held forward has nobody to go to and counts.
+#[tokio::test]
+async fn a_close_counts_a_held_forward_once_the_detector_has_dropped_the_only_other_owner() {
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let name = "cache-it-forward-skew-close-crashed";
+    let pair = ClosingPair::open(name, loopback_config, None).await;
+    let ClosingPair {
+        a,
+        cache_a,
+        b,
+        cache_b,
+    } = pair;
+    b.crash().await;
+    drop(cache_b);
+    wait_until(
+        Duration::from_secs(30),
+        "a's detector drops b and its view follows",
+        async || {
+            a.peers().is_empty()
+                && cache_a
+                    .shard
+                    .ownership_view()
+                    .is_some_and(|view| view.eligible().len() == 1)
+        },
+    )
+    .await;
+    assert_eq!(cache_a.shard.skew_held().0, 1);
+
+    tokio::time::timeout(Duration::from_secs(30), cache_a.close())
+        .await
+        .expect("nobody is waited for");
+
+    assert_eq!(lost_writes_of(&snapshotter, name), 1);
+    a.shutdown().await;
+}
+
+/// A cluster shutdown hands off the same way: it waits for an owner missing
+/// from the peer table and delivers once it is back.
+#[tokio::test]
+async fn a_shutdown_delivers_a_held_forward_to_an_owner_briefly_missing_from_the_peer_table() {
+    let pair =
+        ClosingPair::open("cache-it-forward-skew-shutdown-absent", steady_config, None).await;
+    let saved = pair.take_b_out_of_the_table().await;
+    let ClosingPair {
+        a,
+        cache_a,
+        b,
+        cache_b,
+    } = pair;
+    let shard_a = Arc::clone(&cache_a.shard);
+    let mesh_a = a.mesh().clone();
+    let shutdown = tokio::spawn(a.shutdown());
+
+    hand_off_drained(&shard_a).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!shutdown.is_finished(), "the shutdown waits for b");
+    mesh_a.update_peers(saved);
+
+    tokio::time::timeout(Duration::from_secs(30), shutdown)
+        .await
+        .expect("the shutdown ends")
+        .expect("the shutdown does not panic");
+    wait_until(CONVERGE_BUDGET, "b takes the hand-off", async || {
+        cache_b.shard.skew_held().0 == 1
+    })
+    .await;
+    drop(cache_a);
+    cache_b.close().await;
+    b.shutdown().await;
+}

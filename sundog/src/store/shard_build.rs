@@ -476,7 +476,7 @@ where
             .into_iter()
             .map(|item| match item {
                 FanOutItem::Applied(key, _) => SimFanOut::Applied(key),
-                FanOutItem::Forward(rec) => SimFanOut::Forward(rec),
+                FanOutItem::Forward(rec) | FanOutItem::HandOff(rec, _) => SimFanOut::Forward(rec),
             })
             .collect()
     }

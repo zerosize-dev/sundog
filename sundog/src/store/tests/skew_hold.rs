@@ -659,9 +659,9 @@ async fn closing_hands_the_held_records_to_the_fan_out() {
     assert!(
         matches!(
             items.as_slice(),
-            [FanOutItem::Forward(rec)] if rec.key == key_bytes(&key) && !rec.is_tombstone()
+            [FanOutItem::HandOff(rec, _)] if rec.key == key_bytes(&key) && !rec.is_tombstone()
         ),
-        "the held record is queued as a forward: {items:?}"
+        "the held record is queued as a hand-off: {items:?}"
     );
 
     ShardOps::apply_forwarded_batch(&s, vec![forward(key, "late", 10_000)]).await;
@@ -737,8 +737,8 @@ async fn a_held_record_is_detached_from_the_frame_it_came_in() {
 
     s.seal_for_close();
     let items = s.fan_out_queue().drain();
-    let [FanOutItem::Forward(handed)] = items.as_slice() else {
-        panic!("the held record is queued as a forward: {items:?}");
+    let [FanOutItem::HandOff(handed, _)] = items.as_slice() else {
+        panic!("the held record is queued as a hand-off: {items:?}");
     };
     assert_eq!(handed, &rec);
     let within = |bytes: &Bytes| frame.as_ptr_range().contains(&bytes.as_ptr());
