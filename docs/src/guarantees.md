@@ -57,10 +57,10 @@ counted with reason `horizon`. Both count in
 and no spill snapshot or checkpoint carries it. `Cache::close` and
 `Cluster::shutdown` hand the held records to the other owners of their parts,
 which hold them in turn; the hand-off is a forward like any other, queued to
-each owner's outbox and not acknowledged. For an owner missing from the peer
-table, as when the failure detector marks it down for a moment, the close
-waits for it to return, for at most the shorter of `fan_out_stall_timeout` and
-10 seconds from the hand-off. A held record no owner's outbox takes counts in
+each owner's outbox and not acknowledged. For an owner the closing node's view
+names but its peer table lacks, the close waits for it to return, for at most
+the shorter of `fan_out_stall_timeout` and 10 seconds from the hand-off. A held
+record no owner's outbox takes counts in
 `sundog_fan_out_lost_writes_total{cache}`, including one whose part has no
 other owner in the closing node's view. The count is an upper bound on the
 loss: an owner that received the same forward from the writer holds its own

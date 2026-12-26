@@ -75,7 +75,7 @@ addresses once it forms, under `cluster formed`.
 | `sundog_accept_dropped_total{reason}` | data-plane connections this node closed: before a hello, `hello_timeout` (no complete hello within 10 seconds of the connection's handler first running, TLS handshake included) or `over_cap` (512 connections from addresses that are not a peer's already waited for their hello); at accept, `open_cap` (2048 connections from such addresses were already open); after a hello, `first_frame_timeout` (a connection from such an address sent no frame for 60 seconds) or `frame_stall` (a frame's length prefix arrived and the rest did not for 30 seconds) |
 | `sundog_fan_out_wait_seconds_total{peer}` | whole seconds writers spent waiting for a live peer's full outbox |
 | `sundog_fan_out_stalls_total` | live peers whose outbox took no fan-out frame for `fan_out_stall_timeout`: the rest of their frames were dropped, and fan-out sends to each took only free room until the peer read a frame again |
-| `sundog_backlog_dropped_total{peer}` | frames dropped before reaching the peer's connection: an outbox that stayed full, in frames (`outbox_capacity`) or in bytes (`outbox_bytes`), the oldest invalidations displaced by a newer one, in frames or bytes alike, a message that failed to encode, a re-forward lane that already held 64 MiB, encoded and decoded, for a live peer, or the peer leaving the mesh with frames still queued for it or held by its writer for the next connection. Each drop marks the peer for the next anti-entropy round, which repairs a record the dropping node owns but not one it only passed on. A broken connection drops a frame only if the writer cannot send it again: the writer resends the burst whose send failed and the frames it wrote in the last second, up to 1 MiB. Frames it still holds for that resend when the peer leaves are counted here as it holds them: writes it merged into one batch frame count once, and the last second's frames count whether or not the peer received them, so a peer that leaves under write load can move the counter with nothing lost |
+| `sundog_backlog_dropped_total{peer}` | frames dropped before reaching the peer's connection: an outbox that stayed full, in frames (`outbox_capacity`) or in bytes (`outbox_bytes`), the oldest invalidations displaced by a newer one, in frames or bytes alike, a message that failed to encode, a re-forward lane that already held 64 MiB, encoded and decoded, for a live peer, or the peer leaving the mesh with frames still queued for it or held by its writer for the next connection. Each drop marks the peer for the next anti-entropy round, which repairs a record the dropping node owns but not one it only passed on. A broken connection drops a frame only if the writer cannot send it again: the writer resends the burst whose send failed and the frames it wrote in the last second, up to 1 MiB. Frames it still holds for that resend when the peer leaves are counted here as it holds them: writes it merged into one batch frame count once, and the last second's frames count whether or not the peer received them, so a peer that leaves under write load can move the counter with nothing lost. A closing node that sends its held forwards again to an owner that left the peer table mid-send counts here the frames the first attempt did not place, though the owner then takes them; frames already queued or held for the old connection are counted here too and are not sent again |
 
 The `peer` label is the peer's node id. A node that starts without a
 configured id draws a random one, so every restart adds a series to each
@@ -252,14 +252,15 @@ owner through anti-entropy. A forwarded write that no owner took, and a
 departed write's invalidation an owner missed, are lost, counted in
 `sundog_fan_out_lost_writes_total{cache}` and logged at `warn` (see
 [guarantees](guarantees.md#per-mode)). A closing cache hands the forwards it
-holds for clock skew to their other owners, and waits for one missing from the
-peer table for up to the shorter of `fan_out_stall_timeout` and 10 s. A held
-forward no owner takes counts there too, including one whose part has no other
-owner in the closing node's view, which misses no owner. That count is an
-upper bound on the loss, since an owner that received the same forward holds
-its own copy. A peer that stops reading delays only
-the writes and re-forwards aimed at it: a node keeps applying what every other
-peer sends, and a re-forward waits in a lane for that peer alone.
+holds for clock skew to their other owners, and waits for one its view names
+that is missing from the peer table, for up to the shorter of
+`fan_out_stall_timeout` and 10 s. A held forward no owner takes counts there
+too, including one whose part has no other owner in the closing node's view,
+which misses no owner. That count is an upper bound on the loss, since an
+owner that received the same forward holds its own copy. A peer that stops
+reading delays only the writes and re-forwards aimed at it: a node keeps
+applying what every other peer sends, and a re-forward waits in a lane for
+that peer alone.
 
 ### A node leaves the cluster while its process runs
 
@@ -550,7 +551,11 @@ does not answer holds the shutdown for its whole share, and several of them
 for up to the whole budget. Size a termination grace period for the budget
 plus the departure and the flush below. A group that ends with parts still
 diverging logs a `warn` with the cache, the co-owner, the count and the
-cause.
+cause. A shutdown with forwards held for clock skew also waits for an owner of
+theirs that is missing from the peer table, until the shorter of
+`fan_out_stall_timeout` and 10 s after the shutdown begins. That wait runs
+beside the reconciliation, so the two take the longer of them and not their
+sum.
 
 The shutdown also sends the writes and invalidations still queued for each
 peer before the node leaves, waiting up to 500 ms for the queues to reach the

@@ -212,6 +212,11 @@ pub(super) enum OutboxFull {
 }
 
 impl OutboxTx {
+    /// Whether `self` and `other` send into the same outbox.
+    pub(super) fn same_outbox(&self, other: &Self) -> bool {
+        self.tx.same_channel(&other.tx)
+    }
+
     /// `len` bytes as a weight against the budget: the budget at most, so
     /// a heavier frame goes in alone, in the permits one acquire takes.
     fn weight(&self, len: usize) -> u32 {
@@ -424,6 +429,14 @@ mod tests {
             2 * frame_of(10).resident_bytes(),
             "the refused frame holds nothing"
         );
+    }
+
+    #[test]
+    fn same_outbox_tells_a_clone_from_another_outbox() {
+        let (tx, _rx) = replicate_outbox(2, 1 << 20);
+        let (other, _other_rx) = replicate_outbox(2, 1 << 20);
+        assert!(tx.same_outbox(&tx.clone()));
+        assert!(!tx.same_outbox(&other));
     }
 
     #[test]

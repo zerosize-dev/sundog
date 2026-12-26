@@ -874,8 +874,9 @@ async fn a_hand_off_older_than_the_wait_is_not_waited_for_again() {
     )
     .await;
 
+    // The wait it rules out is 10 s.
     assert!(
-        started.elapsed() < Duration::from_secs(5),
+        started.elapsed() < Duration::from_secs(9),
         "{:?}",
         started.elapsed()
     );

@@ -652,9 +652,9 @@ impl Cluster {
     /// this node applies itself lands locally, detached, and is not sent.
     /// Each cache's forwards held for clock skew are handed to the other
     /// owners of their parts, as [`Cache::close`](crate::cache::Cache::close)
-    /// does, with the same bounded wait for an owner missing from the peer
-    /// table and the same count, an upper bound on the loss, of those no
-    /// owner takes.
+    /// does, with the same bounded wait for an owner that its view names and
+    /// that is missing from the peer table, and the same count, an upper
+    /// bound on the loss, of those no owner takes.
     /// A node with [`Mode::Distributed`] caches then reconciles the parts it
     /// owns, folds included, with each live co-owner, retrying a round that
     /// fails or answers `Stale` within that co-owner's share of

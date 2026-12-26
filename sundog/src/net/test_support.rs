@@ -17,7 +17,7 @@ use futures::stream::BoxStream;
 use smol_str::SmolStr;
 use tokio::sync::mpsc;
 
-use super::{AeServeOutcome, InboundMsg, Mesh, RequestHandler, StServe};
+use super::{AeServeOutcome, InboundMsg, Mesh, OutboxFull, RequestHandler, StServe};
 use crate::config::ClusterConfig;
 use crate::membership::Peer;
 use crate::node::{NodeId, NodeName};
@@ -50,6 +50,34 @@ pub(crate) fn peer_at(node: NodeId, addr: SocketAddr) -> Peer {
         incarnation: 1,
         protocol: wire::PROTOCOL_VERSION,
     }
+}
+
+/// The frames queued or reserved in `peer`'s replicate outbox in `mesh`.
+pub(crate) fn outbox_queued(mesh: &Mesh, peer: NodeId) -> usize {
+    let table = mesh.inner.peers.read().expect("lock");
+    table
+        .get(&peer)
+        .expect("peer registered")
+        .replicate_tx
+        .queued()
+}
+
+/// Ends the writer of `peer`'s handle in `mesh` and waits for its replicate
+/// outbox to close. The handle stays in the peer table.
+pub(crate) async fn end_writer(mesh: &Mesh, peer: NodeId) {
+    let tx = {
+        let table = mesh.inner.peers.read().expect("lock");
+        let handle = table.get(&peer).expect("peer registered");
+        handle.cancel.cancel();
+        handle.replicate_tx.clone()
+    };
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !matches!(tx.try_reserve(0), Err(OutboxFull::Closed)) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("a cancelled writer closes its outbox");
 }
 
 /// Stops tokio's clock until [`FrozenClock::thaw`], for a step over real

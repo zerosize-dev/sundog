@@ -990,6 +990,86 @@ async fn a_bounded_send_that_places_every_frame_clears_the_latch_and_marks_the_p
     }
 }
 
+/// Pins what the send answers about the handle it used: kept for a send
+/// through the table's entry, whether it places everything or finds the
+/// outbox closed, and not kept for an unknown peer or a handle replaced
+/// mid-send.
+#[tokio::test]
+async fn a_send_reports_whether_the_handle_it_used_is_still_the_peer_s() {
+    use crate::net::test_support::{end_writer, outbox_queued};
+
+    let config = ClusterConfig {
+        outbox_capacity: 1,
+        ..ClusterConfig::default()
+    };
+    let addr: SocketAddr = "127.0.0.1:0".parse().expect("valid loopback addr");
+    let (sender, _inbound) = Mesh::spawn(addr, NodeId::from(1), 1, &config, empty_handler())
+        .await
+        .expect("bind loopback");
+    let peer = NodeId::from(2);
+    let budget = || SendBudget::Idle(Duration::from_secs(60));
+    assert_eq!(
+        sender
+            .send_frames_reporting_handle(peer, forward_frames(1), budget())
+            .await,
+        (0, false),
+        "an unknown peer"
+    );
+
+    let unreachable: SocketAddr = "127.0.0.1:1".parse().expect("valid addr");
+    let other = NodeId::from(3);
+    sender.update_peers(vec![
+        peer_at(peer, unreachable),
+        peer_at(other, unreachable),
+    ]);
+    assert_eq!(
+        sender
+            .send_frames_reporting_handle(other, forward_frames(1), budget())
+            .await,
+        (1, true),
+        "everything placed"
+    );
+
+    // The first frame fills the outbox, so the send holds the handle it
+    // looked up and waits for room for the second.
+    let parked = tokio::spawn({
+        let sender = sender.clone();
+        let frames = forward_frames(2);
+        async move {
+            sender
+                .send_frames_reporting_handle(peer, frames, budget())
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while outbox_queued(&sender, peer) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the send fills the one slot");
+    assert!(!parked.is_finished(), "the send waits for outbox room");
+    sender.update_peers(vec![peer_at(
+        peer,
+        "127.0.0.1:2".parse().expect("valid addr"),
+    )]);
+    let answer = tokio::time::timeout(Duration::from_secs(30), parked)
+        .await
+        .expect("a replaced handle ends the send")
+        .expect("the send does not panic");
+    assert_eq!(answer, (1, false), "replaced mid-send");
+
+    end_writer(&sender, peer).await;
+    assert_eq!(
+        sender
+            .send_frames_reporting_handle(peer, forward_frames(1), budget())
+            .await,
+        (0, true),
+        "a closed outbox in the table's own handle"
+    );
+    sender.shutdown().await;
+}
+
 #[test]
 fn outboxes_pending_while_either_outbox_holds_a_frame() {
     // (replicate free slots, replicate capacity, invalidate length, pending)

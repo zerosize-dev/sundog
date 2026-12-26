@@ -26,7 +26,7 @@ use smol_str::SmolStr;
 use tokio_util::sync::CancellationToken;
 
 use self::owner_send::{
-    FrameKind, OwnerFrame, frames_by_owner, hand_off_wait, lost_writes, send_to_owner,
+    FrameKind, OwnerFrame, frames_by_owner, hand_off_wait, lost_writes, owner_wait, send_to_owner,
 };
 use super::turns::in_turns;
 use super::{Cluster, group_in_order};
@@ -320,13 +320,12 @@ async fn fan_out_to_owners(
     let by_owner = frames_by_owner(&frames);
     let placed = join_all(by_owner.iter().map(|(peer, ids)| {
         let owner_frames = ids.iter().map(|&i| frames[i].frame.clone()).collect();
-        let waits = ids.iter().any(|&i| frames[i].kind == FrameKind::HandOff);
         send_to_owner(
             mesh,
             *peer,
             owner_frames,
             budget,
-            wait_until.filter(|_| waits),
+            owner_wait(&frames, ids, wait_until),
         )
     }))
     .await;

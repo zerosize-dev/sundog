@@ -23,10 +23,11 @@ All notable changes to this project are documented in this file. Format follows
   discards is not counted as flushed. A close flushes the waiting folds, and a
   cache with no window exports neither series. No wire change.
 - **The spill bench measures `read_concurrency` against a device.** On Linux,
-  with `SUNDOG_SPILL_BENCH_DIR` naming a directory, `spill_bench` sweeps 1 to
-  512 permits over values dropped from the page cache, prints a markdown table,
-  and fails a row whose timed reads average under 6 KiB from storage each. It
-  replaces the 4-against-32 comparison. No library change.
+  with `SUNDOG_BENCH=1` set and `SUNDOG_SPILL_BENCH_DIR` naming a directory,
+  `spill_bench` sweeps 1 to 512 permits over values dropped from the page
+  cache, prints a markdown table, and fails a row whose timed reads average
+  under 6 KiB from storage each. It replaces the 4-against-32 comparison. No
+  library change.
 
 ### Fixed
 
@@ -70,15 +71,15 @@ All notable changes to this project are documented in this file. Format follows
 - **A closing node waits for the owner of a held forward, and counts one it
   can hand to no owner.** `Cache::close` and `Cluster::shutdown` hand the
   forwards held for clock skew to the other owners of their parts. An owner
-  missing from the peer table for a moment had its frame dropped at once, with
-  no count where the closing node's view owned the part. The close waits for
-  that owner, for at most the shorter of `fan_out_stall_timeout` and 10 s, so
-  a close or shutdown with held forwards can take that much longer.
-  `sundog_fan_out_lost_writes_total` counts every held record no owner's outbox
-  takes, including one with no other owner in the view, so an alert on it can
-  fire on a sole-owner close. The count is an upper bound on the loss, since an
-  owner that received the same forward from the writer holds its own copy. No
-  wire change.
+  the closing node's view names but its peer table lacks for a moment had its
+  frame dropped at once, with no count where that view owned the part. The
+  close waits for that owner, for at most the shorter of
+  `fan_out_stall_timeout` and 10 s, so a close or shutdown with held forwards
+  can take that much longer. `sundog_fan_out_lost_writes_total` counts every
+  held record no owner's outbox takes, including one with no other owner in
+  the view, so an alert on it can fire on a sole-owner close. The count is an
+  upper bound on the loss, since an owner that received the same forward from
+  the writer holds its own copy. No wire change.
 
 ## [0.6.16] – 2026-12-25
 

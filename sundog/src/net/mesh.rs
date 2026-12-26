@@ -424,9 +424,44 @@ impl Mesh {
         frames: Vec<OutFrame>,
         budget: SendBudget,
     ) -> usize {
-        if frames.is_empty() {
-            return 0;
-        }
+        self.place_within(peer, frames, budget).await.0
+    }
+
+    /// [`Mesh::send_frames_within`], answering how many of `frames` went in
+    /// and whether the handle the send used is still `peer`'s entry in the
+    /// peer table once it returns: the entry exists and holds the same
+    /// outbox. A handle that [`Mesh::update_peers`] removed or replaced
+    /// answers `false`, as does an unknown `peer`, which takes none.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the peer-table lock is poisoned.
+    pub(crate) async fn send_frames_reporting_handle(
+        &self,
+        peer: NodeId,
+        frames: Vec<OutFrame>,
+        budget: SendBudget,
+    ) -> (usize, bool) {
+        let (placed, used) = self.place_within(peer, frames, budget).await;
+        let kept = used.is_some_and(|tx| {
+            self.inner
+                .peers
+                .read()
+                .expect("invariant: peers lock is never poisoned")
+                .get(&peer)
+                .is_some_and(|handle| handle.replicate_tx.same_outbox(&tx))
+        });
+        (placed, kept)
+    }
+
+    /// The send behind [`Mesh::send_frames_within`], which also answers the
+    /// outbox it used: `None` for a `peer` with no handle.
+    async fn place_within(
+        &self,
+        peer: NodeId,
+        frames: Vec<OutFrame>,
+        budget: SendBudget,
+    ) -> (usize, Option<OutboxTx>) {
         let (tx, dirty, enqueued_stamp, stalled) = {
             let table = self
                 .inner
@@ -434,7 +469,7 @@ impl Mesh {
                 .read()
                 .expect("invariant: peers lock is never poisoned");
             let Some(handle) = table.get(&peer) else {
-                return 0;
+                return (0, None);
             };
             (
                 handle.replicate_tx.clone(),
@@ -443,6 +478,9 @@ impl Mesh {
                 Arc::clone(&handle.stalled),
             )
         };
+        if frames.is_empty() {
+            return (0, Some(tx));
+        }
         let mut idle = IdleWait {
             budget,
             deadline: idle_deadline(budget, tokio::time::Instant::now()),
@@ -486,7 +524,7 @@ impl Mesh {
         } else if dropped > 0 {
             tracing::warn!(%peer, dropped, "a departed peer's fan-out frames dropped");
         }
-        placed
+        (placed, Some(tx))
     }
 
     /// Waits for room for a frame of `len` bytes in `peer`'s replicate outbox

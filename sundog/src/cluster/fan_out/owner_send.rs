@@ -94,18 +94,31 @@ pub(super) fn hand_off_wait(stall_timeout: Duration) -> Duration {
     stall_timeout.min(HAND_OFF_PEER_WAIT)
 }
 
+/// When the send of one owner's frames, those of `frames` at `ids`, waits for
+/// an owner missing from the peer table: until `wait_until` if a held forward
+/// is among them, which has no other copy here, and not at all otherwise.
+/// Pure; unit tested directly.
+pub(super) fn owner_wait(
+    frames: &[OwnerFrame],
+    ids: &[usize],
+    wait_until: Option<Instant>,
+) -> Option<Instant> {
+    wait_until.filter(|_| ids.iter().any(|&i| frames[i].kind == FrameKind::HandOff))
+}
+
 /// What one send to an owner of held forwards left behind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LastSend {
     /// Every frame is in the owner's outbox.
     all_placed: bool,
-    /// The owner is in the peer table once the send returns.
-    peer_live: bool,
+    /// The handle the send used is still the owner's in the peer table once
+    /// the send returns.
+    handle_kept: bool,
 }
 
 /// What [`send_to_owner`] does next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HandOffStep {
+enum OwnerSendStep {
     /// Send the frames not yet placed.
     Send,
     /// Look at the peer table again after this long.
@@ -117,27 +130,28 @@ enum HandOffStep {
 /// Whether to send to an owner of held forwards now, look again, or stop,
 /// given what the `last` send left (`None` before the first), whether the
 /// owner is in the peer table (`peer_live`), and the `deadline` of the wait.
-/// A send that placed everything, or left the owner in the table, is the last:
-/// an owner that took nothing while live is stalled, and gets no second one.
-/// An owner absent from the table is waited for until `deadline`, and one that
-/// is there for the first send is sent to even past it. Pure; unit tested
-/// directly.
-fn hand_off_step(
+/// A send that placed everything, or whose handle is still the owner's in the
+/// table, is the last: an owner that took nothing through a handle it keeps is
+/// stalled, and gets no second one. An owner absent from the table is waited
+/// for until `deadline`, one whose handle was replaced is sent to again before
+/// it, and one that is there for the first send is sent to even past it.
+/// Pure; unit tested directly.
+fn owner_send_step(
     last: Option<LastSend>,
     peer_live: bool,
     now: Instant,
     deadline: Instant,
-) -> HandOffStep {
-    if last.is_some_and(|sent| sent.all_placed || sent.peer_live) {
-        return HandOffStep::Stop;
+) -> OwnerSendStep {
+    if last.is_some_and(|sent| sent.all_placed || sent.handle_kept) {
+        return OwnerSendStep::Stop;
     }
     let left = deadline.saturating_duration_since(now);
     if peer_live && (last.is_none() || !left.is_zero()) {
-        HandOffStep::Send
+        OwnerSendStep::Send
     } else if !peer_live && !left.is_zero() {
-        HandOffStep::Wait(HAND_OFF_POLL.min(left))
+        OwnerSendStep::Wait(HAND_OFF_POLL.min(left))
     } else {
-        HandOffStep::Stop
+        OwnerSendStep::Stop
     }
 }
 
@@ -145,8 +159,10 @@ fn hand_off_step(
 /// went in. With `wait_until` unset this is [`Mesh::send_frames_within`]. With
 /// it set the frames include held forwards of a closing node, whose only copy
 /// they are: an owner missing from the peer table is waited for until then
-/// ([`hand_off_step`]), and every frame for that owner, record and
-/// invalidation frames included, waits with them, in order.
+/// ([`owner_send_step`]), and every frame for that owner, record and
+/// invalidation frames included, waits with them, in order. The loop cannot
+/// spin, since a repeated send needs the table's entry to differ from the one
+/// the last send used, and a kept handle with a closed outbox ends it.
 pub(super) async fn send_to_owner(
     mesh: &Mesh,
     peer: NodeId,
@@ -161,17 +177,18 @@ pub(super) async fn send_to_owner(
     let mut last = None;
     let mut waiting = false;
     loop {
-        match hand_off_step(last, mesh.peer_is_live(peer), Instant::now(), deadline) {
-            HandOffStep::Send => {
-                placed += mesh
-                    .send_frames_within(peer, frames[placed..].to_vec(), budget)
+        match owner_send_step(last, mesh.peer_is_live(peer), Instant::now(), deadline) {
+            OwnerSendStep::Send => {
+                let (took, handle_kept) = mesh
+                    .send_frames_reporting_handle(peer, frames[placed..].to_vec(), budget)
                     .await;
+                placed += took;
                 last = Some(LastSend {
                     all_placed: placed == frames.len(),
-                    peer_live: mesh.peer_is_live(peer),
+                    handle_kept,
                 });
             }
-            HandOffStep::Wait(pause) => {
+            OwnerSendStep::Wait(pause) => {
                 if !waiting {
                     waiting = true;
                     tracing::debug!(
@@ -181,7 +198,7 @@ pub(super) async fn send_to_owner(
                 }
                 tokio::time::sleep(pause).await;
             }
-            HandOffStep::Stop => return placed,
+            OwnerSendStep::Stop => return placed,
         }
     }
 }
@@ -310,6 +327,27 @@ mod tests {
     }
 
     #[test]
+    fn only_an_owner_of_held_forwards_is_waited_for() {
+        let frames = [
+            owner_frame(forward_of(&[1]), &[2, 4], FrameKind::HandOff),
+            owner_frame(forward_of(&[2]), &[3, 4], FrameKind::Records),
+            owner_frame(invalidation_of(3), &[3, 4], FrameKind::Invalidation),
+        ];
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let by_owner = frames_by_owner(&frames);
+        for (wait_until, expected) in [
+            (Some(deadline), [Some(deadline), None, Some(deadline)]),
+            (None, [None; 3]),
+        ] {
+            let waits: Vec<Option<Instant>> = by_owner
+                .iter()
+                .map(|(_, ids)| owner_wait(&frames, ids, wait_until))
+                .collect();
+            assert_eq!(waits, expected, "owners 2, 3 and 4, {wait_until:?}");
+        }
+    }
+
+    #[test]
     fn the_hand_off_wait_is_the_stall_timeout_capped_at_ten_seconds() {
         for (stall, wait) in [
             (Duration::from_secs(1), Duration::from_secs(1)),
@@ -329,46 +367,46 @@ mod tests {
         let past = now
             .checked_sub(Duration::from_millis(1))
             .expect("a recent instant");
-        let sent = |all_placed, peer_live| {
+        let sent = |all_placed, handle_kept| {
             Some(LastSend {
                 all_placed,
-                peer_live,
+                handle_kept,
             })
         };
         // (last send, peer live now, deadline, step)
         let table = [
             // The first send.
-            (None, true, ahead, HandOffStep::Send),
-            (None, true, past, HandOffStep::Send),
-            (None, false, ahead, HandOffStep::Wait(HAND_OFF_POLL)),
+            (None, true, ahead, OwnerSendStep::Send),
+            (None, true, past, OwnerSendStep::Send),
+            (None, false, ahead, OwnerSendStep::Wait(HAND_OFF_POLL)),
             (
                 None,
                 false,
                 near,
-                HandOffStep::Wait(Duration::from_millis(20)),
+                OwnerSendStep::Wait(Duration::from_millis(20)),
             ),
-            (None, false, now, HandOffStep::Stop),
-            (None, false, past, HandOffStep::Stop),
+            (None, false, now, OwnerSendStep::Stop),
+            (None, false, past, OwnerSendStep::Stop),
             // Everything placed.
-            (sent(true, true), true, ahead, HandOffStep::Stop),
-            (sent(true, false), false, ahead, HandOffStep::Stop),
-            // A live owner that took nothing, or only part.
-            (sent(false, true), true, ahead, HandOffStep::Stop),
-            (sent(false, true), false, ahead, HandOffStep::Stop),
-            // An owner removed mid-send.
+            (sent(true, true), true, ahead, OwnerSendStep::Stop),
+            (sent(true, false), false, ahead, OwnerSendStep::Stop),
+            // An owner that keeps its handle and took nothing, or only part.
+            (sent(false, true), true, ahead, OwnerSendStep::Stop),
+            (sent(false, true), false, ahead, OwnerSendStep::Stop),
+            // An owner whose handle was removed or replaced mid-send.
             (
                 sent(false, false),
                 false,
                 ahead,
-                HandOffStep::Wait(HAND_OFF_POLL),
+                OwnerSendStep::Wait(HAND_OFF_POLL),
             ),
-            (sent(false, false), true, ahead, HandOffStep::Send),
-            (sent(false, false), true, past, HandOffStep::Stop),
-            (sent(false, false), false, past, HandOffStep::Stop),
+            (sent(false, false), true, ahead, OwnerSendStep::Send),
+            (sent(false, false), true, past, OwnerSendStep::Stop),
+            (sent(false, false), false, past, OwnerSendStep::Stop),
         ];
         for (last, peer_live, deadline, step) in table {
             assert_eq!(
-                hand_off_step(last, peer_live, now, deadline),
+                owner_send_step(last, peer_live, now, deadline),
                 step,
                 "last {last:?}, live {peer_live}, left {:?}",
                 deadline.saturating_duration_since(now)
@@ -382,7 +420,9 @@ mod tests {
         use std::sync::Arc;
 
         use super::*;
-        use crate::net::test_support::{BucketPullHandler, peer_at, spawn_mesh};
+        use crate::net::test_support::{
+            BucketPullHandler, end_writer, outbox_queued, peer_at, spawn_mesh,
+        };
 
         const SENDER: u64 = 1;
         const OWNER: u64 = 2;
@@ -393,6 +433,25 @@ mod tests {
                 .into_iter()
                 .map(|msg| OutFrame::new(msg).expect("encodes"))
                 .collect()
+        }
+
+        /// The sending mesh, its replicate outboxes one frame each.
+        async fn one_slot_sender() -> Mesh {
+            let config = crate::config::ClusterConfig {
+                outbox_capacity: 1,
+                ..crate::config::ClusterConfig::default()
+            };
+            let addr = "127.0.0.1:0".parse().expect("valid loopback addr");
+            let (sender, _inbound) = Mesh::spawn(
+                addr,
+                NodeId::from(SENDER),
+                1,
+                &config,
+                Arc::new(BucketPullHandler::default()),
+            )
+            .await
+            .expect("bind loopback");
+            sender
         }
 
         #[tokio::test]
@@ -465,20 +524,7 @@ mod tests {
         /// back is sent the frames its first outbox did not take, no others.
         #[tokio::test]
         async fn send_to_owner_sends_the_rest_to_an_owner_removed_mid_send() {
-            let config = crate::config::ClusterConfig {
-                outbox_capacity: 1,
-                ..crate::config::ClusterConfig::default()
-            };
-            let addr = "127.0.0.1:0".parse().expect("valid loopback addr");
-            let (sender, _inbound) = Mesh::spawn(
-                addr,
-                NodeId::from(SENDER),
-                1,
-                &config,
-                Arc::new(BucketPullHandler::default()),
-            )
-            .await
-            .expect("bind loopback");
+            let sender = one_slot_sender().await;
             let (owner, mut owner_inbound) =
                 spawn_mesh(NodeId::from(OWNER), Arc::new(BucketPullHandler::default())).await;
             let unreachable = "127.0.0.1:1".parse().expect("valid addr");
@@ -541,24 +587,120 @@ mod tests {
             owner.shutdown().await;
         }
 
+        /// One [`Mesh::update_peers`] that moves the owner to another address
+        /// replaces its handle mid-send, and the frames the first handle did
+        /// not take go to the second.
+        #[tokio::test]
+        async fn send_to_owner_sends_the_rest_to_an_owner_that_changes_address_mid_send() {
+            let sender = one_slot_sender().await;
+            let (owner, mut owner_inbound) =
+                spawn_mesh(NodeId::from(OWNER), Arc::new(BucketPullHandler::default())).await;
+            let unreachable = "127.0.0.1:1".parse().expect("valid addr");
+            sender.update_peers(vec![peer_at(NodeId::from(OWNER), unreachable)]);
+            let keys: Vec<u32> = (0..8).collect();
+            let many: Vec<OutFrame> = keys
+                .iter()
+                .map(|&key| OutFrame::new(forward_of(&[key])).expect("encodes"))
+                .collect();
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let task = tokio::spawn({
+                let sender = sender.clone();
+                async move {
+                    send_to_owner(
+                        &sender,
+                        NodeId::from(OWNER),
+                        many,
+                        SendBudget::Idle(Duration::from_secs(60)),
+                        Some(deadline),
+                    )
+                    .await
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while outbox_queued(&sender, NodeId::from(OWNER)) == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the send fills the owner's one slot");
+
+            sender.update_peers(vec![peer_at(NodeId::from(OWNER), owner.local_addr())]);
+
+            let placed = tokio::time::timeout(Duration::from_secs(30), task)
+                .await
+                .expect("the send ends once the new handle takes the rest")
+                .expect("the send does not panic");
+            assert_eq!(placed, keys.len(), "each frame is placed once");
+            let mut heard: Vec<u32> = Vec::new();
+            while heard.last() != keys.last() {
+                let msg = tokio::time::timeout(Duration::from_secs(30), owner_inbound.recv())
+                    .await
+                    .expect("the owner hears within the bound")
+                    .expect("the owner's inbound stays open")
+                    .msg;
+                let Msg::ForwardBatch { recs, .. } = msg else {
+                    panic!("a forward batch: {msg:?}");
+                };
+                heard.extend(
+                    recs.iter()
+                        .map(|rec| postcard::from_bytes::<u32>(&rec.key).expect("a u32 key")),
+                );
+            }
+            assert!(
+                heard.len() < keys.len(),
+                "the frame the first handle took is not sent again: {heard:?}"
+            );
+            assert_eq!(heard, keys[keys.len() - heard.len()..]);
+            sender.shutdown().await;
+            owner.shutdown().await;
+        }
+
+        /// A handle that stays in the table with its outbox closed gets one
+        /// send, whatever is left of the wait.
+        #[tokio::test]
+        async fn send_to_owner_sends_once_through_a_kept_handle_with_a_closed_outbox() {
+            let recorder = metrics_util::debugging::DebuggingRecorder::new();
+            let snapshotter = recorder.snapshotter();
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            let sender = one_slot_sender().await;
+            let unreachable = "127.0.0.1:1".parse().expect("valid addr");
+            sender.update_peers(vec![peer_at(NodeId::from(OWNER), unreachable)]);
+            end_writer(&sender, NodeId::from(OWNER)).await;
+            let deadline = Instant::now() + Duration::from_secs(5);
+
+            let placed = tokio::time::timeout(
+                Duration::from_secs(30),
+                send_to_owner(
+                    &sender,
+                    NodeId::from(OWNER),
+                    frames(),
+                    BUDGET,
+                    Some(deadline),
+                ),
+            )
+            .await
+            .expect("a closed outbox ends the send");
+
+            assert_eq!(placed, 0);
+            let dropped: u64 = snapshotter
+                .snapshot()
+                .into_vec()
+                .into_iter()
+                .filter(|(key, ..)| key.key().name() == "sundog_backlog_dropped_total")
+                .map(|(_, _, _, value)| match value {
+                    metrics_util::debugging::DebugValue::Counter(count) => count,
+                    other => panic!("a counter: {other:?}"),
+                })
+                .sum();
+            assert_eq!(dropped, 2, "one send drops each frame once");
+            sender.shutdown().await;
+        }
+
         /// A live owner that takes nothing gets one send: the wait is for an
         /// absent owner, so a long deadline does not hold a stalled one.
         #[tokio::test]
         async fn send_to_owner_gives_a_stalled_live_owner_no_second_send() {
-            let config = crate::config::ClusterConfig {
-                outbox_capacity: 1,
-                ..crate::config::ClusterConfig::default()
-            };
-            let addr = "127.0.0.1:0".parse().expect("valid loopback addr");
-            let (sender, _inbound) = Mesh::spawn(
-                addr,
-                NodeId::from(SENDER),
-                1,
-                &config,
-                Arc::new(BucketPullHandler::default()),
-            )
-            .await
-            .expect("bind loopback");
+            let sender = one_slot_sender().await;
             let unreachable = "127.0.0.1:1".parse().expect("valid addr");
             sender.update_peers(vec![peer_at(NodeId::from(OWNER), unreachable)]);
             let many: Vec<OutFrame> = std::iter::repeat_with(frames).take(4).flatten().collect();
