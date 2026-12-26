@@ -22,6 +22,11 @@ All notable changes to this project are documented in this file. Format follows
   be applied or forwarded. A fold that a remove, `clear` or newer tombstone
   discards is not counted as flushed. A close flushes the waiting folds, and a
   cache with no window exports neither series. No wire change.
+- **The spill bench measures `read_concurrency` against a device.** On Linux,
+  with `SUNDOG_SPILL_BENCH_DIR` naming a directory, `spill_bench` sweeps 1 to
+  512 permits over values dropped from the page cache, prints a markdown table,
+  and fails a row whose timed reads average under 6 KiB from storage each. It
+  replaces the 4-against-32 comparison. No library change.
 
 ### Fixed
 

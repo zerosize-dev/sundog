@@ -46,7 +46,7 @@ cache needs a tier to take a `max_capacity` at all.
 |---|---|---|
 | `capacity_bytes` | required | disk used by the tier; at least two regions |
 | `region_bytes` | 64 MiB | each region file in the ring |
-| `read_concurrency` | 16 | spilled reads in flight at once; at least 1, at most `tokio::sync::Semaphore::MAX_PERMITS` |
+| `read_concurrency` | 16 | spilled reads in flight at once; at least 1, at most `tokio::sync::Semaphore::MAX_PERMITS`; [Sizing](sizing.md#the-spill-tier) says how to measure it |
 | `flush_queue_bytes` | one region | values queued for the flusher but not yet written; a record larger than the budget is admitted whenever the queue is empty |
 | `spill_wait_timeout` | 2 s | how long eviction waits for queue room |
 | `warm_reopen` | off | whether a clean close checkpoints the tier for a fast restart |

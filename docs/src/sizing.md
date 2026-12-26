@@ -194,6 +194,61 @@ by default. When the ring wraps, the oldest region is reclaimed, and the
 entries whose values still live in it leave the cache. Every spilled read
 is one random read, so local NVMe serves the tier best.
 
+`SpillConfig::read_concurrency` bounds the spilled reads in flight, 16 by
+default. The spill bench measures what raising it gives on a device of your
+own, on Linux:
+
+```sh
+SUNDOG_BENCH=1 SUNDOG_SPILL_BENCH_DIR=/mnt/nvme \
+    cargo test --release -p sundog --features spill,prometheus \
+    --test spill_bench read_sweep -- --test-threads=1 --nocapture
+```
+
+It writes `SUNDOG_SPILL_BENCH_GIB` GiB (8 by default) of 4 KiB values under
+that directory, split over one cache for each of 1, 4, 16, 64, 256 and 512
+permits. Each row reads its own cache's share with 512 concurrent `get`s: one
+untimed warm-up round, then timed rounds until they add up to at least 5
+seconds. Each round reads the next eighth of the row's keys in shuffled order,
+wrapping after the last one, so a fast device reads keys more than once. The
+latencies in the table include the wait for a permit. No read promotes, since
+every value outweighs the cache's `max_capacity`.
+
+The bench syncs every cache's region files and drops them from the page cache
+before the first measurement, and drops the measured cache's files before each
+timed round. It fails a row whose timed reads average under 6 KiB read from
+storage for each `get`; an uncached read of one of these records costs about
+8 KiB. It does not control:
+
+- a hypervisor's, controller's or drive's own cache;
+- the drive's write cache and garbage collection after the write phase. Rows
+  read different data written at different times, so that state differs by
+  row;
+- filesystem or drive compression. The values are pseudo-random text over a
+  64-character alphabet, which compression can shrink by about a quarter;
+- filesystem readahead, which the device KiB per read column shows;
+- other load on the device, and CPU frequency.
+
+Run it more than once on an idle device.
+
+For the device's own limit, run fio on the same filesystem with the block size
+near the table's device KiB per read and `--numjobs` set to a permit count:
+
+```sh
+fio --name=spill --filename=/mnt/nvme/fio.dat --size=8G --rw=randread --bs=8k \
+    --direct=1 --ioengine=psync --thread --numjobs=64 --group_reporting \
+    --runtime=30 --time_based
+```
+
+When the bench's reads per second stop rising with the permit count while
+fio's keep rising, check CPU use first: decoding and task scheduling can be the
+bound. With CPU to spare, the gap points at the read path rather than the disk.
+
+The sweep measures single-key `get`s only. A fetch answer, anti-entropy or a
+state transfer reads a batch of records one after another under one permit,
+`get_many` keeps at most 8 spilled reads in flight per call, and the disk read
+a conflict resolution makes takes no permit, so `read_concurrency` does not
+bound it.
+
 ## Container memory limits
 
 Set a container's memory limit above the resident set the tables above
