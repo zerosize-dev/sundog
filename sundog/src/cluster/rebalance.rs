@@ -232,11 +232,11 @@ fn cold_round(
     }
 }
 
-/// Delay between retry passes over a group's whole donor list once every
-/// candidate has declined or failed once: long enough for both sides'
-/// `refresh_task`s to have a real chance at converging their views before
-/// trying again. A leaving node waits the same delay between a failed
-/// hand-off round and its retry.
+/// The shortest wait between two passes over a group's whole donor list,
+/// and the wait after a pass that every donor declined or that credited a
+/// part: long enough for both sides' `refresh_task`s to have a real chance
+/// at converging their views before trying again. A leaving node waits the
+/// same delay between a failed hand-off round and its retry.
 pub(super) const GROUP_RETRY_BACKOFF: Duration = Duration::from_millis(100);
 
 /// The longest wait between two passes over a group's donors
@@ -267,6 +267,34 @@ pub(super) const fn fruitless_after(fruitless: u32, failed: bool, credited: bool
         fruitless.saturating_add(1)
     } else {
         0
+    }
+}
+
+/// Waits `wait` between two passes over a group's donors, and answers
+/// whether a view other than the one hashing to `view_hash` is published by
+/// then: at once when one already is, and as soon as one is while the wait
+/// runs. This node plans its pulls against the published view from then on,
+/// so the caller ends its pull instead of making another pass. With
+/// `ownership`'s publisher gone no view follows, and the whole `wait` runs.
+pub(super) async fn view_moves_within(
+    ownership: &OwnershipTracker,
+    view_hash: u64,
+    wait: Duration,
+) -> bool {
+    let mut views = ownership.subscribe();
+    let moved = async {
+        if views
+            .wait_for(|view| view.view_hash() != view_hash)
+            .await
+            .is_err()
+        {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = moved => true,
+        () = tokio::time::sleep(wait) => false,
     }
 }
 
@@ -305,12 +333,13 @@ fn settle_all_cold(
 /// `refresh_task`s converge after a membership change (see
 /// [`crate::store::ShardOps::ae_peer_filter`]), so an all-declined pass
 /// retries after [`GROUP_RETRY_BACKOFF`] rather than giving up, unless this
-/// node's own view has moved past `view_hash`: then no donor ever agrees,
-/// and the pull answers [`GroupPull::Superseded`] for the caller to
-/// replan against the current view. A pass in which a donor's transfer
-/// fails and no part is credited is followed by a longer wait each time
-/// ([`group_retry_delay`]). A group every donor keeps declining
-/// as cold settles by [`settle_all_cold`] once
+/// node's own view has moved past `view_hash`: then a donor declines once
+/// its own view has moved as well, and the pull answers
+/// [`GroupPull::Superseded`] for the caller to replan against the current
+/// view. A pass in which a donor's transfer fails and no part is credited
+/// is followed by a longer wait each time ([`group_retry_delay`]), and a
+/// view published during any wait ends it ([`view_moves_within`]). A group
+/// every donor keeps declining as cold settles by [`settle_all_cold`] once
 /// [`converge_with_cold_donors`] reaches every donor. That settle rests on
 /// the planned view's donors, so it marks its parts only while that view is
 /// the published one, and otherwise answers [`GroupPull::Superseded`].
@@ -427,12 +456,11 @@ async fn pull_one_group(
         } else {
             all_cold_passes = 0;
         }
-        if ownership.current().view_hash() != view_hash {
+        fruitless = fruitless_after(fruitless, failed, credited.len() > credited_before);
+        if view_moves_within(ownership, view_hash, group_retry_delay(fruitless)).await {
             tracing::debug!(cache = %cache, "ownership view moved mid-pull; this pull is superseded");
             return GroupPull::Superseded;
         }
-        fruitless = fruitless_after(fruitless, failed, credited.len() > credited_before);
-        tokio::time::sleep(group_retry_delay(fruitless)).await;
     }
 }
 

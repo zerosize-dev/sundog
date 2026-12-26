@@ -137,6 +137,13 @@ pub(crate) struct BucketPullHandler {
     /// When `true`, the donor holds every requested id back: each stream
     /// ends unfinished, as one does whose donor cannot read a key.
     pub(crate) holds_back: bool,
+    /// When `true`, the donor finishes the lowest requested id and holds the
+    /// rest back: each stream that asks for more than one id credits one and
+    /// ends unfinished.
+    pub(crate) holds_back_but_first: bool,
+    /// Called from `st_bucket_chunks` with the number of requests so far,
+    /// this one included.
+    pub(crate) on_request: Option<Box<dyn Fn(usize) + Send + Sync>>,
 }
 
 impl BucketPullHandler {
@@ -232,10 +239,12 @@ impl RequestHandler for BucketPullHandler {
     }
 
     /// The trait's default, with the stream's `holds_back` answering this
-    /// handler's flag for every id.
+    /// handler's flags: every id under `holds_back`, every id but the lowest
+    /// under `holds_back_but_first`.
     #[allow(private_interfaces, reason = "see RequestHandler::fetch's doc comment")]
     fn st_serve(&self, cache: SmolStr, ids: Vec<u16>, view_hash: u64) -> BoxFuture<'_, StServe> {
-        let holds_back = self.holds_back;
+        let (every, but_first) = (self.holds_back, self.holds_back_but_first);
+        let first = ids.iter().copied().min();
         Box::pin(async move {
             if !self.st_buckets_available(cache.clone(), view_hash).await {
                 return StServe::Stale {
@@ -250,7 +259,7 @@ impl RequestHandler for BucketPullHandler {
                 chunks: self.st_bucket_chunks(cache, ids.clone()),
                 order: ids,
                 parts,
-                holds_back: Box::new(move |_| holds_back),
+                holds_back: Box::new(move |id| every || (but_first && Some(id) != first)),
             }
         })
     }
@@ -260,10 +269,17 @@ impl RequestHandler for BucketPullHandler {
         _cache: SmolStr,
         buckets: Vec<u16>,
     ) -> BoxStream<'static, (u16, Vec<WireRecord>)> {
-        self.requested
-            .lock()
-            .expect("invariant: fixture mutex is never poisoned")
-            .push(buckets);
+        let asked = {
+            let mut requested = self
+                .requested
+                .lock()
+                .expect("invariant: fixture mutex is never poisoned");
+            requested.push(buckets);
+            requested.len()
+        };
+        if let Some(on_request) = &self.on_request {
+            on_request(asked);
+        }
         let chunks = futures::stream::iter(self.chunks.clone());
         if self.stall_after {
             Box::pin(chunks.chain(futures::stream::pending()))

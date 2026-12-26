@@ -1004,9 +1004,11 @@ impl ResidencySet {
     /// single point where this node starts trusting both a local miss and a
     /// local hit in these parts. Every site that decides a part is ready to
     /// serve makes these marks: through [`PullTicket::mark_serving`] where a
-    /// donor's records vouch for the part, and through
+    /// donor's records vouch for the part, through
     /// [`ResidencySet::mark_serving_under`] or
-    /// [`PullTicket::mark_serving_under`] where a view alone does. A part the
+    /// [`PullTicket::mark_serving_under`] where a view alone does, and
+    /// through [`ResidencySet::mark_planned_serving`] where the warm-up
+    /// gives up waiting for its donors. A part the
     /// latest published view does not own keeps its marks: whatever landed
     /// for it went through the inbound guard to its current owners, and a
     /// view that owns it again pulls it again. A part declared serving
@@ -1015,7 +1017,7 @@ impl ResidencySet {
         not(test),
         expect(
             dead_code,
-            reason = "every production mark goes through a pull ticket or a view's gate; tests mark parts serving directly"
+            reason = "every production mark goes through a pull ticket, a view's gate or the warm-up's give-up; tests mark parts serving directly"
         )
     )]
     pub(crate) fn mark_serving(&self, parts: &[PartId]) {

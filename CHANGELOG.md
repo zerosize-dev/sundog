@@ -24,9 +24,10 @@ All notable changes to this project are documented in this file. Format follows
   `state_transfer_budget`. The part is still served without the key where the
   background warm-up that follows such an `open` gives up, and where every
   donor declines the request as cold. A pass over a part's donors that fails
-  and credits no part is followed by a longer wait each time, from 100 ms up
-  to 1 s, so a donor that keeps failing is asked once a second. No wire
-  change.
+  and credits no part is followed by a longer wait each time, from 200 ms up
+  to 1 s, so a donor that keeps failing is asked once a second; any other
+  pass keeps the 100 ms wait, and a view published during a wait ends it. No
+  wire change.
 - **A write no peer takes costs no disk read.** The fan-out read a spilled
   write's value back before it looked for a recipient, so a lone
   `Replicated` or merging `Invalidation` node and a `Distributed` sole owner

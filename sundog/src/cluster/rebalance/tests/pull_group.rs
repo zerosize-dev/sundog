@@ -713,10 +713,10 @@ fn fruitless_after_counts_the_failed_passes_in_a_row_that_credit_nothing() {
 }
 
 /// A donor that holds every id back fails each pass, and no part is
-/// credited: the passes come further apart each time. Counted over one
-/// second from the second request on, the waits are 400 ms and 800 ms, so two
-/// more requests arrive where [`GROUP_RETRY_BACKOFF`] alone gives about ten.
-/// A slow runner makes the count smaller, never larger.
+/// credited: the passes come further apart each time. The waits after the
+/// second request are 400 ms and 800 ms, so one more request arrives within
+/// a second of it where [`GROUP_RETRY_BACKOFF`] alone gives about ten. The
+/// bound of three leaves room for a test task that wakes late.
 #[tokio::test]
 async fn pull_one_group_waits_longer_between_passes_a_failing_donor_keeps_fruitless() {
     use crate::cluster::test_support::wait_until;
@@ -775,6 +775,252 @@ async fn pull_one_group_waits_longer_between_passes_a_failing_donor_keeps_fruitl
 
     assert!(more <= 3, "{more} more requests within a second");
     assert!(residency.is_cold(part), "no part is credited");
+
+    donor.shutdown().await;
+    requester.shutdown().await;
+}
+
+/// A donor that finishes one id of each request and holds the rest back
+/// fails every pass but the last, and each pass credits a part: the passes
+/// stay [`GROUP_RETRY_BACKOFF`] apart. Were such a pass counted fruitless,
+/// every wait from the third on would be 800 ms or more, so no gap after the
+/// second would be under 400 ms. Here a gap is that long only when the
+/// runner stalls, and all of them only when it stalls throughout.
+#[tokio::test]
+async fn pull_one_group_keeps_the_short_wait_while_each_failed_pass_credits_a_part() {
+    use crate::net::test_support::{BucketPullHandler, peer_at, spawn_mesh};
+
+    let cache = SmolStr::new("prices");
+    let (donor_node, requester_node) = (NodeId::from(163), NodeId::from(164));
+    let modes: crate::membership::CacheModes = std::collections::HashMap::new();
+    let k = NonZeroU8::new(2).expect("nonzero");
+    let (ownership, _tx) = OwnershipTracker::seed(requester_node, &[], &modes, &cache, k);
+    let view_hash = ownership.current().view_hash();
+    let asked_at = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let donor_handler = Arc::new(BucketPullHandler {
+        view_hash,
+        holds_back_but_first: true,
+        on_request: Some(Box::new({
+            let asked_at = Arc::clone(&asked_at);
+            move |_| {
+                asked_at
+                    .lock()
+                    .expect("fixture mutex")
+                    .push(std::time::Instant::now());
+            }
+        })),
+        ..Default::default()
+    });
+    let (donor, _donor_inbound) = spawn_mesh(donor_node, Arc::clone(&donor_handler) as _).await;
+    let (requester, _requester_inbound) =
+        spawn_mesh(requester_node, Arc::new(BucketPullHandler::default())).await;
+    requester.update_peers(vec![peer_at(donor_node, donor.local_addr())]);
+
+    let parts: Vec<PartId> = (0..8).map(|bucket| PartId::new(bucket, 0)).collect();
+    let residency = Arc::new(ResidencySet::new());
+    residency.mark_cold(&parts);
+    let ticket = residency.open_pull();
+
+    let pull = pull_one_group(
+        &owned_shard(&ownership, &residency),
+        &requester,
+        &cache,
+        &ownership,
+        &ticket,
+        vec![donor_node],
+        parts.clone(),
+        (Granularity::Part, view_hash),
+        Duration::from_secs(5),
+    )
+    .await;
+
+    assert_eq!(pull, GroupPull::Landed(8));
+    assert!(parts.iter().all(|&part| !residency.is_cold(part)));
+    let asked: Vec<usize> = donor_handler
+        .requested
+        .lock()
+        .expect("fixture mutex")
+        .iter()
+        .map(Vec::len)
+        .collect();
+    assert_eq!(
+        asked,
+        vec![8, 7, 6, 5, 4, 3, 2, 1],
+        "each pass credits the one id the donor finishes"
+    );
+    let asked_at = asked_at.lock().expect("fixture mutex").clone();
+    let shortest = asked_at
+        .windows(2)
+        .skip(2)
+        .map(|pair| pair[1].duration_since(pair[0]))
+        .min()
+        .expect("eight requests leave five gaps after the second");
+    assert!(
+        shortest < Duration::from_millis(400),
+        "the shortest gap after the second is {shortest:?}"
+    );
+
+    donor.shutdown().await;
+    requester.shutdown().await;
+}
+
+#[tokio::test]
+async fn view_moves_within_runs_the_whole_wait_under_the_planned_view() {
+    let cache = SmolStr::new("prices");
+    let modes: crate::membership::CacheModes = std::collections::HashMap::new();
+    let k = NonZeroU8::new(2).expect("nonzero");
+    let (ownership, _tx) = OwnershipTracker::seed(NodeId::from(171), &[], &modes, &cache, k);
+    let view_hash = ownership.current().view_hash();
+    let wait = Duration::from_millis(50);
+
+    let started = tokio::time::Instant::now();
+    assert!(!view_moves_within(&ownership, view_hash, wait).await);
+    assert!(started.elapsed() >= wait);
+}
+
+#[tokio::test]
+async fn view_moves_within_answers_at_once_for_a_view_already_moved() {
+    let cache = SmolStr::new("prices");
+    let me = NodeId::from(172);
+    let modes: crate::membership::CacheModes = std::collections::HashMap::new();
+    let k = NonZeroU8::new(2).expect("nonzero");
+    let (ownership, tx) = OwnershipTracker::seed(me, &[], &modes, &cache, k);
+    let view_hash = ownership.current().view_hash();
+    tx.send(Arc::new(view(me, vec![me, NodeId::from(173)], 2)))
+        .expect("tracker keeps the channel");
+
+    let moved = tokio::time::timeout(
+        Duration::from_secs(30),
+        view_moves_within(&ownership, view_hash, Duration::from_secs(3600)),
+    )
+    .await
+    .expect("a view already moved ends the wait");
+    assert!(moved);
+}
+
+#[tokio::test]
+async fn view_moves_within_ends_its_wait_when_a_view_is_published() {
+    let cache = SmolStr::new("prices");
+    let me = NodeId::from(174);
+    let modes: crate::membership::CacheModes = std::collections::HashMap::new();
+    let k = NonZeroU8::new(2).expect("nonzero");
+    let (ownership, tx) = OwnershipTracker::seed(me, &[], &modes, &cache, k);
+    let view_hash = ownership.current().view_hash();
+    let (entered, waiting) = tokio::sync::oneshot::channel::<()>();
+    let wait = tokio::spawn({
+        let ownership = ownership.clone();
+        async move {
+            let _ = entered.send(());
+            view_moves_within(&ownership, view_hash, Duration::from_secs(3600)).await
+        }
+    });
+    waiting.await.expect("the wait starts");
+    // Re-publishing the planned view wakes the wait and does not end it.
+    tx.send(ownership.current())
+        .expect("tracker keeps the channel");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!wait.is_finished(), "the planned view is still published");
+
+    tx.send(Arc::new(view(me, vec![me, NodeId::from(175)], 2)))
+        .expect("tracker keeps the channel");
+    let moved = tokio::time::timeout(Duration::from_secs(30), wait)
+        .await
+        .expect("a published view ends the wait")
+        .expect("the wait does not panic");
+    assert!(moved);
+}
+
+#[tokio::test]
+async fn view_moves_within_runs_the_whole_wait_once_the_publisher_is_gone() {
+    let cache = SmolStr::new("prices");
+    let modes: crate::membership::CacheModes = std::collections::HashMap::new();
+    let k = NonZeroU8::new(2).expect("nonzero");
+    let (ownership, tx) = OwnershipTracker::seed(NodeId::from(176), &[], &modes, &cache, k);
+    let view_hash = ownership.current().view_hash();
+    drop(tx);
+    let wait = Duration::from_millis(50);
+
+    let started = tokio::time::Instant::now();
+    assert!(!view_moves_within(&ownership, view_hash, wait).await);
+    assert!(started.elapsed() >= wait);
+}
+
+/// A view published while the pull waits between passes ends the pull
+/// without another pass. The donor's third request schedules the publish
+/// 300 ms on, inside the 800 ms wait that follows the pass. The pull and the
+/// publisher are each a task of their own, and the publisher's timer has the
+/// earlier deadline, so a runner that wakes after both deadlines still runs
+/// the publisher first. A pass that outlasts the 300 ms meets the view as
+/// its wait starts, and still asks no more.
+#[tokio::test]
+async fn pull_one_group_ends_on_a_view_published_during_its_wait() {
+    use crate::net::test_support::{BucketPullHandler, peer_at, spawn_mesh};
+
+    let cache = SmolStr::new("prices");
+    let (donor_node, requester_node) = (NodeId::from(165), NodeId::from(166));
+    let modes: crate::membership::CacheModes = std::collections::HashMap::new();
+    let k = NonZeroU8::new(2).expect("nonzero");
+    let (ownership, tx) = OwnershipTracker::seed(requester_node, &[], &modes, &cache, k);
+    let view_hash = ownership.current().view_hash();
+    let tx = Arc::new(tx);
+    let newer = Arc::new(view(requester_node, vec![requester_node, donor_node], 2));
+    let donor_handler = Arc::new(BucketPullHandler {
+        view_hash,
+        holds_back: true,
+        on_request: Some(Box::new({
+            let (tx, newer) = (Arc::clone(&tx), Arc::clone(&newer));
+            move |asked| {
+                if asked == 3 {
+                    let (tx, newer) = (Arc::clone(&tx), Arc::clone(&newer));
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        let _ = tx.send(newer);
+                    });
+                }
+            }
+        })),
+        ..Default::default()
+    });
+    let (donor, _donor_inbound) = spawn_mesh(donor_node, Arc::clone(&donor_handler) as _).await;
+    let (requester, _requester_inbound) =
+        spawn_mesh(requester_node, Arc::new(BucketPullHandler::default())).await;
+    requester.update_peers(vec![peer_at(donor_node, donor.local_addr())]);
+
+    let part = PartId::new(3, 0);
+    let residency = Arc::new(ResidencySet::new());
+    residency.mark_cold(&[part]);
+
+    let pull = tokio::spawn({
+        let (requester, cache, ownership) = (requester.clone(), cache.clone(), ownership.clone());
+        let shard = owned_shard(&ownership, &residency);
+        let ticket = residency.open_pull();
+        async move {
+            pull_one_group(
+                &shard,
+                &requester,
+                &cache,
+                &ownership,
+                &ticket,
+                vec![donor_node],
+                vec![part],
+                (Granularity::Part, view_hash),
+                Duration::from_secs(5),
+            )
+            .await
+        }
+    });
+    let pull = tokio::time::timeout(Duration::from_secs(30), pull)
+        .await
+        .expect("the published view ends the pull")
+        .expect("the pull does not panic");
+
+    assert_eq!(pull, GroupPull::Superseded);
+    assert_eq!(
+        donor_handler.requested.lock().expect("fixture mutex").len(),
+        3,
+        "no pass follows the publish"
+    );
+    assert!(residency.is_cold(part));
 
     donor.shutdown().await;
     requester.shutdown().await;
