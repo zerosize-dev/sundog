@@ -38,6 +38,7 @@ mod get_many;
 mod invalidation_fold;
 mod merge_cap;
 mod merge_expiry;
+mod merge_metrics;
 mod merge_sequenced;
 mod merging;
 mod ownership;

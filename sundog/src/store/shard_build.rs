@@ -17,8 +17,8 @@ use super::shard_oversize::SyncSkips;
 use super::skew_hold::{SKEW_HOLD_MAX_BYTES, SKEW_HOLD_MAX_RECORDS, SkewHold};
 use super::{
     BUCKET_COUNT, CeilingRefusals, CompactionBounds, ConflictResolver, FanOutQueue, LwwResolver,
-    Merged, Mode, PendingMergeStripe, Quiescence, RecordView, Shard, SharedWeigher, Weigher,
-    Winner, crdt, duration_ms, load, now_ms, read_timing,
+    MergeWindowMetrics, Merged, Mode, PendingMergeStripe, Quiescence, RecordView, Shard,
+    SharedWeigher, Weigher, Winner, crdt, duration_ms, load, now_ms, read_timing,
 };
 use crate::config::ClusterConfig;
 use crate::hlc::{Hlc, HlcClock};
@@ -190,6 +190,7 @@ where
             fan_out_backlog_capacity: ClusterConfig::default().fan_out_backlog_capacity,
             fan_out_wait_timeout: ClusterConfig::default().fan_out_wait_timeout,
             merge_window: Duration::ZERO,
+            merge_metrics: None,
             pending_merges: (0..BUCKET_COUNT)
                 .map(|_| StdMutex::new(PendingMergeStripe::new()))
                 .collect::<Vec<_>>()
@@ -377,10 +378,12 @@ where
     /// default, applies every `merge` call at once. A raw setter that
     /// trusts the caller to have already checked the resolver merges;
     /// [`crate::cache::CacheBuilder::merge_coalesce_window`] is the
-    /// validated entry point.
+    /// validated entry point. A non-zero window registers
+    /// `sundog_merge_pending{cache}` and `sundog_merge_flushed_total{cache}`.
     #[must_use]
     pub fn with_merge_coalesce_window(mut self, window: Duration) -> Self {
         self.merge_window = window;
+        self.merge_metrics = (!window.is_zero()).then(|| MergeWindowMetrics::new(&self.name));
         self
     }
 

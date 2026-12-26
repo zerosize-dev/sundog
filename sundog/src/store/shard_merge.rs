@@ -18,6 +18,7 @@ use serde::de::DeserializeOwned;
 use super::crdt::WriterId;
 use super::engine::{Fold, fold_sides};
 use super::shard_oversize::Refused;
+use super::shard_skew::gauge_value;
 use super::{
     Incoming, Merged, PendingMerge, PendingMergeStripe, RecordView, Shard, Winner, duration_ms,
     encode_key, engine,
@@ -464,7 +465,7 @@ where
                     ver,
                     deadline_key: (deadline_ms, seq),
                 });
-                self.pending_merge_count.fetch_add(1, Ordering::AcqRel);
+                self.count_fold_opened();
                 drop(stripe);
                 self.merge_wake.notify_one();
             }
@@ -597,8 +598,12 @@ where
     /// owners. Pushes onto the fan-out queue without awaiting room first,
     /// unlike `Shard::merge`'s immediate-apply branch: this runs from the
     /// merge-coalesce sweep, from [`Shard::seal_for_close`] and from `Drop`,
-    /// where no async runtime may be left to await on.
+    /// where no async runtime may be left to await on. Each call counts in
+    /// `sundog_merge_flushed_total`, whatever the apply then decides.
     pub(super) fn flush_one_pending_merge(&self, key: K, pending: PendingMerge<V>) {
+        if let Some(m) = &self.merge_metrics {
+            m.flushed.increment(1);
+        }
         let incoming = Incoming::Put {
             value: pending.value,
             expires_at_ms: pending.expires_at_ms,
@@ -623,6 +628,31 @@ where
     /// before they encode or lock anything.
     fn has_pending_merges(&self) -> bool {
         self.pending_merge_count.load(Ordering::Acquire) != 0
+    }
+
+    /// Counts a fold that has opened. With [`Shard::count_folds_taken`], the
+    /// only writer of `pending_merge_count`, so the count and
+    /// `sundog_merge_pending` move together. The gauge moves by deltas, so
+    /// concurrent stripes cannot publish their totals out of order. The caller
+    /// holds the fold's stripe lock, so no take of the fold is counted first.
+    fn count_fold_opened(&self) {
+        self.pending_merge_count.fetch_add(1, Ordering::AcqRel);
+        if let Some(m) = &self.merge_metrics {
+            m.pending.increment(1.0);
+        }
+    }
+
+    /// Counts `taken` folds that have left their stripes, flushed or
+    /// discarded; see [`Shard::count_fold_opened`].
+    fn count_folds_taken(&self, taken: usize) {
+        // A flush of every stripe mostly takes nothing.
+        if taken == 0 {
+            return;
+        }
+        self.pending_merge_count.fetch_sub(taken, Ordering::AcqRel);
+        if let Some(m) = &self.merge_metrics {
+            m.pending.decrement(gauge_value(taken));
+        }
     }
 
     /// Test-only: sets `hook` to run once, in the first flush that has taken
@@ -669,7 +699,7 @@ where
         }
         let taken = stripe.remove(key);
         if taken.is_some() {
-            self.pending_merge_count.fetch_sub(1, Ordering::AcqRel);
+            self.count_folds_taken(1);
         }
         taken
     }
@@ -775,8 +805,7 @@ where
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             let due = select(&mut stripe);
-            self.pending_merge_count
-                .fetch_sub(due.len(), Ordering::AcqRel);
+            self.count_folds_taken(due.len());
             due
         };
         #[cfg(test)]
@@ -819,7 +848,7 @@ where
                 keys.extend(kept);
                 for key in flush {
                     if let Some(entry) = stripe.remove(&key) {
-                        self.pending_merge_count.fetch_sub(1, Ordering::AcqRel);
+                        self.count_folds_taken(1);
                         forwarded.push((key, entry));
                     }
                 }

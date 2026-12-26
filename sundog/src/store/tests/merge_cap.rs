@@ -90,11 +90,14 @@ async fn stored_record(s: &Shard<u32, Vec<u8>>) -> Option<WireRecord> {
         .next()
 }
 
-/// Reads the counters a recorder holds. A snapshot resets the counters it
-/// reads, so this keeps running totals.
+/// A counter's name and `reason` label.
+type Series = (String, Option<String>);
+
+/// Reads the counters a recorder holds for the `test` cache. A snapshot resets
+/// every counter, so each one adds them all to running totals.
 struct Counted {
     snapshotter: Snapshotter,
-    totals: Mutex<HashMap<String, u64>>,
+    totals: Mutex<HashMap<Series, u64>>,
 }
 
 impl Counted {
@@ -107,32 +110,36 @@ impl Counted {
 
     /// The total of `name{cache="test", reason}` so far, 0 while the series
     /// does not exist.
-    fn total(&self, name: &str, reason: &str) -> u64 {
+    fn total(&self, name: &str, reason: Option<&str>) -> u64 {
         let mut totals = self.totals.lock().expect("lock");
         for (key, _, _, value) in self.snapshotter.snapshot().into_vec() {
-            let labelled = |label: &str, expected: &str| {
+            let label = |label: &str| {
                 key.key()
                     .labels()
-                    .any(|l| l.key() == label && l.value() == expected)
+                    .find(|l| l.key() == label)
+                    .map(|l| l.value().to_owned())
             };
-            if key.key().name() != name || !labelled("cache", "test") || !labelled("reason", reason)
+            if let DebugValue::Counter(n) = value
+                && label("cache").as_deref() == Some("test")
             {
-                continue;
+                let series = (key.key().name().to_owned(), label("reason"));
+                *totals.entry(series).or_default() += n;
             }
-            let DebugValue::Counter(n) = value else {
-                panic!("a counter, got {value:?}");
-            };
-            *totals.entry(name.to_owned()).or_default() += n;
         }
-        totals.get(name).copied().unwrap_or(0)
+        let series = (name.to_owned(), reason.map(str::to_owned));
+        totals.get(&series).copied().unwrap_or(0)
     }
 
     fn refused(&self) -> u64 {
-        self.total("sundog_merge_refused_total", "too_large")
+        self.total("sundog_merge_refused_total", Some("too_large"))
     }
 
     fn skipped(&self) -> u64 {
-        self.total("sundog_sync_skipped_total", "too_large")
+        self.total("sundog_sync_skipped_total", Some("too_large"))
+    }
+
+    fn flushed(&self) -> u64 {
+        self.total("sundog_merge_flushed_total", None)
     }
 }
 
@@ -869,6 +876,11 @@ async fn a_fold_that_overflows_the_stored_value_is_refused_at_its_flush_where_it
         "the stored value is as it was"
     );
     assert_eq!(counted.refused(), 1);
+    assert_eq!(
+        counted.flushed(),
+        2,
+        "the stored fold and the refused one both left their window"
+    );
     let [hash, len] = key_fields("key", 1);
     warnings.assert_one(&["frame limit", &hash, &len]);
 }

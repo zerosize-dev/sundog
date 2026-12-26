@@ -559,7 +559,7 @@ pub(crate) async fn tombstone_ignored_pin_metrics() {
 
 /// A resolver over byte vectors whose merge appends the incoming vector to
 /// the stored one, and clears the value when the incoming one is empty.
-struct ConcatResolver;
+pub(crate) struct ConcatResolver;
 
 impl ConflictResolver for ConcatResolver {
     fn winner(&self, _key: &[u8], a: RecordView<'_>, b: RecordView<'_>) -> Winner {

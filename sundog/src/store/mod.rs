@@ -505,6 +505,24 @@ impl CeilingRefusals {
     }
 }
 
+/// A coalescing shard's `sundog_merge_pending{cache}` and
+/// `sundog_merge_flushed_total{cache}` handles, created once like `hits`.
+struct MergeWindowMetrics {
+    /// Folds waiting in their window.
+    pending: metrics::Gauge,
+    /// Folds taken out of their window to be applied or forwarded.
+    flushed: metrics::Counter,
+}
+
+impl MergeWindowMetrics {
+    fn new(cache: &str) -> Self {
+        Self {
+            pending: metrics::gauge!("sundog_merge_pending", "cache" => cache.to_string()),
+            flushed: metrics::counter!("sundog_merge_flushed_total", "cache" => cache.to_string()),
+        }
+    }
+}
+
 /// A typed named cache: an `engine::Engine` of `K -> V` plus the
 /// version-and-conflict machinery that backs [`ShardOps`]. The typed `Cache<K,
 /// V>` handle users hold (`crate::cache`) wraps `Arc<Shard<K, V>>`.
@@ -612,6 +630,9 @@ where
     /// `crate::cache::CacheBuilder::merge_coalesce_window` is the validated
     /// entry point that sets this through a merging resolver only.
     merge_window: Duration,
+    /// Registered by [`Shard::with_merge_coalesce_window`] for a non-zero
+    /// window only, so a cache with no window exports neither series.
+    merge_metrics: Option<MergeWindowMetrics>,
     /// Keys with an in-flight [`Shard::merge`] fold not yet applied, split
     /// into [`BUCKET_COUNT`] independently locked stripes by the same
     /// `xxh3(key_bytes)`-derived index [`engine::stripe_index_from_hash`]

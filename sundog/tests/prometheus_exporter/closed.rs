@@ -1,8 +1,9 @@
 //! The gauges of a closed cache and of a shut-down cluster read 0.
 
-use crate::pins::SKEW_HOLD_PIN_CAPACITY;
+use crate::pins::{ConcatResolver, SKEW_HOLD_PIN_CAPACITY};
 use crate::support::{scrape_metrics, scraped_metric_value, scraped_unlabelled_value};
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 use sundog::{Cache, Cluster, Mode};
 
@@ -105,6 +106,7 @@ pub(crate) async fn closed_cache_gauge_pins(cluster: &Cluster, metrics_addr: Soc
     }
 
     closed_fan_out_gauge_pins(cluster, metrics_addr, &body).await;
+    merge_window_metric_pins(cluster, metrics_addr).await;
     #[cfg(feature = "spill")]
     closed_spill_gauge_pins(cluster, metrics_addr).await;
 
@@ -184,6 +186,60 @@ async fn closed_fan_out_gauge_pins(cluster: &Cluster, metrics_addr: SocketAddr, 
         Some(0.0),
         "sundog_fan_out_backlog reads 0 once the cache is closed; body:\n{body}"
     );
+}
+
+/// Pins `sundog_merge_pending` and `sundog_merge_flushed_total` for a `Local`
+/// cache with an hour-long window, so no fold flushes before the close, and
+/// pins that the windowless `closed-gauge-pin` exports neither. Both handles
+/// move in the calling task, so one scrape reads each step.
+async fn merge_window_metric_pins(cluster: &Cluster, metrics_addr: SocketAddr) {
+    let cache = cluster
+        .cache::<u32, Vec<u8>>("merge-window-pin")
+        .mode(Mode::Local)
+        .resolver(Arc::new(ConcatResolver))
+        .merge_coalesce_window(Duration::from_secs(3600))
+        .open()
+        .await
+        .expect("coalescing cache opens");
+    for key in [0, 1, 2, 0] {
+        cache.merge(key, vec![1]).await.expect("merge");
+    }
+    cache.remove(&2).await.expect("remove");
+    let read = |body: &str, metric: &str, cache: &str| {
+        scraped_metric_value(body, metric, &[("cache", cache)])
+    };
+
+    let body = scrape_metrics(metrics_addr).await.expect("scrape");
+    assert_eq!(
+        read(&body, "sundog_merge_pending", "merge-window-pin"),
+        Some(2.0),
+        "one fold for each key, and none for the removed one; body:\n{body}"
+    );
+    assert_eq!(
+        read(&body, "sundog_merge_flushed_total", "merge-window-pin"),
+        Some(0.0),
+        "nothing has flushed; body:\n{body}"
+    );
+
+    cache.close().await;
+    let body = scrape_metrics(metrics_addr).await.expect("scrape");
+    assert_eq!(
+        read(&body, "sundog_merge_pending", "merge-window-pin"),
+        Some(0.0),
+        "the close flushed every fold; body:\n{body}"
+    );
+    assert_eq!(
+        read(&body, "sundog_merge_flushed_total", "merge-window-pin"),
+        Some(2.0),
+        "the removed fold was discarded, not flushed; body:\n{body}"
+    );
+    for metric in ["sundog_merge_pending", "sundog_merge_flushed_total"] {
+        assert_eq!(
+            read(&body, metric, "closed-gauge-pin"),
+            None,
+            "a cache with no window exports no {metric}; body:\n{body}"
+        );
+    }
 }
 
 /// Closes a spill cache that holds spilled entries and pins

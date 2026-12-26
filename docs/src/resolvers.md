@@ -266,7 +266,9 @@ that fits. Do it before a membership change moves the part.
   it, a crash loses it, a graceful `Cache::close` or `Cluster::shutdown`
   sends it, and the flushed record carries the version of its last call.
   `insert` never waits in a window, and `open` refuses a nonzero window for a
-  resolver that does not merge.
+  resolver that does not merge. The `sundog_merge_pending` gauge and
+  `sundog_merge_flushed_total` counter show how many keys are waiting and how
+  fast folds leave the window.
 - **The value grows with its writers.** Each writer, one run of one node,
   owns a slot, so every restart adds one. The slots of writers whose node is
   gone longer than `ClusterConfig::crdt_retire_after`, 24 hours by default,

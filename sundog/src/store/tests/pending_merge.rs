@@ -13,7 +13,7 @@ fn coalescing_shard() -> Shard<u32, u32> {
         .with_merge_coalesce_window(WINDOW)
 }
 
-fn tombstone_record(key: u32, ver: Hlc) -> WireRecord {
+pub(super) fn tombstone_record(key: u32, ver: Hlc) -> WireRecord {
     WireRecord {
         key: key_bytes(&key),
         value: None,
@@ -398,7 +398,7 @@ async fn a_remove_of_a_key_nothing_pends_for_leaves_other_folds_alone() {
 
 /// A `Mode::Distributed` shard of five nodes that coalesces `merge` calls
 /// through [`SumResolver`], with a key it owns and one it does not.
-fn distributed_coalescing_shard() -> (Shard<u32, u32>, u32, u32) {
+pub(super) fn distributed_coalescing_shard() -> (Shard<u32, u32>, u32, u32) {
     let self_node = NodeId::from(1);
     let eligible = (1..=5u64).map(NodeId::from).collect::<Vec<_>>();
     let (s, view, _tx) =

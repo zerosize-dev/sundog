@@ -227,6 +227,10 @@ where
     /// node that crashes loses the folds pending in its windows, up to one
     /// window of merges per key.
     ///
+    /// With a nonzero window the cache exports `sundog_merge_pending{cache}`,
+    /// the folds waiting, and `sundog_merge_flushed_total{cache}`, the folds
+    /// that left their window to be applied or forwarded.
+    ///
     /// [`CacheBuilder::open`] returns
     /// [`CacheError::MergeWindowRequiresMergingResolver`] for a nonzero
     /// window combined with a resolver whose [`ConflictResolver::merges`]

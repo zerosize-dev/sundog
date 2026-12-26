@@ -16,6 +16,12 @@ All notable changes to this project are documented in this file. Format follows
   flush that drops the value reports only through the counter. The counter
   counts attempts, so a record that anti-entropy sends again counts again. No
   wire change.
+- **Metrics for coalesced merges.** A cache with a `merge_coalesce_window`
+  exports `sundog_merge_pending{cache}`, the folds waiting in their window,
+  and `sundog_merge_flushed_total{cache}`, the folds that left their window to
+  be applied or forwarded. A fold that a remove, `clear` or newer tombstone
+  discards is not counted as flushed. A close flushes the waiting folds, and a
+  cache with no window exports neither series. No wire change.
 
 ### Fixed
 

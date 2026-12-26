@@ -47,12 +47,12 @@ impl DropReason {
     }
 }
 
-/// `len` as a gauge value.
+/// `len`, a count of things this node holds, as a gauge value.
 #[expect(
     clippy::cast_precision_loss,
-    reason = "a gauge only needs f64's exact-integer range, up to 2^53, far above the hold's caps"
+    reason = "a gauge only needs f64's exact-integer range, up to 2^53, far above any count this crate holds"
 )]
-fn gauge_value(len: usize) -> f64 {
+pub(super) fn gauge_value(len: usize) -> f64 {
     len as f64
 }
 
