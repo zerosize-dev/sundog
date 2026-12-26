@@ -17,7 +17,7 @@ use futures::stream::BoxStream;
 use smol_str::SmolStr;
 use tokio::sync::mpsc;
 
-use super::{AeServeOutcome, InboundMsg, Mesh, RequestHandler};
+use super::{AeServeOutcome, InboundMsg, Mesh, RequestHandler, StServe};
 use crate::config::ClusterConfig;
 use crate::membership::Peer;
 use crate::node::{NodeId, NodeName};
@@ -134,6 +134,9 @@ pub(crate) struct BucketPullHandler {
     /// When `true`, every anti-entropy digest exchange is declined as
     /// `Unavailable`, as a node that never opened the cache answers.
     pub(crate) ae_unavailable: bool,
+    /// When `true`, the donor holds every requested id back: each stream
+    /// ends unfinished, as one does whose donor cannot read a key.
+    pub(crate) holds_back: bool,
 }
 
 impl BucketPullHandler {
@@ -226,6 +229,30 @@ impl RequestHandler for BucketPullHandler {
     fn st_buckets_cold(&self, _cache: SmolStr, _buckets: Vec<u16>) -> BoxFuture<'_, bool> {
         let cold = self.cold;
         Box::pin(async move { cold })
+    }
+
+    /// The trait's default, with the stream's `holds_back` answering this
+    /// handler's flag for every id.
+    #[allow(private_interfaces, reason = "see RequestHandler::fetch's doc comment")]
+    fn st_serve(&self, cache: SmolStr, ids: Vec<u16>, view_hash: u64) -> BoxFuture<'_, StServe> {
+        let holds_back = self.holds_back;
+        Box::pin(async move {
+            if !self.st_buckets_available(cache.clone(), view_hash).await {
+                return StServe::Stale {
+                    responder_view_hash: self.ownership_view_hash(cache).unwrap_or(0),
+                };
+            }
+            if self.st_buckets_cold(cache.clone(), ids.clone()).await {
+                return StServe::Cold;
+            }
+            let parts = (ids.len() as u64).saturating_mul(crate::store::PART_COUNT as u64);
+            StServe::Stream {
+                chunks: self.st_bucket_chunks(cache, ids.clone()),
+                order: ids,
+                parts,
+                holds_back: Box::new(move |_| holds_back),
+            }
+        })
     }
 
     fn st_bucket_chunks(

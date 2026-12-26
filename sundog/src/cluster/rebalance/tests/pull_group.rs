@@ -688,3 +688,94 @@ async fn an_unavailable_responder_matches_no_part_and_is_not_unreached() {
     );
     assert_eq!(against, anti_entropy::RoundOutcome::Stale);
 }
+
+#[test]
+fn group_retry_delay_doubles_from_the_backoff_up_to_its_cap() {
+    let ms = Duration::from_millis;
+    assert_eq!(group_retry_delay(0), GROUP_RETRY_BACKOFF);
+    assert_eq!(group_retry_delay(1), ms(200));
+    assert_eq!(group_retry_delay(2), ms(400));
+    assert_eq!(group_retry_delay(3), ms(800));
+    assert_eq!(group_retry_delay(4), GROUP_RETRY_BACKOFF_MAX);
+    assert_eq!(group_retry_delay(31), GROUP_RETRY_BACKOFF_MAX);
+    assert_eq!(group_retry_delay(32), GROUP_RETRY_BACKOFF_MAX);
+    assert_eq!(group_retry_delay(u32::MAX), GROUP_RETRY_BACKOFF_MAX);
+}
+
+#[test]
+fn fruitless_after_counts_the_failed_passes_in_a_row_that_credit_nothing() {
+    assert_eq!(fruitless_after(0, true, false), 1);
+    assert_eq!(fruitless_after(3, true, false), 4);
+    assert_eq!(fruitless_after(u32::MAX, true, false), u32::MAX);
+    assert_eq!(fruitless_after(3, true, true), 0, "a credited part");
+    assert_eq!(fruitless_after(3, false, false), 0, "every donor declined");
+    assert_eq!(fruitless_after(3, false, true), 0);
+}
+
+/// A donor that holds every id back fails each pass, and no part is
+/// credited: the passes come further apart each time. Counted over one
+/// second from the second request on, the waits are 400 ms and 800 ms, so two
+/// more requests arrive where [`GROUP_RETRY_BACKOFF`] alone gives about ten.
+/// A slow runner makes the count smaller, never larger.
+#[tokio::test]
+async fn pull_one_group_waits_longer_between_passes_a_failing_donor_keeps_fruitless() {
+    use crate::cluster::test_support::wait_until;
+    use crate::net::test_support::{BucketPullHandler, peer_at, spawn_mesh};
+
+    let cache = SmolStr::new("prices");
+    let (donor_node, requester_node) = (NodeId::from(161), NodeId::from(162));
+    let modes: crate::membership::CacheModes = std::collections::HashMap::new();
+    let k = NonZeroU8::new(2).expect("nonzero");
+    let (ownership, _tx) = OwnershipTracker::seed(requester_node, &[], &modes, &cache, k);
+    let view_hash = ownership.current().view_hash();
+    let donor_handler = Arc::new(BucketPullHandler {
+        view_hash,
+        holds_back: true,
+        ..Default::default()
+    });
+    let (donor, _donor_inbound) = spawn_mesh(donor_node, Arc::clone(&donor_handler) as _).await;
+    let (requester, _requester_inbound) =
+        spawn_mesh(requester_node, Arc::new(BucketPullHandler::default())).await;
+    requester.update_peers(vec![peer_at(donor_node, donor.local_addr())]);
+
+    let part = PartId::new(3, 0);
+    let residency = Arc::new(ResidencySet::new());
+    residency.mark_cold(&[part]);
+    let requests = || donor_handler.requested.lock().expect("fixture mutex").len();
+
+    let pull = tokio::spawn({
+        let (requester, cache, ownership) = (requester.clone(), cache.clone(), ownership.clone());
+        let shard = owned_shard(&ownership, &residency);
+        let ticket = residency.open_pull();
+        async move {
+            pull_one_group(
+                &shard,
+                &requester,
+                &cache,
+                &ownership,
+                &ticket,
+                vec![donor_node],
+                vec![part],
+                (Granularity::Part, view_hash),
+                Duration::from_secs(5),
+            )
+            .await
+        }
+    });
+    wait_until(
+        Duration::from_secs(30),
+        "the donor is asked a second time",
+        async || requests() >= 2,
+    )
+    .await;
+    let asked = requests();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let more = requests() - asked;
+    pull.abort();
+
+    assert!(more <= 3, "{more} more requests within a second");
+    assert!(residency.is_cold(part), "no part is credited");
+
+    donor.shutdown().await;
+    requester.shutdown().await;
+}

@@ -239,6 +239,37 @@ fn cold_round(
 /// hand-off round and its retry.
 pub(super) const GROUP_RETRY_BACKOFF: Duration = Duration::from_millis(100);
 
+/// The longest wait between two passes over a group's donors
+/// ([`group_retry_delay`]).
+pub(super) const GROUP_RETRY_BACKOFF_MAX: Duration = Duration::from_secs(1);
+
+/// The wait before the next pass over a group's donors, after `fruitless`
+/// passes in a row ([`fruitless_after`]): [`GROUP_RETRY_BACKOFF`], doubled
+/// for each of them, up to [`GROUP_RETRY_BACKOFF_MAX`]. Each pass asks a donor
+/// that failed for the same parts again, and the donor sends again whatever
+/// of them it can read, so a donor that keeps failing, as one whose disk
+/// cannot read a key does, is asked once a second. Pure; unit tested
+/// directly.
+pub(super) fn group_retry_delay(fruitless: u32) -> Duration {
+    let factor = 1u32.checked_shl(fruitless).unwrap_or(u32::MAX);
+    GROUP_RETRY_BACKOFF
+        .saturating_mul(factor)
+        .min(GROUP_RETRY_BACKOFF_MAX)
+}
+
+/// The fruitless passes in a row once one more pass over a group's donors
+/// ends: one more when a donor's transfer `failed` and the pass `credited`
+/// no part, none otherwise. A pass every donor declines, as stale or as
+/// cold, is not fruitless: views converge and cold passes are counted within
+/// [`GROUP_RETRY_BACKOFF`] of each other. Pure; unit tested directly.
+pub(super) const fn fruitless_after(fruitless: u32, failed: bool, credited: bool) -> u32 {
+    if failed && !credited {
+        fruitless.saturating_add(1)
+    } else {
+        0
+    }
+}
+
 /// How one donor group's pull ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GroupPull {
@@ -276,7 +307,9 @@ fn settle_all_cold(
 /// retries after [`GROUP_RETRY_BACKOFF`] rather than giving up, unless this
 /// node's own view has moved past `view_hash`: then no donor ever agrees,
 /// and the pull answers [`GroupPull::Superseded`] for the caller to
-/// replan against the current view. A group every donor keeps declining
+/// replan against the current view. A pass in which a donor's transfer
+/// fails and no part is credited is followed by a longer wait each time
+/// ([`group_retry_delay`]). A group every donor keeps declining
 /// as cold settles by [`settle_all_cold`] once
 /// [`converge_with_cold_donors`] reaches every donor. That settle rests on
 /// the planned view's donors, so it marks its parts only while that view is
@@ -298,6 +331,7 @@ async fn pull_one_group(
 ) -> GroupPull {
     let view_hash = view.1;
     let mut all_cold_passes = 0u32;
+    let mut fruitless = 0u32;
     // Shared across every donor and retry pass, so a part a prior donor
     // already credited is never credited again on a re-send.
     let mut credited: HashSet<PartId> = HashSet::new();
@@ -305,6 +339,8 @@ async fn pull_one_group(
     let mut parts = parts;
     loop {
         let mut every_donor_cold = !donors.is_empty();
+        let mut failed = false;
+        let credited_before = credited.len();
         for &donor in &donors {
             // A part an earlier attempt finished is serving already: the
             // next attempt asks only for the rest.
@@ -361,6 +397,7 @@ async fn pull_one_group(
                 return GroupPull::Landed(u64::try_from(group_len).unwrap_or(u64::MAX));
             }
             every_donor_cold &= cold;
+            failed |= result == DonorResult::Failed;
         }
         if every_donor_cold {
             all_cold_passes += 1;
@@ -394,7 +431,8 @@ async fn pull_one_group(
             tracing::debug!(cache = %cache, "ownership view moved mid-pull; this pull is superseded");
             return GroupPull::Superseded;
         }
-        tokio::time::sleep(GROUP_RETRY_BACKOFF).await;
+        fruitless = fruitless_after(fruitless, failed, credited.len() > credited_before);
+        tokio::time::sleep(group_retry_delay(fruitless)).await;
     }
 }
 
