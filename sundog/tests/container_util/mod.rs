@@ -27,10 +27,10 @@ use tokio::net::TcpStream;
 const CONTROL_PORT: u16 = 8080;
 /// `sundog-testnode`'s `GET /metrics` port, served once it is built with
 /// sundog's `prometheus` feature (see [`build_testnode`]); unused, but
-/// harmlessly exposed, on a [`build_previous_testnode`] binary that predates
-/// it. `pub` so a caller can build its own [`rightsize::WaitStrategy`]
-/// against it, e.g. [`Wait::for_http`] for a wait that does not require the
-/// control port to be up yet.
+/// harmlessly exposed, on a [`build_previous_testnode`] binary, which is built
+/// without that feature. `pub` so a caller can build its own
+/// [`rightsize::WaitStrategy`] against it, e.g. [`Wait::for_http`] for a wait
+/// that does not require the control port to be up yet.
 pub const METRICS_PORT: u16 = 9090;
 const READY_LOG: &str = "testnode-ready";
 /// Bound on [`Node::crash`]'s wait for the backend to confirm the container
@@ -89,13 +89,26 @@ pub fn build_testnode() -> &'static Path {
 
 /// The release whose test node [`build_previous_testnode`] builds: the one
 /// this checkout must interoperate with across a rolling upgrade.
-pub const PREVIOUS_RELEASE_TAG: &str = "v0.6.15";
+pub const PREVIOUS_RELEASE_TAG: &str = "v0.6.16";
 
 /// The `wire::PROTOCOL_VERSION` that [`PREVIOUS_RELEASE_TAG`] speaks. Tests
 /// that depend on what the previous release supports, such as the ownership
 /// granularity a mixed cluster ranks at, derive it from this value; moving
-/// the tag moves this constant with it.
-pub const PREVIOUS_RELEASE_PROTOCOL: u16 = 9;
+/// the tag moves this constant with it, and [`build_previous_testnode`]
+/// refuses a value the tag's own `wire.rs` does not declare.
+pub const PREVIOUS_RELEASE_PROTOCOL: u16 = 10;
+
+/// The `PROTOCOL_VERSION` that `wire_source`, the text of a release's
+/// `sundog/src/wire.rs`, declares; `None` when it declares none.
+fn declared_protocol_version(wire_source: &str) -> Option<u16> {
+    wire_source.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("pub const PROTOCOL_VERSION: u16 = ")?
+            .strip_suffix(';')?
+            .parse()
+            .ok()
+    })
+}
 
 /// Env var a container test passes via [`Node::spawn_with_env`] to override
 /// `ClusterConfig::crdt_retire_after` (`u64` seconds) down from its 24h
@@ -121,7 +134,8 @@ pub const DISTRIBUTED_RUST_LOG: &str = "info,sundog::cluster::rebalance=debug,\
 /// does.
 /// # Panics
 ///
-/// Panics if the tag cannot be fetched or checked out, or the build fails.
+/// Panics if the tag cannot be fetched or checked out, if the tag declares a
+/// protocol other than [`PREVIOUS_RELEASE_PROTOCOL`], or if the build fails.
 pub fn build_previous_testnode() -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
@@ -182,6 +196,13 @@ pub fn build_previous_testnode() -> &'static Path {
                 "checking out {PREVIOUS_RELEASE_TAG} succeeds"
             );
         }
+        let wire = std::fs::read_to_string(src.join("sundog/src/wire.rs"))
+            .expect("the previous release's wire.rs is readable");
+        assert_eq!(
+            declared_protocol_version(&wire),
+            Some(PREVIOUS_RELEASE_PROTOCOL),
+            "PREVIOUS_RELEASE_PROTOCOL is the protocol {PREVIOUS_RELEASE_TAG} declares"
+        );
         let status = Command::new("cargo")
             .args([
                 "build",
@@ -607,7 +628,7 @@ impl Node {
     }
 
     /// `getmany k1,k2,...`, `Cache::get_many` of `keys`: the pairs this
-    /// node's own copy holds. The test node of the previous release has no
+    /// node's own copy holds. A test node of a release before 0.6.16 has no
     /// such command.
     /// # Errors
     ///
@@ -617,7 +638,7 @@ impl Node {
     }
 
     /// `fetchmany k1,k2,...`, `Cache::fetch_many` of `keys`: the pairs their
-    /// owners hold. The test node of the previous release has no such command.
+    /// owners hold. A test node of a release before 0.6.16 has no such command.
     /// # Errors
     ///
     /// Returns `Err` if the connection fails, or the reply is `err ...` or
@@ -1436,6 +1457,41 @@ mod tests {
                 let text = line.trim_start();
                 line.starts_with("    ") || text.is_empty() || text.starts_with('#')
             })
+    }
+
+    #[test]
+    fn the_declared_protocol_is_read_from_a_wire_source() {
+        let source = "//! wire\n\n/// The version.\npub const PROTOCOL_VERSION: u16 = 10;\n\
+                      pub const PROTOCOL_FETCH_MANY: u16 = 7;\n";
+        assert_eq!(declared_protocol_version(source), Some(10));
+        assert_eq!(
+            declared_protocol_version("    pub const PROTOCOL_VERSION: u16 = 9;"),
+            Some(9)
+        );
+    }
+
+    #[test]
+    fn a_source_that_declares_no_protocol_gives_none() {
+        for source in [
+            "",
+            "pub const PROTOCOL_FETCH_MANY: u16 = 10;",
+            "// pub const PROTOCOL_VERSION: u16 = 10;",
+            "pub const PROTOCOL_VERSION: u16 = ten;",
+            "pub const PROTOCOL_VERSION: u16 = 10",
+            "pub const PROTOCOL_VERSION: u16 = 70000;",
+        ] {
+            assert_eq!(declared_protocol_version(source), None, "{source:?}");
+        }
+    }
+
+    #[test]
+    fn this_checkout_declares_the_protocol_it_speaks() {
+        let wire = std::fs::read_to_string(workspace_root().join("sundog/src/wire.rs"))
+            .expect("wire.rs is readable");
+        assert_eq!(
+            declared_protocol_version(&wire),
+            Some(sundog::wire::PROTOCOL_VERSION)
+        );
     }
 
     #[test]

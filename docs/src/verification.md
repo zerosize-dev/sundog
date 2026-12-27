@@ -62,7 +62,7 @@ runs have each passed on that exact commit.
    node is still pulling its share. A mixed-version test runs the previous
    release's node against the current one in both directions, and requires a
    delete the old node makes to drain from the new node's tombstone count and
-   stay at zero while the old node still offers it. A chaos run
+   stay at zero through later repair rounds. A chaos run
    crashes, restarts, churns and drops keys on a seeded schedule for ten
    minutes every week and requires every node to converge; the same run
    repeats the owner-crash scenarios fifteen times at random crash timings.

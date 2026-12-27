@@ -253,10 +253,10 @@ replication and repair running throughout. A container test runs the
 previous release's node against the current one in both directions on
 every change.
 
-While both releases run, a `fetch_many` asks an owner on 0.6.15, wire protocol
-9, for one key per request, four requests at a time, so a batch read against it
-costs one request per key.
-A `fetch` from a 0.6.15 node is answered by owners on either release.
+A `fetch_many` asks an owner whose wire protocol is below 10, a release before
+0.6.16, for one key per request, four requests at a time, so a batch read
+against it costs one request per key. A `fetch` from such a node is answered by
+owners on any release.
 
 The hello also names the cluster, and a node drops a connection from
 another cluster's node. Addresses move between clusters sharing a network,

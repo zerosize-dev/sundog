@@ -46,8 +46,9 @@ async fn the_previous_release_and_this_one_interoperate_in_both_roles() {
     .await;
 
     // Anti-entropy both ways: a copy dropped on either side comes back from
-    // the other, the old node initiating rounds the new one answers in the
-    // old shapes, and the new node initiating rounds the old one serves.
+    // the other, the old node initiating rounds the new one answers at the
+    // old node's protocol, and the new node initiating rounds the old one
+    // serves.
     old.drop_key("k100").await.expect("drop on the old node");
     new.drop_key("k200").await.expect("drop on the new node");
     eventually(Duration::from_secs(60), || async {
@@ -218,13 +219,16 @@ async fn wait_for_owner_copies(
 /// Batch reads across a mixed-version `Mode::Distributed` cluster, one
 /// previous-release node beside two current ones. A current node's
 /// `fetch_many` returns every value: the keys whose first owner is the
-/// previous release's node are asked of it one at a time, the rest of the
-/// remote keys go to the other current node, and the keys it owns itself are
-/// read locally. The previous release's node reads the keys it does not own
-/// from their current owners with its single-key `fetch`. With the other
+/// previous release's node are asked of it, the rest of the remote keys go to
+/// the other current node, and the keys it owns itself are read locally. A
+/// previous release that speaks [`sundog::wire::PROTOCOL_FETCH_MANY`] is
+/// asked for its keys together; an older one is asked one key per request.
+/// The previous release's node reads the keys it does not own from their
+/// current owners with its single-key `fetch`, and one that speaks that
+/// protocol also reads every key with its own `fetch_many`. With the other
 /// current node crashed, the previous release's node is the one owner left
 /// of every key the asker does not own, so each of those values is its
-/// answer to a single-key fetch.
+/// answer.
 #[tokio::test]
 async fn batch_reads_interoperate_with_the_previous_release_in_both_directions() {
     const CLUSTER: &str = "batch-mixed-cluster";
@@ -233,6 +237,8 @@ async fn batch_reads_interoperate_with_the_previous_release_in_both_directions()
 
     require_containers!();
 
+    let previous_batches =
+        sundog::wire::peer_supports(PREVIOUS_RELEASE_PROTOCOL, sundog::wire::PROTOCOL_FETCH_MANY);
     let previous = build_previous_testnode();
     let net = Arc::new(Network::new_network());
     let env = [
@@ -307,6 +313,13 @@ async fn batch_reads_interoperate_with_the_previous_release_in_both_directions()
         unowned_by_old > 0,
         "the previous release's node does not own some key"
     );
+    if previous_batches {
+        assert_eq!(
+            old.fetch_many(&asked).await,
+            Ok(expected.clone()),
+            "fetchmany on the previous release's node"
+        );
+    }
 
     // The keys n2 does not own are owned by the previous release's node and
     // n3. The read follows the crash directly, while n2's view still names n3
@@ -338,8 +351,8 @@ async fn batch_reads_interoperate_with_the_previous_release_in_both_directions()
 /// (`Msg::StBucketDone`/`Msg::StBucketAck`, gated on
 /// `wire::PROTOCOL_ST_BUCKET_DONE_ACK`) across a mixed-version
 /// `Mode::Distributed` cluster in both donor roles: two established nodes
-/// hold every key, then a third joins on `donor_bin`'s protocol and pulls
-/// its share. `new_is_donor` swaps which release runs the donor pair versus
+/// hold every key, then a third joins on the other release and pulls its
+/// share. `new_is_donor` swaps which release runs the donor pair versus
 /// the joiner. Either direction must converge on every key, fetchable
 /// everywhere, since a premature group termination would leave a key
 /// missing and a duplicate release is harmless by construction.
@@ -454,9 +467,10 @@ async fn distributed_rebalance_interoperates_with_a_previous_release_donor_and_a
 
 /// The last step of a rolling upgrade: once the previous-release node leaves,
 /// the survivors rank single parts and every key ends on exactly `OWNERS` of
-/// them, fetchable from each. While the previous release predates part
-/// ownership, every current node ranks whole buckets until it leaves, and the
-/// leave moves most parts to new owners at once.
+/// them, fetchable from each. A previous release with part ownership ranks
+/// parts beside them, and its leave hands its parts to the survivors. Beside
+/// one that predates part ownership, every current node ranks whole buckets
+/// until it leaves, and the leave moves most parts to new owners at once.
 #[tokio::test]
 async fn distributed_ownership_ranks_parts_once_the_last_previous_release_node_leaves() {
     const OWNERS: u8 = 2;
@@ -551,9 +565,9 @@ async fn distributed_ownership_ranks_parts_once_the_last_previous_release_node_l
 
 /// A merge on the current release's node stamps its version with a
 /// merge-derived node id rather than a real single writer's; this pins that
-/// the previous release's node, whose own resolver knows nothing of merges,
-/// still stores and serves a record stamped that way, and the two nodes
-/// converge on the merged value.
+/// the previous release's node, which runs last-writer-wins and merges
+/// nothing, still stores and serves a record stamped that way, and the two
+/// nodes converge on the merged value.
 ///
 /// `new` opens `"it"` with `sundog-testnode`'s interop-only merge resolver
 /// (`SUNDOG_TESTNODE_RESOLVER=sum_counter`), which sums two conflicting
@@ -613,11 +627,10 @@ async fn the_previous_release_stores_and_serves_a_merge_derived_version_from_the
 }
 
 /// A delete the previous release's node makes drains from this release's
-/// node and stays gone. The previous release keeps its tombstone from the
-/// moment it lands and offers it to anti-entropy again after this node has
-/// collected its own; this node ignores that copy once its retention has
-/// passed, so its tombstone count reaches zero and stays there while the old
-/// node still offers.
+/// node and stays gone. Both nodes count the tombstone's retention from the
+/// delete's stamp, so this node's tombstone count reaches zero and stays
+/// there through later anti-entropy rounds with the old node, and the key
+/// stays absent on both.
 ///
 /// The test node's `tombstone_ttl` is 20 s and its anti-entropy interval 2 s.
 /// The delete is made after this node's first 20 s of start deferral, so the
@@ -661,7 +674,7 @@ async fn a_delete_the_previous_release_makes_drains_from_this_node_and_stays_gon
     })
     .await;
 
-    // The old node still offers its copy for a while; this node ignores it.
+    // Later anti-entropy rounds with the old node hand nothing back.
     for round in 0..6 {
         tokio::time::sleep(AE_INTERVAL).await;
         assert_eq!(
