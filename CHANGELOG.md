@@ -29,6 +29,16 @@ All notable changes to this project are documented in this file. Format follows
   under 6 KiB from storage each. It replaces the 4-against-32 comparison. No
   library change.
 
+### Changed
+
+- **The bench takes Valkey and Olric from their projects' registries.**
+  `sundog-bench` defaults to `ghcr.io/valkey-io/valkey:8` and
+  `ghcr.io/olric-data/olric:latest` where it took both from Docker Hub. The
+  Olric image is the project's current one (v0.8 line) where it was a 2023
+  Docker Hub build, so Olric figures of reports before and after are not
+  comparable. `SUNDOG_BENCH_VALKEY_IMAGE` and `SUNDOG_BENCH_OLRIC_IMAGE` name
+  another image. No library change.
+
 ### Fixed
 
 - **A state transfer is not reported done for a key its donor cannot read.** A
@@ -45,18 +55,18 @@ All notable changes to this project are documented in this file. Format follows
   `snapshot_chunks_noting`, which reports how many entries a snapshot does not
   vouch for, and `RequestHandler` a defaulted `snapshot_serve`, whose return
   type is crate-private. A donor on an earlier release ends its transfers as
-  before. The `anti-entropy/snapshot read failed` warning is logged once for
-  a batch of reads, with the count and the first error, not once a key. No
-  wire change.
+  before, and a joiner on one reads a transfer that ends without the final
+  chunk as failed and asks again every 200 ms. A donor that holds a transfer
+  back logs `spilled keys unreadable; the snapshot is not reported done` at
+  warn. The `anti-entropy/snapshot read failed` warning is logged once for a
+  batch of reads, with the count and the first error, not once a key. No wire
+  change.
 - **Container jobs do not pull from Docker Hub.** The CI `containers` job and
   `weekly-chaos.yml` take the Alpine base image from `mirror.gcr.io`, and
   `weekly-bench.yml` takes Redis and Hazelcast from it, so Docker Hub's
   anonymous rate limit on shared runners does not fail them. The bench's
-  Valkey and Olric default to their projects' own images,
-  `ghcr.io/valkey-io/valkey:8` and `ghcr.io/olric-data/olric:latest`. Its
-  Olric is the project's current image (v0.8 line) where it was a 2023 Docker
-  Hub build, so Olric figures of reports before and after are not comparable.
-  A test holds the workflows to the default image names. A local run takes
+  other servers come from registries other than Docker Hub. A test holds the
+  workflows to the default image names. A local run takes
   Alpine, Redis and Hazelcast from Docker Hub by default. A test node or bench
   server whose image pull a registry answers with a rate limit, a mirror's
   upstream quota included, is started again after 30 s, 60 s and 120 s; every
@@ -114,7 +124,9 @@ All notable changes to this project are documented in this file. Format follows
   held record no owner's outbox takes, including one with no other owner in
   the view, so an alert on it can fire on a sole-owner close. The count is an
   upper bound on the loss, since an owner that received the same forward from
-  the writer holds its own copy. No wire change.
+  the writer holds its own copy. The warning beside the counter reads
+  `fan-out frames missed their owners; the writes only they carried from this
+  node are counted as lost`. No wire change.
 
 ## [0.6.16] – 2026-12-25
 
