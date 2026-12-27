@@ -378,16 +378,11 @@ async fn spilling_node_reopens_warm_across_a_restart_with_its_spill_dir_preserve
         .collect();
 
     let net = Arc::new(Network::new_network());
-    let a = Node::spawn_with_env_mounts_and_wait(
-        &net,
-        CLUSTER,
-        "a",
-        &[],
-        &a_env_refs,
-        &mounts,
-        Wait::for_log_message("testnode-ready", 1),
-    )
-    .await;
+    let a =
+        Node::spawn_with_env_mounts_and_wait(&net, CLUSTER, "a", &[], &a_env_refs, &mounts, || {
+            Wait::for_log_message("testnode-ready", 1)
+        })
+        .await;
     let b = Node::spawn(&net, CLUSTER, "b", &[&seed("a")]).await;
     let c = Node::spawn(&net, CLUSTER, "c", &[&seed("a"), &seed("b")]).await;
     wait_for_peers(&[&a, &b, &c], 2).await;
@@ -426,7 +421,7 @@ async fn spilling_node_reopens_warm_across_a_restart_with_its_spill_dir_preserve
         &[&seed("b"), &seed("c")],
         &a_env_refs,
         &mounts,
-        Wait::for_http("/metrics").for_port(METRICS_PORT),
+        || Wait::for_http("/metrics").for_port(METRICS_PORT),
     )
     .await;
 
@@ -528,7 +523,7 @@ async fn distributed_warm_reopen_interoperates_with_a_previous_release_co_owner(
         &a_env_refs,
         &mounts,
         build_testnode(),
-        Wait::for_log_message("testnode-ready", 1),
+        || Wait::for_log_message("testnode-ready", 1),
     )
     .await;
     let b = Node::spawn_binary(&net, CLUSTER, "b", &[&seed("a")], &dist_env, previous).await;
@@ -577,7 +572,7 @@ async fn distributed_warm_reopen_interoperates_with_a_previous_release_co_owner(
         &a_env_refs,
         &mounts,
         build_testnode(),
-        Wait::for_http("/metrics").for_port(METRICS_PORT),
+        || Wait::for_http("/metrics").for_port(METRICS_PORT),
     )
     .await;
 

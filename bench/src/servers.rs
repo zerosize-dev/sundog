@@ -12,6 +12,8 @@ use rightsize::{Container, ContainerGuard, Wait, WaitStrategy};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::TcpStream;
 
+use crate::pull_retry;
+
 /// The map every Olric operation targets.
 const OLRIC_DMAP: &str = "bench";
 
@@ -96,13 +98,14 @@ impl ServerTarget {
     pub async fn start(server: Server) -> anyhow::Result<Self> {
         rightsize_modules::register_default_backends();
         let image = server.image();
-        let mut container = Container::new(&image).with_exposed_ports(&[server.port()]);
-        if server == Server::Hazelcast {
-            container = container.with_env("HZ_NETWORK_MEMCACHEPROTOCOL_ENABLED", "true");
-        }
-        let guard = container
-            .waiting_for(server.wait())
-            .start()
+        let start = || {
+            let mut container = Container::new(&image).with_exposed_ports(&[server.port()]);
+            if server == Server::Hazelcast {
+                container = container.with_env("HZ_NETWORK_MEMCACHEPROTOCOL_ENABLED", "true");
+            }
+            container.waiting_for(server.wait()).start()
+        };
+        let guard = pull_retry::start_waiting_out_rate_limits(&image, start, tokio::time::sleep)
             .await
             .with_context(|| format!("{image} starts"))?;
         let port = guard

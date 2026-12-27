@@ -9,6 +9,8 @@
 
 mod args;
 mod gate;
+#[path = "../../sundog/tests/container_util/pull_retry.rs"]
+mod pull_retry;
 mod report;
 mod runner;
 mod servers;

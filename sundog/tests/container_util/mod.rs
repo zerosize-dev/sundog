@@ -9,6 +9,8 @@
 //! sets it; see `.github/workflows`.
 #![allow(dead_code)]
 
+mod pull_retry;
+
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -387,16 +389,9 @@ impl Node {
         extra_env: &[(&str, &str)],
         bin: &Path,
     ) -> Node {
-        Self::spawn_binary_with_wait(
-            net,
-            cluster_name,
-            alias,
-            seeds,
-            extra_env,
-            &[],
-            bin,
-            Wait::for_log_message(READY_LOG, 1),
-        )
+        Self::spawn_binary_with_wait(net, cluster_name, alias, seeds, extra_env, &[], bin, || {
+            Wait::for_log_message(READY_LOG, 1)
+        })
         .await
     }
 
@@ -406,14 +401,14 @@ impl Node {
     /// # Panics
     ///
     /// Panics if the container fails to start or never satisfies `wait`.
-    pub async fn spawn_with_env_mounts_and_wait(
+    pub async fn spawn_with_env_mounts_and_wait<W: WaitStrategy + 'static>(
         net: &Arc<Network>,
         cluster_name: &str,
         alias: &str,
         seeds: &[&str],
         extra_env: &[(&str, &str)],
         mounts: &[(&str, &str)],
-        wait: impl WaitStrategy + 'static,
+        wait: impl Fn() -> W,
     ) -> Node {
         Self::spawn_binary_with_wait(
             net,
@@ -439,7 +434,7 @@ impl Node {
                   same too-many-arguments allowance for the same reason: every parameter is \
                   independent container-boot context"
     )]
-    pub async fn spawn_binary_with_env_mounts_and_wait(
+    pub async fn spawn_binary_with_env_mounts_and_wait<W: WaitStrategy + 'static>(
         net: &Arc<Network>,
         cluster_name: &str,
         alias: &str,
@@ -447,7 +442,7 @@ impl Node {
         extra_env: &[(&str, &str)],
         mounts: &[(&str, &str)],
         bin: &Path,
-        wait: impl WaitStrategy + 'static,
+        wait: impl Fn() -> W,
     ) -> Node {
         Self::spawn_binary_with_wait(
             net,
@@ -473,13 +468,13 @@ impl Node {
     /// # Panics
     ///
     /// Panics if the container fails to start or never satisfies `wait`.
-    pub async fn spawn_with_env_and_wait(
+    pub async fn spawn_with_env_and_wait<W: WaitStrategy + 'static>(
         net: &Arc<Network>,
         cluster_name: &str,
         alias: &str,
         seeds: &[&str],
         extra_env: &[(&str, &str)],
-        wait: impl WaitStrategy + 'static,
+        wait: impl Fn() -> W,
     ) -> Node {
         Self::spawn_binary_with_wait(
             net,
@@ -496,9 +491,10 @@ impl Node {
 
     /// The actual container-boot logic every `spawn*` constructor shares,
     /// parametrized on the readiness check so [`Node::spawn_with_env_and_wait`]
-    /// can substitute its own without duplicating the rest. `mounts`, each a
-    /// `(host_path, guest_path)` pair, is bind-mounted into the container
-    /// alongside the test-node binary.
+    /// can substitute its own without duplicating the rest. `wait` builds that
+    /// check, once per try: a start that a registry rate limits is tried again,
+    /// see [`pull_retry`]. `mounts`, each a `(host_path, guest_path)` pair, is
+    /// bind-mounted into the container alongside the test-node binary.
     /// # Panics
     ///
     /// Panics if the container fails to start or never satisfies `wait`.
@@ -508,7 +504,7 @@ impl Node {
                   constructor shares; grouping any subset into a struct would only rename the \
                   same eight pieces of state"
     )]
-    async fn spawn_binary_with_wait(
+    async fn spawn_binary_with_wait<W: WaitStrategy + 'static>(
         net: &Arc<Network>,
         cluster_name: &str,
         alias: &str,
@@ -516,30 +512,34 @@ impl Node {
         extra_env: &[(&str, &str)],
         mounts: &[(&str, &str)],
         bin: &Path,
-        wait: impl WaitStrategy + 'static,
+        wait: impl Fn() -> W,
     ) -> Node {
         rightsize_modules::register_default_backends();
 
-        let mut container = Container::new(&base_image())
-            .with_network(net)
-            .with_network_aliases(&[alias])
-            .with_exposed_ports(&[CONTROL_PORT, METRICS_PORT])
-            .with_copy_file_to_container(
-                MountableFile::for_host_path(&bin.to_string_lossy()),
-                "/sundog-testnode",
-            )
-            .with_env("SUNDOG_SEEDS", &seeds.join(","))
-            .with_command(&["/sundog-testnode", &gossip_cluster_name(cluster_name)]);
-        for &(host_path, guest_path) in mounts {
-            container = container
-                .with_copy_file_to_container(MountableFile::for_host_path(host_path), guest_path);
-        }
-        for &(key, value) in extra_env {
-            container = container.with_env(key, value);
-        }
-        let guard = container
-            .waiting_for(wait)
-            .start()
+        let image = base_image();
+        let start = || {
+            let mut container = Container::new(&image)
+                .with_network(net)
+                .with_network_aliases(&[alias])
+                .with_exposed_ports(&[CONTROL_PORT, METRICS_PORT])
+                .with_copy_file_to_container(
+                    MountableFile::for_host_path(&bin.to_string_lossy()),
+                    "/sundog-testnode",
+                )
+                .with_env("SUNDOG_SEEDS", &seeds.join(","))
+                .with_command(&["/sundog-testnode", &gossip_cluster_name(cluster_name)]);
+            for &(host_path, guest_path) in mounts {
+                container = container.with_copy_file_to_container(
+                    MountableFile::for_host_path(host_path),
+                    guest_path,
+                );
+            }
+            for &(key, value) in extra_env {
+                container = container.with_env(key, value);
+            }
+            container.waiting_for(wait()).start()
+        };
+        let guard = pull_retry::start_waiting_out_rate_limits(&image, start, tokio::time::sleep)
             .await
             .expect("test-node container starts and becomes ready");
 

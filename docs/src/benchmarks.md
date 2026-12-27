@@ -52,7 +52,9 @@ its figures.
 and Hazelcast images, which Docker Hub hosts, from `mirror.gcr.io`, and its
 report lists them by those names. The Valkey, Dragonfly and Olric images
 come from registries other than Docker Hub, so its rate limit does not reach
-them and they need no mirror.
+them and they need no mirror. A server start that a registry answers with a
+rate limit is tried again after 30 s, 60 s and 120 s, and every other failure
+surfaces at once.
 
 ## Results
 

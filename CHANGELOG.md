@@ -57,8 +57,10 @@ All notable changes to this project are documented in this file. Format follows
   Olric is the project's current image (v0.8 line) where it was a 2023 Docker
   Hub build, so Olric figures of reports before and after are not comparable.
   A test holds the workflows to the default image names. A local run takes
-  Alpine, Redis and Hazelcast from Docker Hub by default. No library change
-  and no wire change.
+  Alpine, Redis and Hazelcast from Docker Hub by default. A test node or bench
+  server whose image pull a registry answers with a rate limit, a mirror's
+  upstream quota included, is started again after 30 s, 60 s and 120 s; every
+  other start failure surfaces at once. No library change and no wire change.
 - **A compaction pass leaves an entry that is on its way to disk.** With a
   spill tier, a CRDT compaction rewrite of an entry whose eviction was in
   flight gave the entry back its weight and made the flusher refuse it, so a
