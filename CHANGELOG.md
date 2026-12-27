@@ -48,11 +48,17 @@ All notable changes to this project are documented in this file. Format follows
   before. The `anti-entropy/snapshot read failed` warning is logged once for
   a batch of reads, with the count and the first error, not once a key. No
   wire change.
-- **Container jobs do not pull from Docker Hub.** The CI `containers` job,
-  `weekly-chaos.yml` and `weekly-bench.yml` name `mirror.gcr.io` images, so
-  Docker Hub's anonymous rate limit on shared runners does not fail them. A
-  test holds the workflows to the default image names. Local runs default to
-  the Docker Hub names. No library change and no wire change.
+- **Container jobs do not pull from Docker Hub.** The CI `containers` job and
+  `weekly-chaos.yml` take the Alpine base image from `mirror.gcr.io`, and
+  `weekly-bench.yml` takes Redis and Hazelcast from it, so Docker Hub's
+  anonymous rate limit on shared runners does not fail them. The bench's
+  Valkey and Olric default to their projects' own images,
+  `ghcr.io/valkey-io/valkey:8` and `ghcr.io/olric-data/olric:latest`. Its
+  Olric is the project's current image (v0.8 line) where it was a 2023 Docker
+  Hub build, so Olric figures of reports before and after are not comparable.
+  A test holds the workflows to the default image names. A local run takes
+  Alpine, Redis and Hazelcast from Docker Hub by default. No library change
+  and no wire change.
 - **A compaction pass leaves an entry that is on its way to disk.** With a
   spill tier, a CRDT compaction rewrite of an entry whose eviction was in
   flight gave the entry back its weight and made the flusher refuse it, so a

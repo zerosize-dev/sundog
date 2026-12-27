@@ -31,12 +31,15 @@ impl Server {
     const fn image_source(self) -> (&'static str, &'static str) {
         match self {
             Self::Redis => ("SUNDOG_BENCH_REDIS_IMAGE", "redis:8"),
-            Self::Valkey => ("SUNDOG_BENCH_VALKEY_IMAGE", "valkey/valkey:8"),
+            Self::Valkey => ("SUNDOG_BENCH_VALKEY_IMAGE", "ghcr.io/valkey-io/valkey:8"),
             Self::Dragonfly => (
                 "SUNDOG_BENCH_DRAGONFLY_IMAGE",
                 "docker.dragonflydb.io/dragonflydb/dragonfly:latest",
             ),
-            Self::Olric => ("SUNDOG_BENCH_OLRIC_IMAGE", "olricio/olricd:latest"),
+            Self::Olric => (
+                "SUNDOG_BENCH_OLRIC_IMAGE",
+                "ghcr.io/olric-data/olric:latest",
+            ),
             Self::Hazelcast => ("SUNDOG_BENCH_HAZELCAST_IMAGE", "hazelcast/hazelcast:5.5"),
         }
     }
@@ -372,6 +375,8 @@ mod tests {
                 Some("mirror.gcr.io/library/redis:8"),
             ),
             ("docker.dragonflydb.io/dragonflydb/dragonfly:latest", None),
+            ("ghcr.io/valkey-io/valkey:8", None),
+            ("ghcr.io/olric-data/olric:latest", None),
             ("localhost/redis:8", None),
             ("localhost:5000/redis:8", None),
         ] {
@@ -389,6 +394,17 @@ mod tests {
             };
             let (var, default) = server.image_source();
             let Some(mirror) = hub_mirror(default) else {
+                // An override, as an `env` key at any level or a write to
+                // `$GITHUB_ENV`, puts the server on an image other than its
+                // default, such as the mirror's copy from Docker Hub. So no
+                // line outside a comment names the variable.
+                assert!(
+                    !workflow
+                        .lines()
+                        .any(|l| !l.trim_start().starts_with('#') && l.contains(var)),
+                    "weekly-bench.yml names `{var}`, whose default `{default}` \
+                     Docker Hub does not host"
+                );
                 continue;
             };
             // Matched whole, at job level: a commented-out or step-level
@@ -400,7 +416,7 @@ mod tests {
             );
             mirrored += 1;
         }
-        assert_eq!(mirrored, 4);
+        assert_eq!(mirrored, 2);
     }
 
     #[test]

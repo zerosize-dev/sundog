@@ -45,11 +45,10 @@ jobs:
       BENCH_TARGETS: ${{ inputs.targets }}
       BENCH_KEYS: ${{ inputs.keys || '100000' }}
       BENCH_OPS: ${{ inputs.ops || '200000' }}
-      # The same images as the defaults, from a mirror: Docker Hub rate
-      # limits anonymous pulls from shared runners.
+      # The defaults Docker Hub hosts, from a mirror: Docker Hub rate limits
+      # anonymous pulls from shared runners. The other defaults come from
+      # other registries.
       SUNDOG_BENCH_REDIS_IMAGE: mirror.gcr.io/library/redis:8
-      SUNDOG_BENCH_VALKEY_IMAGE: mirror.gcr.io/valkey/valkey:8
-      SUNDOG_BENCH_OLRIC_IMAGE: mirror.gcr.io/olricio/olricd:latest
       SUNDOG_BENCH_HAZELCAST_IMAGE: mirror.gcr.io/hazelcast/hazelcast:5.5
     steps:
       - uses: actions/checkout@v7

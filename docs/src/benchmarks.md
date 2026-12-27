@@ -29,9 +29,9 @@ Every value is a flag on the command line, listed by `sundog-bench --help`.
 | `sundog-replicated` | three nodes, `Mode::Replicated` | in-process; reads never leave the process |
 | `sundog-distributed` | three nodes, `Mode::distributed()` with two owners | in-process; `fetch` of a key this node does not own is one loopback round trip |
 | `redis` | `redis:8` | loopback TCP, RESP `GET` and `SET` |
-| `valkey` | `valkey/valkey:8` | loopback TCP, RESP `GET` and `SET` |
+| `valkey` | `ghcr.io/valkey-io/valkey:8` | loopback TCP, RESP `GET` and `SET` |
 | `dragonfly` | the Dragonfly image | loopback TCP, RESP `GET` and `SET` |
-| `olric` | `olricio/olricd` | loopback TCP, RESP `DM.GET` and `DM.PUT` |
+| `olric` | `ghcr.io/olric-data/olric` | loopback TCP, RESP `DM.GET` and `DM.PUT` |
 | `hazelcast` | `hazelcast/hazelcast:5.5` | loopback TCP, the memcache text protocol |
 
 sundog runs inside the benchmark process, the way a service embeds it,
@@ -48,9 +48,11 @@ embedded read does not. The report says how each target is reached, next to
 its figures.
 
 `SUNDOG_BENCH_<SERVER>_IMAGE` replaces a server's image, for example
-`SUNDOG_BENCH_REDIS_IMAGE=redis:7.4`. The weekly workflow takes the images
-Docker Hub hosts from `mirror.gcr.io`, and its report lists them by those
-names.
+`SUNDOG_BENCH_REDIS_IMAGE=redis:7.4`. The weekly workflow takes the Redis
+and Hazelcast images, which Docker Hub hosts, from `mirror.gcr.io`, and its
+report lists them by those names. The Valkey, Dragonfly and Olric images
+come from registries other than Docker Hub, so its rate limit does not reach
+them and they need no mirror.
 
 ## Results
 
@@ -76,6 +78,9 @@ GitHub Actions runner:
 | Dragonfly | 223 µs | 596 µs | 225 µs | 591 µs | 65.3K ops/s |
 | Olric | 208 µs | 717 µs | 209 µs | 744 µs | 67.6K ops/s |
 | Hazelcast 5.5 | 337 µs | 876 µs | 340 µs | 901 µs | 43.4K ops/s |
+
+The Olric row was measured with the `olricio/olricd` image built in February
+2023.
 
 The comparison is an embedded cache against a networked one, so three things
 shape the figures:
