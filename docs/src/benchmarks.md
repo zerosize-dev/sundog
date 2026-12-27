@@ -67,8 +67,8 @@ throughput. The ratios are for `Local` and `Replicated`. A `Distributed` read
 of a key another node owns costs a round trip, which sets its 257 µs read
 p99 and holds its throughput to 415K ops/s.
 
-The figures below come from one run of the workload above on a 4-core
-GitHub Actions runner:
+Every row below but Olric's comes from one run of the workload above on a
+4-core GitHub Actions runner, and the Olric row from a second run:
 
 | Target | Read p50 | Read p99 | Write p50 | Write p99 | Throughput |
 |---|---:|---:|---:|---:|---:|
@@ -78,11 +78,13 @@ GitHub Actions runner:
 | Redis 8 | 143 µs | 527 µs | 144 µs | 539 µs | 96.5K ops/s |
 | Valkey 8 | 137 µs | 494 µs | 136 µs | 502 µs | 100K ops/s |
 | Dragonfly | 223 µs | 596 µs | 225 µs | 591 µs | 65.3K ops/s |
-| Olric | 208 µs | 717 µs | 209 µs | 744 µs | 67.6K ops/s |
+| Olric | 204 µs | 471 µs | 206 µs | 475 µs | 74.4K ops/s |
 | Hazelcast 5.5 | 337 µs | 876 µs | 340 µs | 901 µs | 43.4K ops/s |
 
-The Olric row was measured with the `olricio/olricd` image built in February
-2023.
+The Olric row is Olric 0.8.1, the `ghcr.io/olric-data/olric:latest` image, in
+a second run on the same kind of runner. Compare it with that run's figures:
+a Redis read takes 167 µs at p50 and 470 µs at p99 and Redis does 84.6K ops/s,
+and a Valkey read takes 158 µs and 448 µs and Valkey does 89.4K ops/s.
 
 The comparison is an embedded cache against a networked one, so three things
 shape the figures:
