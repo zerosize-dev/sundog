@@ -109,19 +109,19 @@ than 500 times faster than a Redis, Valkey or Dragonfly read, a write more than
 
 | Target | Read p50 | Read p99 | Write p50 | Throughput |
 |---|---:|---:|---:|---:|
-| sundog, `Local` | 0.25 µs | 0.80 µs | 1.02 µs | 6.52M ops/s |
-| sundog, `Replicated`, 3 nodes | 0.26 µs | 0.93 µs | 1.18 µs | 5.13M ops/s |
-| sundog, `Distributed`, 3 nodes | 0.58 µs | 257 µs | 1.23 µs | 415K ops/s |
-| Redis 8 | 143 µs | 527 µs | 144 µs | 96.5K ops/s |
-| Valkey 8 | 137 µs | 494 µs | 136 µs | 100K ops/s |
-| Dragonfly | 223 µs | 596 µs | 225 µs | 65.3K ops/s |
+| sundog, `Local` | 0.26 µs | 0.66 µs | 1.10 µs | 6.41M ops/s |
+| sundog, `Replicated`, 3 nodes | 0.27 µs | 0.69 µs | 1.28 µs | 5.60M ops/s |
+| sundog, `Distributed`, 3 nodes | 0.93 µs | 307 µs | 1.36 µs | 343K ops/s |
+| Redis 8 | 161 µs | 582 µs | 162 µs | 84.6K ops/s |
+| Valkey 8 | 156 µs | 556 µs | 156 µs | 88.8K ops/s |
+| Dragonfly | 237 µs | 1,745 µs | 238 µs | 55.4K ops/s |
 
 One run on a 4-core GitHub Actions runner: 100,000 keys with 100-byte values,
 90% reads on a zipf distribution, 16 concurrent workers. sundog is called
 in-process, so the servers' figures include a loopback TCP round trip that
 grows across a real network; a `Distributed` node reads the keys it does not
 own from an owner, which sets its p99. The servers hold each entry in less
-memory: about 130 to 170 bytes against sundog's 205 to 209.
+memory: about 130 to 170 bytes against sundog's 205 to 223.
 
 The [benchmarks page](https://zerosize-dev.github.io/sundog/benchmarks.html) has
 the method and the Olric and Hazelcast rows. The sundog rows need no container

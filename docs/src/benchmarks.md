@@ -61,30 +61,28 @@ surfaces at once.
 On one machine, at the median, a `Local` or `Replicated` read is more than
 500 times faster than a Redis, Valkey or Dragonfly read, a write more than
 100 times faster, and throughput more than 50 times higher. The weakest pairing
-in each case is `Replicated` against Valkey: 137 µs / 0.26 µs is 527 for
-reads, 136 µs / 1.18 µs is 115 for writes, and 5.13M / 100K ops/s is 51 for
+in each case is `Replicated` against Valkey: 156 µs / 0.27 µs is 578 for
+reads, 156 µs / 1.28 µs is 122 for writes, and 5.60M / 88.8K ops/s is 63 for
 throughput. The ratios are for `Local` and `Replicated`. A `Distributed` read
-of a key another node owns costs a round trip, which sets its 257 µs read
-p99 and holds its throughput to 415K ops/s.
+of a key another node owns costs a round trip, which sets its 307 µs read
+p99 and holds its throughput to 343K ops/s.
 
-Every row below but Olric's comes from one run of the workload above on a
-4-core GitHub Actions runner, and the Olric row from a second run:
+The figures below come from one run of the workload above on a 4-core
+GitHub Actions runner:
 
 | Target | Read p50 | Read p99 | Write p50 | Write p99 | Throughput |
 |---|---:|---:|---:|---:|---:|
-| sundog, `Local` | 0.25 µs | 0.80 µs | 1.02 µs | 1.76 µs | 6.52M ops/s |
-| sundog, `Replicated`, 3 nodes | 0.26 µs | 0.93 µs | 1.18 µs | 2.48 µs | 5.13M ops/s |
-| sundog, `Distributed`, 3 nodes | 0.58 µs | 257 µs | 1.23 µs | 2.38 µs | 415K ops/s |
-| Redis 8 | 143 µs | 527 µs | 144 µs | 539 µs | 96.5K ops/s |
-| Valkey 8 | 137 µs | 494 µs | 136 µs | 502 µs | 100K ops/s |
-| Dragonfly | 223 µs | 596 µs | 225 µs | 591 µs | 65.3K ops/s |
-| Olric | 204 µs | 471 µs | 206 µs | 475 µs | 74.4K ops/s |
-| Hazelcast 5.5 | 337 µs | 876 µs | 340 µs | 901 µs | 43.4K ops/s |
+| sundog, `Local` | 0.26 µs | 0.66 µs | 1.10 µs | 1.71 µs | 6.41M ops/s |
+| sundog, `Replicated`, 3 nodes | 0.27 µs | 0.69 µs | 1.28 µs | 3.52 µs | 5.60M ops/s |
+| sundog, `Distributed`, 3 nodes | 0.93 µs | 307 µs | 1.36 µs | 2.62 µs | 343K ops/s |
+| Redis 8 | 161 µs | 582 µs | 162 µs | 588 µs | 84.6K ops/s |
+| Valkey 8 | 156 µs | 556 µs | 156 µs | 574 µs | 88.8K ops/s |
+| Dragonfly | 237 µs | 1,745 µs | 238 µs | 1,832 µs | 55.4K ops/s |
+| Olric | 216 µs | 539 µs | 217 µs | 539 µs | 69.4K ops/s |
+| Hazelcast 5.5 | 343 µs | 810 µs | 347 µs | 828 µs | 43.1K ops/s |
 
-The Olric row is Olric 0.8.1, the `ghcr.io/olric-data/olric:latest` image, in
-a second run on the same kind of runner. Compare it with that run's figures:
-a Redis read takes 167 µs at p50 and 470 µs at p99 and Redis does 84.6K ops/s,
-and a Valkey read takes 158 µs and 448 µs and Valkey does 89.4K ops/s.
+The Olric row measures Olric 0.8.1, pulled as
+`ghcr.io/olric-data/olric:latest`.
 
 The comparison is an embedded cache against a networked one, so three things
 shape the figures:
@@ -98,10 +96,10 @@ shape the figures:
   Neither waits on the network, so their latency leaves out the network.
 - **`Distributed` reads**: a node owns about two thirds of the keys (two
   owners on three nodes). It reads those from memory, and each of the rest
-  costs one round trip to an owner. Those remote reads set the 257 µs p99.
+  costs one round trip to an owner. Those remote reads set the 307 µs p99.
 
 The servers hold each entry in less memory: Redis and Valkey used 166 to 168
-bytes per entry, Dragonfly 131, and sundog 205 to 209 bytes per copy.
+bytes per entry, Dragonfly 131, and sundog 205 to 223 bytes per copy.
 [Bytes per entry](sizing.md#bytes-per-entry) breaks down sundog's layout.
 
 ## Memory per entry
