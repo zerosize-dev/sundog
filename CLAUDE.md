@@ -12,9 +12,11 @@
   `--features spill`, `--features spill,prometheus`) with `-D warnings -W
   clippy::pedantic`, `cargo check --manifest-path sundog/fuzz/Cargo.toml
   --all-targets` for the out-of-workspace fuzz crate, `cargo test
-  --workspace`, the sim suite, the tls+prometheus suite, the
-  spill+prometheus suite, `cargo doc --workspace --no-deps` and `cargo doc -p
-  sundog --no-deps --all-features`, and the rightsize container suite. Repeat timing-sensitive new tests ten times. CI
+  --workspace` with `SUNDOG_BENCH_OLRIC_EMBEDDED=1`, the sim suite, the
+  tls+prometheus suite, the spill+prometheus suite, `cargo doc --workspace
+  --no-deps` and `cargo doc -p sundog --no-deps --all-features`, `gofmt -l`,
+  `go vet ./...` and `go test ./...` in `bench/olric-embedded`, and the
+  rightsize container suite. Repeat timing-sensitive new tests ten times. CI
   is the end gate. Dispatch it on the branch and wait for green.
 - A red `main` stops merges. Before merging or pushing to `main`, check CI on
   `main`'s current head; if it is red, root-cause and fix that first. An

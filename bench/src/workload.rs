@@ -1,6 +1,10 @@
 //! The workload every target runs: keys drawn from a zipf distribution over
 //! a fixed key space, a read/write mix, and fixed-size values.
 
+use std::sync::Arc;
+
+use rand::rngs::SmallRng;
+use rand::{RngExt as _, SeedableRng as _};
 use serde::{Deserialize, Serialize};
 
 /// One run's shape, identical for every target.
@@ -38,6 +42,58 @@ impl Default for Workload {
             zipf_exponent: 0.99,
             seed: 7,
         }
+    }
+}
+
+impl Workload {
+    /// The operation streams of one phase of `ops` operations: one per
+    /// worker, each yielding the same share, rounded up.
+    #[must_use]
+    pub fn streams(&self, zipf: &Arc<Zipf>, ops: usize, seed: u64) -> Vec<Ops> {
+        let per_worker = ops.div_ceil(self.concurrency.max(1));
+        (0..self.concurrency)
+            .map(|worker| Ops {
+                zipf: Arc::clone(zipf),
+                rng: SmallRng::seed_from_u64(seed.wrapping_add(worker as u64)),
+                read_ratio: self.read_ratio,
+                remaining: per_worker,
+            })
+            .collect()
+    }
+
+    /// The seed of the warm-up streams, apart from the measured ones.
+    #[must_use]
+    pub fn warmup_seed(&self) -> u64 {
+        self.seed ^ 0xA5A5
+    }
+}
+
+/// One operation a worker runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Op {
+    /// The index of the key it touches.
+    pub index: usize,
+    /// Whether it reads the key, as opposed to writing it.
+    pub read: bool,
+}
+
+/// One worker's operations, drawn as they are taken.
+#[derive(Debug)]
+pub struct Ops {
+    zipf: Arc<Zipf>,
+    rng: SmallRng,
+    read_ratio: f64,
+    remaining: usize,
+}
+
+impl Iterator for Ops {
+    type Item = Op;
+
+    fn next(&mut self) -> Option<Op> {
+        self.remaining = self.remaining.checked_sub(1)?;
+        let index = self.zipf.sample(self.rng.random::<f64>());
+        let read = is_read(self.rng.random::<f64>(), self.read_ratio);
+        Some(Op { index, read })
     }
 }
 
@@ -159,5 +215,114 @@ mod tests {
         assert!(!is_read(0.95, 0.9));
         assert!(!is_read(0.0, 0.0), "a zero ratio never reads");
         assert!(is_read(0.999, 1.0), "a ratio of one always reads");
+    }
+
+    fn drawn(workload: &Workload, ops: usize, seed: u64) -> Vec<Vec<Op>> {
+        let zipf = Arc::new(Zipf::new(workload.keys, workload.zipf_exponent));
+        workload
+            .streams(&zipf, ops, seed)
+            .into_iter()
+            .map(Iterator::collect)
+            .collect()
+    }
+
+    fn small() -> Workload {
+        Workload {
+            keys: 50,
+            concurrency: 3,
+            read_ratio: 0.7,
+            ..Workload::default()
+        }
+    }
+
+    #[test]
+    fn a_stream_yields_its_workers_share() {
+        let streams = drawn(&small(), 10, 1);
+        assert_eq!(streams.len(), 3);
+        assert!(streams.iter().all(|ops| ops.len() == 4), "{streams:?}");
+        let zipf = Arc::new(Zipf::new(50, 0.99));
+        let mut stream: Ops = small().streams(&zipf, 0, 1).remove(0);
+        assert_eq!(stream.next(), None);
+    }
+
+    #[test]
+    fn a_seed_and_worker_fix_the_stream() {
+        let first = drawn(&small(), 300, 11);
+        assert_eq!(first, drawn(&small(), 300, 11));
+        assert_ne!(first[0], first[1]);
+        assert_ne!(first[1], first[2]);
+    }
+
+    #[test]
+    fn a_stream_draws_the_key_then_the_kind_from_one_generator() {
+        let workload = small();
+        let zipf = Zipf::new(workload.keys, workload.zipf_exponent);
+        let streams = drawn(&workload, 600, 5);
+        for (worker, ops) in streams.iter().enumerate() {
+            let mut rng = SmallRng::seed_from_u64(5u64.wrapping_add(worker as u64));
+            let golden: Vec<Op> = (0..200)
+                .map(|_| {
+                    let index = zipf.sample(rng.random::<f64>());
+                    let read = is_read(rng.random::<f64>(), workload.read_ratio);
+                    Op { index, read }
+                })
+                .collect();
+            assert_eq!(ops, &golden, "worker {worker}");
+        }
+    }
+
+    #[test]
+    fn the_extreme_read_ratios_draw_one_kind() {
+        for (read_ratio, read) in [(0.0, false), (1.0, true)] {
+            let workload = Workload {
+                read_ratio,
+                ..small()
+            };
+            assert!(
+                drawn(&workload, 300, 2)
+                    .iter()
+                    .flatten()
+                    .all(|op| op.read == read)
+            );
+        }
+    }
+
+    #[test]
+    fn the_warmup_seed_differs_from_the_measured_one() {
+        let workload = Workload {
+            seed: 7,
+            ..Workload::default()
+        };
+        assert_eq!(workload.warmup_seed(), 7 ^ 0xA5A5);
+    }
+
+    #[test]
+    fn keys_and_values_match_the_shared_vectors() {
+        #[derive(Deserialize)]
+        struct Key {
+            index: usize,
+            key: String,
+        }
+        #[derive(Deserialize)]
+        struct Value {
+            index: usize,
+            len: usize,
+            bytes: Vec<u8>,
+        }
+        #[derive(Deserialize)]
+        struct Vectors {
+            keys: Vec<Key>,
+            values: Vec<Value>,
+        }
+        let vectors: Vectors =
+            serde_json::from_str(include_str!("../olric-embedded/testdata/vectors.json"))
+                .expect("vectors parse");
+        assert!(!vectors.keys.is_empty() && !vectors.values.is_empty());
+        for case in vectors.keys {
+            assert_eq!(key(case.index), case.key);
+        }
+        for case in vectors.values {
+            assert_eq!(value(case.index, case.len), case.bytes, "{}", case.index);
+        }
     }
 }

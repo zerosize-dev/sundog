@@ -1,5 +1,6 @@
 //! Every system `sundog-bench` measures, behind one interface.
 
+use crate::moka_target::{MokaClient, MokaTarget};
 use crate::servers::{Server, ServerClient, ServerTarget};
 use crate::sundog_target::{SundogClient, SundogMode, SundogTarget};
 
@@ -7,15 +8,27 @@ use crate::sundog_target::{SundogClient, SundogMode, SundogTarget};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Sundog(SundogMode),
+    Moka,
+    OlricEmbedded,
+    Server(Server),
+}
+
+/// A system whose operations the Rust runner issues itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Driven {
+    Sundog(SundogMode),
+    Moka,
     Server(Server),
 }
 
 impl Kind {
     /// Every target in report order.
-    pub const ALL: [Kind; 8] = [
+    pub const ALL: [Kind; 10] = [
         Kind::Sundog(SundogMode::Local),
         Kind::Sundog(SundogMode::Replicated),
         Kind::Sundog(SundogMode::Distributed),
+        Kind::Moka,
+        Kind::OlricEmbedded,
         Kind::Server(Server::Redis),
         Kind::Server(Server::Valkey),
         Kind::Server(Server::Dragonfly),
@@ -29,6 +42,8 @@ impl Kind {
             Kind::Sundog(SundogMode::Local) => "sundog-local",
             Kind::Sundog(SundogMode::Replicated) => "sundog-replicated",
             Kind::Sundog(SundogMode::Distributed) => "sundog-distributed",
+            Kind::Moka => "moka",
+            Kind::OlricEmbedded => "olric-embedded",
             Kind::Server(Server::Redis) => "redis",
             Kind::Server(Server::Valkey) => "valkey",
             Kind::Server(Server::Dragonfly) => "dragonfly",
@@ -52,31 +67,48 @@ impl Kind {
             Kind::Sundog(SundogMode::Distributed) => {
                 "in-process; a read of a key this node does not own is one loopback round trip"
             }
+            Kind::Moka => "in-process",
+            Kind::OlricEmbedded => "in-process, in a Go program that embeds Olric",
             Kind::Server(_) => "loopback TCP to the container's published port",
+        }
+    }
+
+    /// What the runner drives for this kind; `None` for embedded Olric, which
+    /// runs its operations in its own program.
+    #[must_use]
+    pub fn driven(self) -> Option<Driven> {
+        match self {
+            Kind::Sundog(mode) => Some(Driven::Sundog(mode)),
+            Kind::Moka => Some(Driven::Moka),
+            Kind::OlricEmbedded => None,
+            Kind::Server(server) => Some(Driven::Server(server)),
         }
     }
 }
 
 pub enum Target {
     Sundog(SundogTarget),
+    Moka(MokaTarget),
     Server(Box<ServerTarget>),
 }
 
 pub enum Client {
     Sundog(SundogClient),
+    Moka(MokaClient),
     Server(ServerClient),
 }
 
 impl Target {
-    /// Starts `kind`.
+    /// Starts `driven`.
     ///
     /// # Errors
     ///
     /// Returns an error if the target fails to start.
-    pub async fn start(kind: Kind) -> anyhow::Result<Target> {
-        Ok(match kind {
-            Kind::Sundog(mode) => Target::Sundog(SundogTarget::start(mode).await?),
-            Kind::Server(server) => Target::Server(Box::new(ServerTarget::start(server).await?)),
+    pub async fn start(driven: Driven) -> anyhow::Result<Target> {
+        Ok(match driven {
+            Driven::Sundog(mode) => Target::Sundog(SundogTarget::start(mode).await?),
+            Driven::Moka => Target::Moka(MokaTarget::start()),
+            Driven::Server(server) => Target::Server(Box::new(ServerTarget::start(server).await?)),
         })
     }
 
@@ -88,6 +120,7 @@ impl Target {
     pub async fn client(&self) -> anyhow::Result<Client> {
         Ok(match self {
             Target::Sundog(target) => Client::Sundog(target.client()),
+            Target::Moka(target) => Client::Moka(target.client()),
             Target::Server(target) => Client::Server(target.client().await?),
         })
     }
@@ -100,8 +133,9 @@ impl Target {
     /// Returns an error if a server fails the memory query.
     pub async fn memory_used(&self) -> anyhow::Result<Option<u64>> {
         match self {
-            // sundog's memory is what this process holds from jemalloc.
-            Target::Sundog(_) => Ok(crate::sundog_target::allocated_bytes()),
+            // An in-process cache's memory is what this process holds from
+            // jemalloc.
+            Target::Sundog(_) | Target::Moka(_) => Ok(crate::sundog_target::allocated_bytes()),
             Target::Server(target) => target.memory_used().await,
         }
     }
@@ -111,7 +145,7 @@ impl Target {
     pub fn copies(&self) -> u64 {
         match self {
             Target::Sundog(target) => target.copies(),
-            Target::Server(_) => 1,
+            Target::Moka(_) | Target::Server(_) => 1,
         }
     }
 
@@ -119,10 +153,12 @@ impl Target {
     ///
     /// # Errors
     ///
-    /// Returns an error if a sundog cluster does not settle.
+    /// Returns an error if a sundog cluster does not settle, or moka does not
+    /// hold every key.
     pub async fn settle(&self, keys: usize) -> anyhow::Result<()> {
         match self {
             Target::Sundog(target) => target.settle(keys).await,
+            Target::Moka(target) => target.settle(keys),
             Target::Server(_) => Ok(()),
         }
     }
@@ -130,7 +166,7 @@ impl Target {
     #[must_use]
     pub fn image(&self) -> Option<String> {
         match self {
-            Target::Sundog(_) => None,
+            Target::Sundog(_) | Target::Moka(_) => None,
             Target::Server(target) => Some(target.image().to_string()),
         }
     }
@@ -138,6 +174,7 @@ impl Target {
     pub async fn shutdown(self) {
         match self {
             Target::Sundog(target) => target.shutdown().await,
+            Target::Moka(target) => drop(target),
             Target::Server(target) => (*target).shutdown().await,
         }
     }
@@ -152,6 +189,7 @@ impl Client {
     pub async fn get(&mut self, key: &String) -> anyhow::Result<bool> {
         match self {
             Client::Sundog(client) => client.get(key).await,
+            Client::Moka(client) => Ok(client.get(key)),
             Client::Server(client) => client.get(key).await,
         }
     }
@@ -164,6 +202,10 @@ impl Client {
     pub async fn set(&mut self, key: String, value: Vec<u8>) -> anyhow::Result<()> {
         match self {
             Client::Sundog(client) => client.set(key, value).await,
+            Client::Moka(client) => {
+                client.set(key, value);
+                Ok(())
+            }
             Client::Server(client) => client.set(&key, &value).await,
         }
     }
@@ -181,5 +223,65 @@ mod tests {
             assert!(!transport.is_empty(), "{transport:?}");
         }
         assert_eq!(Kind::parse("memcached"), None);
+    }
+
+    #[test]
+    fn targets_come_in_report_order() {
+        assert_eq!(
+            Kind::ALL.map(Kind::name),
+            [
+                "sundog-local",
+                "sundog-replicated",
+                "sundog-distributed",
+                "moka",
+                "olric-embedded",
+                "redis",
+                "valkey",
+                "dragonfly",
+                "olric",
+                "hazelcast",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_embedded_caches_say_how_they_are_reached() {
+        assert_eq!(Kind::Moka.transport(), "in-process");
+        assert_eq!(
+            Kind::OlricEmbedded.transport(),
+            "in-process, in a Go program that embeds Olric"
+        );
+    }
+
+    #[test]
+    fn every_kind_but_embedded_olric_is_driven_from_here() {
+        assert_eq!(Kind::Moka.driven(), Some(Driven::Moka));
+        assert_eq!(Kind::OlricEmbedded.driven(), None);
+        assert_eq!(
+            Kind::Sundog(SundogMode::Local).driven(),
+            Some(Driven::Sundog(SundogMode::Local))
+        );
+        assert_eq!(
+            Kind::Server(Server::Redis).driven(),
+            Some(Driven::Server(Server::Redis))
+        );
+        let undriven = Kind::ALL.into_iter().filter(|k| k.driven().is_none());
+        assert_eq!(undriven.collect::<Vec<_>>(), [Kind::OlricEmbedded]);
+    }
+
+    #[tokio::test]
+    async fn a_moka_target_reads_back_what_its_client_writes() {
+        let target = Target::start(Driven::Moka).await.expect("moka starts");
+        let mut client = target.client().await.expect("a client");
+        let key = "k".to_string();
+        assert!(!client.get(&key).await.expect("reads"));
+        client.set(key.clone(), vec![1]).await.expect("writes");
+        assert!(client.get(&key).await.expect("reads"));
+        target.settle(1).await.expect("one entry settles");
+        assert_eq!(target.copies(), 1);
+        assert_eq!(target.image(), None);
+        #[cfg(not(target_env = "msvc"))]
+        assert!(target.memory_used().await.expect("memory reads").is_some());
+        target.shutdown().await;
     }
 }

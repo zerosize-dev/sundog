@@ -15,6 +15,7 @@ pedantic = { level = "warn", priority = -1 }
 [dependencies]
 anyhow = "1.0.104"
 hdrhistogram = { version = "7.6.0", default-features = false }
+moka = { version = "0.12.16", default-features = false, features = ["sync"] }
 rand = "0.10"
 redis = { version = "1.7.0", default-features = false, features = ["tokio-comp", "aio"] }
 rightsize = "0.8.6"

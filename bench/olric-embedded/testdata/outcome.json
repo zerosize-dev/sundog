@@ -1,0 +1,15 @@
+{
+ "read_nanos": [
+  120,
+  340,
+  95
+ ],
+ "write_nanos": [
+  1500,
+  900
+ ],
+ "read_misses": 1,
+ "errors": 0,
+ "elapsed_secs": 0.25,
+ "build": "github.com/olric-data/olric v0.8.1, go1.26.0"
+}

@@ -301,6 +301,11 @@ pub fn held_bytes(allocated: usize, thread_cached: usize) -> usize {
     allocated.saturating_sub(thread_cached)
 }
 
+/// Held by each test that measures this process's memory or frees much of
+/// it, so one test's figure never moves under another's feet.
+#[cfg(test)]
+pub(crate) static MEMORY_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -326,6 +331,7 @@ mod tests {
     #[cfg(not(target_env = "msvc"))]
     #[test]
     fn allocated_bytes_grow_with_a_live_allocation() {
+        let _memory = MEMORY_TESTS.blocking_lock();
         let before = allocated_bytes().expect("jemalloc reports allocated bytes");
         let held = vec![7u8; 8 * 1024 * 1024];
         let after = allocated_bytes().expect("jemalloc reports allocated bytes");

@@ -1,10 +1,14 @@
 # Weekly competitor benchmark: builds sundog-bench in release mode and runs
-# one zipf workload against sundog in its three modes and against Redis,
-# Valkey, Dragonfly, Olric and Hazelcast, each server in its own container
-# through rightsize. It first runs the crate's tests with the container
-# test switched on, a small workload against every server. The Markdown report lands on the run's summary page,
-# and the JSON and Markdown reports are uploaded as artifacts. The run fails
-# if a target fails or the report breaks ops/bench-gate.json.
+# one zipf workload against sundog in its three modes, the in-process moka
+# and embedded Olric caches, and Redis, Valkey, Dragonfly, Olric and
+# Hazelcast, each server in its own container through rightsize. Embedded
+# Olric runs in the Go program in bench/olric-embedded, which the bench
+# builds with the Go toolchain. The run first runs the crate's tests with the
+# container and embedded Olric tests switched on: a small workload against
+# every server and through the Go program. The Markdown report lands on the
+# run's summary page, and the JSON and Markdown reports are uploaded as
+# artifacts. The run fails if a target fails or the report breaks
+# ops/bench-gate.json.
 # workflow_dispatch reruns it on demand with a different target list, key
 # count, operation count or runner.
 name: Weekly bench
@@ -58,10 +62,17 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # The toolchain the embedded Olric target builds its Go program with.
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: bench/olric-embedded/go.mod
+          cache-dependency-path: bench/olric-embedded/go.sum
+
       - name: cargo test (every server in a container)
         env:
           RIGHTSIZE_BACKEND: docker
           SUNDOG_BENCH_CONTAINERS: "1"
+          SUNDOG_BENCH_OLRIC_EMBEDDED: "1"
         run: cargo test --release -p sundog-bench
 
       - name: cargo build --release

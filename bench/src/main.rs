@@ -1,14 +1,17 @@
-//! `sundog-bench`: one zipf workload against sundog and the servers it is
-//! compared with, reporting read and write latency, throughput and memory
-//! per entry.
+//! `sundog-bench`: one zipf workload against sundog and the caches and servers
+//! it is compared with, reporting read and write latency, throughput and
+//! memory per entry.
 //!
-//! sundog runs in this process, the way a service embeds it. Each server
-//! runs in its own container, started through rightsize, and is reached over
-//! its published port on loopback. Every target gets the same keys, values,
-//! operation mix, worker count and random seed.
+//! sundog and moka run in this process, the way a service embeds them.
+//! Embedded Olric is a Go library, so it runs in a Go program that embeds it.
+//! Each server runs in its own container, started through rightsize, and is
+//! reached over its published port on loopback. Every target gets the same
+//! keys, values, operation mix, worker count and random seed.
 
 mod args;
 mod gate;
+mod moka_target;
+mod olric_embedded;
 #[path = "../../sundog/tests/container_util/pull_retry.rs"]
 mod pull_retry;
 mod report;

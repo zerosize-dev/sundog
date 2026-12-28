@@ -3318,6 +3318,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "hdrhistogram",
+ "moka",
  "rand 0.10.5",
  "redis",
  "rightsize",

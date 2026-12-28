@@ -21,7 +21,8 @@ sundog-bench [options]
 
   --targets a,b,...     targets to run, default all:
                         sundog-local, sundog-replicated, sundog-distributed,
-                        redis, valkey, dragonfly, olric, hazelcast
+                        moka, olric-embedded, redis, valkey, dragonfly, olric,
+                        hazelcast
   --keys N              distinct keys, all loaded first (default 100000)
   --value-bytes N       bytes per value (default 100)
   --ops N               measured operations (default 200000)
@@ -35,7 +36,8 @@ sundog-bench [options]
   --gate PATH           check the report against a JSON gate file
   -h, --help            print this text
 
-Servers run in containers through rightsize; set RIGHTSIZE_BACKEND=docker.";
+Servers run in containers through rightsize; set RIGHTSIZE_BACKEND=docker.
+olric-embedded needs the Go toolchain on PATH.";
 
 /// Whether the arguments ask for the usage text instead of a run.
 #[must_use]
@@ -155,6 +157,19 @@ mod tests {
         assert!(wants_help(&args("--help")));
         assert!(wants_help(&args("--keys 10 -h")));
         assert!(!wants_help(&args("--keys 10")));
+    }
+
+    #[test]
+    fn usage_names_every_target() {
+        for kind in Kind::ALL {
+            assert!(
+                USAGE
+                    .split([' ', ',', '\n'])
+                    .any(|word| word == kind.name()),
+                "{} is missing from the usage text",
+                kind.name()
+            );
+        }
     }
 
     #[test]

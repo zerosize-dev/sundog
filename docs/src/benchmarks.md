@@ -1,10 +1,11 @@
 # Benchmarks
 
 `sundog-bench`, the `bench` crate in the repository, runs one workload
-against sundog and the systems it is compared with: Redis, Valkey,
-Dragonfly, Olric and Hazelcast. Each target gets the same keys, values,
-operation mix, worker count and random seed. The report gives read and
-write latency at p50 and p99, throughput, and memory per entry.
+against sundog and the systems it is compared with: two other in-process
+caches, moka and embedded Olric, and five servers, Redis, Valkey, Dragonfly,
+Olric and Hazelcast. Each target gets the same keys, values, operation mix,
+worker count and random seed. The report gives read and write latency at p50
+and p99, throughput, and memory per entry.
 
 ## The workload
 
@@ -15,7 +16,8 @@ write latency at p50 and p99, throughput, and memory per entry.
 - **Mix**: 90% reads and 10% writes.
 - **Key choice**: a zipf distribution with exponent 0.99, so a few keys
   take most of the traffic, as in a real cache.
-- **Workers**: 16, each with its own client.
+- **Workers**: 16. Each has its own connection to a server; the workers of an
+  in-process target share the one cache.
 - **Operations**: 20,000 unmeasured warm-up operations, then 200,000
   measured ones.
 
@@ -28,6 +30,8 @@ Every value is a flag on the command line, listed by `sundog-bench --help`.
 | `sundog-local` | one node, `Mode::Local` | in-process |
 | `sundog-replicated` | three nodes, `Mode::Replicated` | in-process; reads never leave the process |
 | `sundog-distributed` | three nodes, `Mode::distributed()` with two owners | in-process; `fetch` of a key this node does not own is one loopback round trip |
+| `moka` | `moka::sync::Cache` with no capacity bound, like the sundog caches | in-process |
+| `olric-embedded` | one Olric node embedded in a Go program, `bench/olric-embedded` | in-process, inside that program |
 | `redis` | `redis:8` | loopback TCP, RESP `GET` and `SET` |
 | `valkey` | `ghcr.io/valkey-io/valkey:8` | loopback TCP, RESP `GET` and `SET` |
 | `dragonfly` | the Dragonfly image | loopback TCP, RESP `GET` and `SET` |
@@ -40,12 +44,37 @@ cluster run in the same process and talk over loopback. A
 `sundog-distributed` read goes through `fetch`, which serves a key this
 node owns locally and asks an owner for the rest.
 
+moka runs in the benchmark process too, and the same Rust workers drive it.
+
+Olric is a Go library, so the workers of `olric-embedded` are goroutines in a
+Go program that `sundog-bench` builds with `go build` and starts.
+`sundog-bench` draws every operation, the program runs them against its
+embedded node and returns each latency, and the report is built from those
+latencies the same way as for every other target. A sundog or moka read
+returns an owned copy of the value. An embedded Olric read returns the value
+as a view of Olric's storage, without copying it.
+
+The workers of an in-process target take turns on the cores. The Rust workers
+are tasks on a runtime with one thread per core, and a call that never waits
+keeps its thread, so a worker runs its operations back to back and at most one
+worker per core runs at a time. A `sundog-distributed` fetch from another node
+waits for the network, and another worker takes the thread meanwhile. The Go
+program runs `olric-embedded` like the calls that never wait: it starts the 16
+goroutines and lets as many run at once as there are cores.
+
+Throughput is the measured operations over the wall time of the measured
+phase, which includes the harness's own work between operations. The Rust
+workers draw each operation as they go. The Go program receives its operations
+drawn, so the `olric-embedded` throughput leaves that work out.
+
 Each server runs in its own container, started through
 [`rightsize`](https://crates.io/crates/rightsize), and the benchmark reaches
-it over the container's published port. The comparison is an embedded
-cache against a networked one: a server read costs a round trip that an
-embedded read does not. The report says how each target is reached, next to
-its figures.
+it over the container's published port. Against a server, the comparison is
+an embedded cache against a networked one: a server read costs a round trip
+that an embedded read does not. The report says how each target is reached,
+next to its figures. The like-for-like comparison for `sundog-local` is with
+`moka` and `olric-embedded`: all three keep one copy in the process that
+reads it.
 
 `SUNDOG_BENCH_<SERVER>_IMAGE` replaces a server's image, for example
 `SUNDOG_BENCH_REDIS_IMAGE=redis:7.4`. The weekly workflow takes the Redis
@@ -84,8 +113,8 @@ GitHub Actions runner:
 The Olric row measures Olric 0.8.1, pulled as
 `ghcr.io/olric-data/olric:latest`.
 
-The comparison is an embedded cache against a networked one, so three things
-shape the figures:
+Against a server, the comparison is an embedded cache against a networked
+one, so three things shape that comparison:
 
 - **The servers**: their figures include the loopback TCP round trip to the
   container. Across a real network that round trip grows, while a `Local` or
@@ -112,7 +141,11 @@ divided by the key count times the copies held:
   same kind of figure Redis reports as `used_memory`.
   A `sundog-replicated` cluster holds three copies of each entry and a
   `sundog-distributed` one holds two, so both report bytes per copy.
+- **moka**: the same jemalloc figure as sundog, for one copy of each entry.
 - **Redis, Valkey and Dragonfly**: `used_memory` from `INFO memory`.
+- **`olric-embedded`**: not reported. Olric allocates its storage in 1 MiB
+  tables for each of its 271 partitions, so at 100,000 keys the heap growth
+  measures those tables and not the entries.
 - **Olric and Hazelcast**: not reported. Hazelcast's memcache protocol has
   no memory figure, and Olric's Go heap still holds garbage its collector
   has not reclaimed.
@@ -136,11 +169,15 @@ RIGHTSIZE_BACKEND=docker cargo run --release -p sundog-bench -- \
   --report-md bench-report.md --gate ops/bench-gate.json
 ```
 
-`--targets` picks a subset. sundog alone needs no container backend:
+`olric-embedded` needs the Go toolchain on `PATH`, in the version
+`bench/olric-embedded/go.mod` names; `go` fetches that version when the
+installed one is older.
+
+`--targets` picks a subset. sundog and moka need no container backend:
 
 ```sh
 cargo run --release -p sundog-bench -- \
-  --targets sundog-local,sundog-replicated,sundog-distributed
+  --targets sundog-local,sundog-replicated,sundog-distributed,moka
 ```
 
 `.github/workflows/weekly-bench.yml` runs the full set every week and posts

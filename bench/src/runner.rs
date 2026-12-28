@@ -6,9 +6,8 @@ use std::time::Instant;
 
 use anyhow::Context as _;
 use hdrhistogram::Histogram;
-use rand::rngs::SmallRng;
-use rand::{RngExt as _, SeedableRng as _};
 
+use crate::olric_embedded;
 use crate::report::TargetResult;
 use crate::summary::{self, Summary};
 use crate::target::{Kind, Target};
@@ -23,13 +22,21 @@ struct Observed {
     elapsed_secs: f64,
 }
 
-/// Runs `workload` against `kind` from start to shutdown.
+/// Runs `workload` against `kind` from start to shutdown. Embedded Olric
+/// runs its operations in its own program; every other target is driven from
+/// here.
 ///
 /// # Errors
 ///
 /// Returns an error if the target fails to start, load or settle.
 pub async fn run(kind: Kind, workload: &Workload) -> anyhow::Result<TargetResult> {
-    let target = Target::start(kind)
+    let Some(driven) = kind.driven() else {
+        let workload = workload.clone();
+        return tokio::task::spawn_blocking(move || olric_embedded::run(&workload))
+            .await
+            .context("the olric-embedded runner panicked")?;
+    };
+    let target = Target::start(driven)
         .await
         .with_context(|| format!("{} starts", kind.name()))?;
     let result = measure(kind, &target, workload).await;
@@ -51,7 +58,7 @@ async fn measure(kind: Kind, target: &Target, workload: &Workload) -> anyhow::Re
         workload,
         &zipf,
         workload.warmup_ops,
-        workload.seed ^ 0xA5A5,
+        workload.warmup_seed(),
     )
     .await?;
     let observed = phase(target, workload, &zipf, workload.ops, workload.seed).await?;
@@ -108,25 +115,22 @@ async fn phase(
     ops: usize,
     seed: u64,
 ) -> anyhow::Result<Observed> {
-    let per_worker = ops.div_ceil(workload.concurrency.max(1));
     let mut clients = Vec::with_capacity(workload.concurrency);
     for _ in 0..workload.concurrency {
         clients.push(target.client().await?);
     }
     let phase_started = Instant::now();
     let mut tasks = tokio::task::JoinSet::new();
-    for (worker, mut client) in clients.into_iter().enumerate() {
-        let zipf = Arc::clone(zipf);
-        let (read_ratio, value_bytes) = (workload.read_ratio, workload.value_bytes);
-        let mut rng = SmallRng::seed_from_u64(seed.wrapping_add(worker as u64));
+    let streams = workload.streams(zipf, ops, seed);
+    for (mut client, stream) in clients.into_iter().zip(streams) {
+        let value_bytes = workload.value_bytes;
         tasks.spawn(async move {
             let mut reads = summary::histogram();
             let mut writes = summary::histogram();
             let (mut read_misses, mut errors) = (0u64, 0u64);
-            for _ in 0..per_worker {
-                let index = zipf.sample(rng.random::<f64>());
+            for workload::Op { index, read } in stream {
                 let key = workload::key(index);
-                if workload::is_read(rng.random::<f64>(), read_ratio) {
+                if read {
                     let started = Instant::now();
                     let outcome = client.get(&key).await;
                     summary::record(&mut reads, nanos(started));
@@ -213,8 +217,85 @@ mod tests {
         assert_eq!(bytes_per_entry(Some(0), Some(10), 0, 1), None);
     }
 
+    /// What every complete run of 2,000 operations shows.
+    fn assert_a_clean_run(result: &TargetResult) {
+        assert_eq!(result.errors, 0, "{}", result.target);
+        assert_eq!(
+            result.read_misses, 0,
+            "every key is loaded: {}",
+            result.target
+        );
+        assert_eq!(
+            result.reads.count + result.writes.count,
+            2_000,
+            "{}",
+            result.target
+        );
+        assert!(
+            result.reads.count > result.writes.count,
+            "{}",
+            result.target
+        );
+        assert!(result.throughput_ops_per_s > 0.0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn moka_runs_a_small_workload_without_errors() {
+        let _memory = crate::sundog_target::MEMORY_TESTS.lock().await;
+        // Enough data that the growth stands clear of what other tests
+        // allocate and free at the same time.
+        let workload = Workload {
+            keys: 2_000,
+            value_bytes: 1_024,
+            ops: 2_000,
+            warmup_ops: 200,
+            concurrency: 4,
+            ..Workload::default()
+        };
+        let result = run(Kind::Moka, &workload).await.expect("the run completes");
+        assert_a_clean_run(&result);
+        assert_eq!(result.image, None);
+        assert_eq!(result.copies, 1);
+        #[cfg(not(target_env = "msvc"))]
+        assert!(result.bytes_per_entry.is_some(), "{result:?}");
+    }
+
+    /// Runs a small workload through the Go helper. Skipped unless
+    /// `SUNDOG_BENCH_OLRIC_EMBEDDED=1`, as it needs the Go toolchain.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn olric_embedded_runs_a_small_workload() {
+        if std::env::var("SUNDOG_BENCH_OLRIC_EMBEDDED").as_deref() != Ok("1") {
+            eprintln!("skipped: set SUNDOG_BENCH_OLRIC_EMBEDDED=1 with Go on PATH");
+            return;
+        }
+        let workload = Workload {
+            keys: 500,
+            value_bytes: 32,
+            ops: 2_000,
+            warmup_ops: 200,
+            concurrency: 4,
+            ..Workload::default()
+        };
+        let result = run(Kind::OlricEmbedded, &workload)
+            .await
+            .expect("the run completes");
+        eprintln!(
+            "{}: {:?} {:?} {:.0} ops/s",
+            result.target, result.reads, result.writes, result.throughput_ops_per_s
+        );
+        assert_a_clean_run(&result);
+        assert!(
+            result
+                .image
+                .as_deref()
+                .is_some_and(|image| image.starts_with("github.com/olric-data/olric ")),
+            "{result:?}"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn every_sundog_mode_runs_a_small_workload_without_errors() {
+        let _memory = crate::sundog_target::MEMORY_TESTS.lock().await;
         let workload = Workload {
             keys: 500,
             value_bytes: 32,
@@ -231,24 +312,7 @@ mod tests {
             let result = run(Kind::Sundog(mode), &workload)
                 .await
                 .expect("the run completes");
-            assert_eq!(result.errors, 0, "{}", result.target);
-            assert_eq!(
-                result.read_misses, 0,
-                "every key is loaded: {}",
-                result.target
-            );
-            assert_eq!(
-                result.reads.count + result.writes.count,
-                2_000,
-                "{}",
-                result.target
-            );
-            assert!(
-                result.reads.count > result.writes.count,
-                "{}",
-                result.target
-            );
-            assert!(result.throughput_ops_per_s > 0.0);
+            assert_a_clean_run(&result);
         }
     }
 

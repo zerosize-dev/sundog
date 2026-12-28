@@ -26,6 +26,13 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # sundog-bench's embedded Olric target is a Go program in
+      # bench/olric-embedded.
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: bench/olric-embedded/go.mod
+          cache-dependency-path: bench/olric-embedded/go.sum
+
       - name: cargo fmt --check
         run: cargo fmt --all --check
 
@@ -83,6 +90,16 @@ jobs:
             exit 1
           fi
 
+      # The Go program is outside the cargo workspace, so no cargo lane
+      # formats, vets or tests it.
+      - name: gofmt, go vet and go test (Olric bench helper)
+        working-directory: bench/olric-embedded
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then echo "$unformatted"; exit 1; fi
+          go vet ./...
+          go test ./...
+
       # Links sundog into a binary with the features sundog's own dependencies
       # turn on and no others. A build of the whole workspace also has the
       # features other members turn on, which hides one that sundog is missing.
@@ -95,7 +112,11 @@ jobs:
       - name: cargo doc (all features)
         run: cargo doc --package sundog --no-deps --all-features
 
+      # The variable switches on the sundog-bench test that builds the Go
+      # program and runs a small workload through it.
       - name: cargo test
+        env:
+          SUNDOG_BENCH_OLRIC_EMBEDDED: "1"
         run: cargo test --workspace
 
       - name: cargo test (turmoil simulation suite)
