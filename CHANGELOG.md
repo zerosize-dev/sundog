@@ -3,6 +3,19 @@
 All notable changes to this project are documented in this file. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Changed
+
+- **CI runs on Linux runners only.** `ci.yml` has no job on a macOS or
+  Windows runner. The removed `os-matrix` job ran the workspace suite, the
+  simulation suite and the `spill` suite on both. GitHub cancels a job that
+  no hosted macOS runner picks up before it runs a step, and that fails the
+  whole run. With their default inputs, the workflows compile none of the
+  code behind `cfg(windows)`, `cfg(not(unix))`,
+  `cfg(not(target_os = "linux"))` or `cfg(target_env = "msvc")`, and run no
+  test on macOS or Windows. No library change.
+
 ## [0.6.17] – 2026-12-27
 
 ### Added

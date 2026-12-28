@@ -121,40 +121,6 @@ jobs:
       - name: cargo test (spill,prometheus features)
         run: cargo test --package sundog --features spill,prometheus
 
-  # Portability lane: the crate claims no OS-specific behavior, but mDNS,
-  # socket handling, and timers all differ per platform — this proves the
-  # workspace builds and its default-feature test suite (plus the turmoil
-  # sim lane) passes on macOS and Windows, not only Linux. The container/
-  # musl and tls,prometheus lanes stay Linux-only: containers need a Linux
-  # docker host, and the `tls` feature's aws-lc-rs build wants NASM on
-  # Windows — a separate decision from plain portability.
-  os-matrix:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install stable toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: cargo test
-        run: cargo test --workspace
-
-      - name: cargo test (turmoil simulation suite)
-        run: cargo test --package sundog --features sim --test 'sim*'
-
-      # The spill tier's positional I/O is platform-gated, unix pread/pwrite
-      # against windows seek_read/seek_write. This lane runs those
-      # primitives on macOS and Windows, not only Linux's lane above. Never
-      # combined with `sim`.
-      - name: cargo test (spill feature)
-        run: cargo test --package sundog --features spill
-
   # Container-backed multi-node suite, exclusively through the `rightsize`
   # crate — no docker CLI, no bollard. Separate job because it needs the
   # musl target/toolchain and a container backend that the other lanes
