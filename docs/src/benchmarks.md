@@ -90,28 +90,43 @@ surfaces at once.
 On one machine, at the median, a `Local` or `Replicated` read is more than
 500 times faster than a Redis, Valkey or Dragonfly read, a write more than
 100 times faster, and throughput more than 50 times higher. The weakest pairing
-in each case is `Replicated` against Valkey: 156 µs / 0.27 µs is 578 for
-reads, 156 µs / 1.28 µs is 122 for writes, and 5.60M / 88.8K ops/s is 63 for
+in each case is `Replicated` against Valkey: 212 µs / 0.36 µs is 589 for
+reads, 212 µs / 1.82 µs is 116 for writes, and 4.25M / 67.4K ops/s is 63 for
 throughput. The ratios are for `Local` and `Replicated`. A `Distributed` read
-of a key another node owns costs a round trip, which sets its 307 µs read
-p99 and holds its throughput to 343K ops/s.
+of a key another node owns costs a round trip, which sets its 452 µs read
+p99 and holds its throughput to 252K ops/s.
 
 The figures below come from one run of the workload above on a 4-core
 GitHub Actions runner:
 
 | Target | Read p50 | Read p99 | Write p50 | Write p99 | Throughput |
 |---|---:|---:|---:|---:|---:|
-| sundog, `Local` | 0.26 µs | 0.66 µs | 1.10 µs | 1.71 µs | 6.41M ops/s |
-| sundog, `Replicated`, 3 nodes | 0.27 µs | 0.69 µs | 1.28 µs | 3.52 µs | 5.60M ops/s |
-| sundog, `Distributed`, 3 nodes | 0.93 µs | 307 µs | 1.36 µs | 2.62 µs | 343K ops/s |
-| Redis 8 | 161 µs | 582 µs | 162 µs | 588 µs | 84.6K ops/s |
-| Valkey 8 | 156 µs | 556 µs | 156 µs | 574 µs | 88.8K ops/s |
-| Dragonfly | 237 µs | 1,745 µs | 238 µs | 1,832 µs | 55.4K ops/s |
-| Olric | 216 µs | 539 µs | 217 µs | 539 µs | 69.4K ops/s |
-| Hazelcast 5.5 | 343 µs | 810 µs | 347 µs | 828 µs | 43.1K ops/s |
+| sundog, `Local` | 0.35 µs | 0.74 µs | 1.55 µs | 2.20 µs | 4.26M ops/s |
+| sundog, `Replicated`, 3 nodes | 0.36 µs | 0.79 µs | 1.82 µs | 4.13 µs | 4.25M ops/s |
+| sundog, `Distributed`, 3 nodes | 1.67 µs | 452 µs | 2.96 µs | 5.80 µs | 252K ops/s |
+| moka | 0.32 µs | 12 µs | 1.14 µs | 2.40 µs | 3.82M ops/s |
+| Olric, embedded | 1.10 µs | 11 µs | 1.55 µs | 9.17 µs | 1.68M ops/s |
+| Redis 8 | 242 µs | 693 µs | 241 µs | 682 µs | 58.3K ops/s |
+| Valkey 8 | 212 µs | 596 µs | 212 µs | 605 µs | 67.4K ops/s |
+| Dragonfly | 301 µs | 702 µs | 303 µs | 712 µs | 49.7K ops/s |
+| Olric, server | 301 µs | 722 µs | 303 µs | 727 µs | 50.3K ops/s |
+| Hazelcast 5.5 | 428 µs | 936 µs | 434 µs | 946 µs | 35.1K ops/s |
 
-The Olric row measures Olric 0.8.1, pulled as
-`ghcr.io/olric-data/olric:latest`.
+Both Olric rows measure Olric 0.8.1: the server pulled as
+`ghcr.io/olric-data/olric:latest`, and the embedded node built from the Go
+module with Go 1.26.0.
+
+Among `Local`, moka and embedded Olric, the three caches that keep one copy in
+the process that reads it, moka has the lowest medians: a 0.32 µs read and a
+1.14 µs write, against 0.35 µs and 1.55 µs for `Local`. `Local` has the lowest
+read p99, 0.74 µs against moka's 12 µs, and the highest throughput, 4.26M
+ops/s against 3.82M. A moka read adds a record to a log, and so does a write.
+A read that finds 64 or more read records waiting applies both logs on its own
+thread before it returns, unless another thread is doing so. About one read in
+64 does that work, and those reads set moka's read p99. Embedded Olric reads
+in 1.10 µs at the median and 11 µs at p99, writes in 1.55 µs at the median,
+and reaches 1.68M ops/s, a figure that leaves out the work of drawing the
+operations.
 
 Against a server, the comparison is an embedded cache against a networked
 one, so three things shape that comparison:
@@ -125,10 +140,11 @@ one, so three things shape that comparison:
   Neither waits on the network, so their latency leaves out the network.
 - **`Distributed` reads**: a node owns about two thirds of the keys (two
   owners on three nodes). It reads those from memory, and each of the rest
-  costs one round trip to an owner. Those remote reads set the 307 µs p99.
+  costs one round trip to an owner. Those remote reads set the 452 µs p99.
 
 The servers hold each entry in less memory: Redis and Valkey used 166 to 168
-bytes per entry, Dragonfly 131, and sundog 205 to 223 bytes per copy.
+bytes per entry, Dragonfly 131, and sundog 205 to 250 bytes per copy. moka
+used 405 bytes per entry.
 [Bytes per entry](sizing.md#bytes-per-entry) breaks down sundog's layout.
 
 ## Memory per entry
@@ -146,9 +162,9 @@ divided by the key count times the copies held:
 - **`olric-embedded`**: not reported. Olric allocates its storage in 1 MiB
   tables for each of its 271 partitions, so at 100,000 keys the heap growth
   measures those tables and not the entries.
-- **Olric and Hazelcast**: not reported. Hazelcast's memcache protocol has
-  no memory figure, and Olric's Go heap still holds garbage its collector
-  has not reclaimed.
+- **The Olric server and Hazelcast**: not reported. Hazelcast's memcache
+  protocol has no memory figure, and the Olric server's Go heap still holds
+  garbage its collector has not reclaimed.
 
 Every target runs in a fresh child process, so memory one target freed
 never makes the next one look smaller.

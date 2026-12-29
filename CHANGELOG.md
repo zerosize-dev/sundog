@@ -13,7 +13,8 @@ All notable changes to this project are documented in this file. Format follows
   `bench/olric-embedded`, which runs the operations `sundog-bench` draws and
   returns each latency. The `olric-embedded` row needs the Go toolchain on
   `PATH`, and the report's image column names the Olric module version and Go
-  version for that row. No library change.
+  version for that row. The benchmarks page has a results row for each and
+  compares them with `Local`. No library change.
 
 ### Changed
 
