@@ -33,6 +33,7 @@ mod distributed;
 mod distributed_fill;
 mod expiry_tombstone;
 mod fan_out_view;
+mod forward_ledger;
 mod gc_digests;
 mod get_many;
 mod invalidation_fold;
@@ -168,7 +169,7 @@ fn applied_writes<K: std::fmt::Debug>(items: Vec<FanOutItem<K>>) -> Vec<(K, Hlc)
         .into_iter()
         .map(|item| match item {
             FanOutItem::Applied(key, ver) => (key, ver),
-            FanOutItem::Forward(rec) | FanOutItem::HandOff(rec, _) => {
+            FanOutItem::Forward(rec) | FanOutItem::Resend(rec) | FanOutItem::HandOff(rec, _) => {
                 panic!("expected only FanOutItem::Applied, found a forwarded record: {rec:?}")
             }
         })

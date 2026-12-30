@@ -23,6 +23,18 @@ use super::{ConflictResolver, LwwResolver};
 #[cfg(doc)]
 use crate::error::CacheError;
 
+/// What an owner answers for the forwarded records of one batch, by version.
+/// A record in neither list is not answered: its writer offers it again.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ForwardAnswers {
+    /// Records this owner takes no further copy of: stored, already held, or
+    /// beaten by what it holds.
+    pub settled: Vec<Hlc>,
+    /// Records this owner does not store however often they are sent.
+    pub refused: Vec<Hlc>,
+}
+
 /// [`ShardOps::ae_scoped_digests_for`]'s answer: one view's hash and what
 /// a round under it compares.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,7 +122,7 @@ pub trait ShardOps: Send + Sync {
 
     /// [`ShardOps::apply_remote_batch`] for the records of a
     /// [`crate::wire::Msg::ForwardBatch`] whose writer may have kept no copy:
-    /// a `Mode::Distributed` writer keeps none of a write to a part it does
+    /// a `Mode::Distributed` writer stores none of a write to a part it does
     /// not own, and a record another node relays, or one sent under a view
     /// this node does not hold, may be such a write. A record this shard
     /// refuses for a stamp further ahead of its clock than `max_clock_skew`
@@ -138,6 +150,45 @@ pub trait ShardOps: Send + Sync {
             }
         })
     }
+
+    /// [`ShardOps::apply_forward_run`], answering what this owner says of the
+    /// `held` records ([`ForwardAnswers`]). Default: applies the run and
+    /// answers nothing.
+    fn apply_forward_run_settling(
+        &self,
+        held: Vec<WireRecord>,
+        kept: Vec<WireRecord>,
+    ) -> BoxFuture<'_, ForwardAnswers> {
+        Box::pin(async move {
+            self.apply_forward_run(held, kept).await;
+            ForwardAnswers::default()
+        })
+    }
+
+    /// Splits resent records into those safe to apply and the versions of
+    /// those to refuse, which are stale enough that a delete newer than them
+    /// may have been collected. Default: every record is safe, for a shard
+    /// that collects no delete.
+    fn fresh_resends(&self, recs: Vec<WireRecord>) -> (Vec<WireRecord>, Vec<Hlc>) {
+        (recs, Vec::new())
+    }
+
+    /// Takes `from`'s answers for records this shard forwarded and retains.
+    /// Default: ignores them, for a shard that retains nothing.
+    fn forward_answered(&self, from: NodeId, answers: ForwardAnswers) {
+        let _ = (from, answers);
+    }
+
+    /// Whether an answer to a record this shard forwarded once is still to be
+    /// expected, which a close waits for. Default: `false`.
+    fn forwards_unacked_in_flight(&self) -> bool {
+        false
+    }
+
+    /// Drops every record retained for forwarded writes and retains none from
+    /// then on: the last step a closing cache takes with them. Default: does
+    /// nothing.
+    fn close_forward_ledger(&self) {}
 
     /// Drops the local copy of `key` iff `ver` is newer than the locally stored
     /// version. Not routed through [`ConflictResolver`]: an invalidation

@@ -5,8 +5,8 @@
 //! nowhere and deletes nothing (see
 //! `engine::expiry::drops_lapsed_tombstone`). Each one counts in
 //! `sundog_tombstones_ignored_total{cache}`. A forwarded delete that arrives
-//! lapsed is the only copy of a non-owner's write, so it also logs a warning,
-//! at most once per [`IGNORED_FORWARD_WARN_SPACING_MS`].
+//! lapsed is a non-owner's write that no node applies, so it also logs a
+//! warning, at most once per [`IGNORED_FORWARD_WARN_SPACING_MS`].
 
 use std::hash::Hash;
 use std::sync::atomic::Ordering;
@@ -38,8 +38,8 @@ where
     /// Counts `ignored` tombstones one inbound batch dropped as lapsed in
     /// `sundog_tombstones_ignored_total{cache}`. When the batch came by
     /// forward ([`Inbound::Forwarded`]), the delete is lost, since every node
-    /// ignores a lapsed tombstone alike and a non-owner writer kept no copy:
-    /// it is also logged at `warn`, rate limited.
+    /// ignores a lapsed tombstone alike, a resend of it included: it is also
+    /// logged at `warn`, rate limited.
     pub(super) fn note_ignored_tombstones(&self, ignored: u64, inbound: Inbound) {
         if ignored == 0 {
             return;

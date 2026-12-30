@@ -4,6 +4,7 @@
 use super::startup::dead_gossip_addr;
 use super::*;
 use crate::cache::open::{OpenGuard, reserve_name};
+use crate::ownership::{OwnershipTracker, OwnershipView, ResidencySet};
 use crate::store::FanOutItem;
 
 /// How long a cancelled open runs before its timeout drops it: past the registry insert, inside
@@ -559,6 +560,49 @@ async fn a_guard_dropped_with_no_runtime_frees_the_name_without_panicking() {
     assert_nothing_listed(&cluster);
     assert!(!cluster.is_closing("g"));
     assert!(registered.cancel.is_cancelled());
+    cluster.shutdown().await;
+}
+
+/// A drop with no runtime to run the teardown on closes the forward ledger, while another handle
+/// still holds the shard.
+#[tokio::test]
+async fn a_guard_dropped_with_no_runtime_closes_the_forward_ledger() {
+    let cluster = solo_cluster("cache-it-guard-ledger").await;
+    let (tracker, tx) = OwnershipTracker::seed(
+        NodeId::from(1),
+        &[],
+        &std::collections::HashMap::new(),
+        &SmolStr::new("g"),
+        NonZeroU8::new(1).expect("nonzero"),
+    );
+    // Node 1 is in no view of the other node alone, so it owns no key.
+    tx.send(Arc::new(OwnershipView::compute(
+        NodeId::from(1),
+        vec![NodeId::from(2)],
+        NonZeroU8::new(1).expect("nonzero"),
+    )))
+    .expect("receiver alive");
+    let shard = Arc::new(
+        Shard::<u32, String>::new(
+            SmolStr::new("g"),
+            Mode::distributed(),
+            NodeId::from(1),
+            u64::MAX,
+            None,
+            None,
+        )
+        .with_max_clock_skew(Some(Duration::from_secs(1)))
+        .with_ownership(tracker, Arc::new(ResidencySet::new())),
+    );
+    let (_cancel, _tasks, guard) = register_shard(&cluster, &shard).await;
+    shard.insert(1, "one".to_string()).await.expect("forwarded");
+    assert_eq!(shard.forwards_retained().0, 1);
+
+    std::thread::spawn(move || drop(guard))
+        .join()
+        .expect("the drop does not panic");
+
+    assert_eq!(shard.forwards_retained(), (0, 0));
     cluster.shutdown().await;
 }
 

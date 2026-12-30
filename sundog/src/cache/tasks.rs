@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::cluster::Cluster;
-use crate::store::{Mode, PartId, Shard, ShardOps, now_ms};
+use crate::store::{ForwardAnswers, Mode, PartId, Shard, ShardOps, now_ms};
 
 use super::load::refresh_task;
 #[cfg(doc)]
@@ -122,7 +122,10 @@ pub(super) async fn spawn_cache_tasks<K, V>(
         );
     }
     if matches!(mode, Mode::Distributed { .. }) && shard.holds_skewed_forwards() {
-        cluster.spawn_tracked_in(tasks, skew_hold_task(Arc::clone(shard), cancel.clone()));
+        cluster.spawn_tracked_in(
+            tasks,
+            skew_hold_task(Arc::clone(shard), |_| {}, cancel.clone()),
+        );
     }
     if let Some(requests) = shard.take_refresh_requests() {
         cluster.spawn_tracked_in(
@@ -198,11 +201,15 @@ where
 /// holds no forward it refused for skew, so an idle cache costs no wake-ups.
 /// With records held it sleeps until the earliest comes due, in slices of at
 /// most [`Shard::next_skew_wait`]'s poll so a wall-clock step cannot strand a
-/// release, and releases whatever is due. [`Cache::close`] hands the hold to
+/// release, and releases whatever is due, handing what the release answers for
+/// the records to `on_answers`. [`Cache::close`] hands the hold to
 /// the fan-out before this task is cancelled, so its timing is never
 /// load-bearing for a graceful close.
-pub(super) async fn skew_hold_task<K, V>(shard: Arc<Shard<K, V>>, cancel: CancellationToken)
-where
+pub(super) async fn skew_hold_task<K, V>(
+    shard: Arc<Shard<K, V>>,
+    on_answers: impl Fn(ForwardAnswers) + Send + 'static,
+    cancel: CancellationToken,
+) where
     K: Hash + Eq + Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
     V: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
 {
@@ -217,7 +224,7 @@ where
             Some(wait) => tokio::select! {
                 () = cancel.cancelled() => return,
                 () = shard.skew_wake_notified() => {}
-                () = tokio::time::sleep(wait) => shard.release_due_skewed().await,
+                () = tokio::time::sleep(wait) => on_answers(shard.release_due_skewed().await),
             },
         }
     }

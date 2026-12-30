@@ -143,7 +143,7 @@ impl SkewRig {
     }
 }
 
-/// The writer keeps no copy of a forward, so an owner that refuses its stamp
+/// The writer stores none of a forward, so an owner that refuses its stamp
 /// for skew holds the record and applies it once its clock is within the
 /// bound, about `LEAD_MS - SKEW_MS` after the write.
 #[tokio::test]
@@ -219,6 +219,32 @@ async fn forwarded_batches_refused_for_clock_skew_reach_their_owners() {
     for &key in &keys {
         rig.owners_converge_on(key, None).await;
     }
+    rig.shutdown().await;
+}
+
+/// A resend drained from the queue goes to the key's owners as a forward does.
+/// The writer stores none of it, so nothing but that send delivers it.
+#[tokio::test]
+async fn a_resend_drained_by_the_fan_out_reaches_the_owners() {
+    use crate::cluster::fan_out::fan_out_batch;
+    use crate::store::FanOutItem;
+
+    let name = "cache-it-forward-skew-resend";
+    let rig = SkewRig::open(name).await;
+    let key = rig.keys_the_writer_does_not_own(1)[0];
+    let mut rec = test_record(key, "resent", rig.nodes[2].node_id());
+    rec.ver.wall_ms = now_ms();
+
+    fan_out_batch(
+        &rig.writer.shard,
+        &rig.nodes[2],
+        &SmolStr::new(name),
+        Mode::distributed(),
+        vec![FanOutItem::Resend(rec)],
+    )
+    .await;
+
+    rig.owners_converge_on(key, Some("resent")).await;
     rig.shutdown().await;
 }
 
@@ -593,7 +619,13 @@ async fn the_release_task_applies_a_record_when_it_comes_due_and_ends_on_cancel(
     );
     assert!(shard.holds_skewed_forwards());
     let cancel = CancellationToken::new();
-    let task = tokio::spawn(skew_hold_task(Arc::clone(&shard), cancel.clone()));
+    let answered = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&answered);
+    let task = tokio::spawn(skew_hold_task(
+        Arc::clone(&shard),
+        move |answers| seen.lock().expect("lock").extend(answers.settled),
+        cancel.clone(),
+    ));
 
     // Due once the refusal window passes; a second record due in an hour
     // stays held.
@@ -601,6 +633,7 @@ async fn the_release_task_applies_a_record_when_it_comes_due_and_ends_on_cancel(
     soon.ver.wall_ms = now_ms() + LEAD_MS;
     let mut later = test_record(2, "later", NodeId::from(77));
     later.ver.wall_ms = now_ms() + SKEW_MS + 3_600_000;
+    let soon_ver = soon.ver;
     ShardOps::apply_forwarded_batch(shard.as_ref(), vec![soon, later]).await;
     assert_eq!(shard.get(&1).await, None);
 
@@ -615,6 +648,12 @@ async fn the_release_task_applies_a_record_when_it_comes_due_and_ends_on_cancel(
         1,
         "the record due in an hour stays held"
     );
+    wait_until(
+        CONVERGE_BUDGET,
+        "the task hands on the release's answers",
+        async || *answered.lock().expect("lock") == [soon_ver],
+    )
+    .await;
 
     cancel.cancel();
     tokio::time::timeout(Duration::from_secs(2), task)
@@ -991,4 +1030,44 @@ async fn a_shutdown_delivers_a_held_forward_to_an_owner_briefly_missing_from_the
     drop(cache_a);
     cache_b.close().await;
     b.shutdown().await;
+}
+
+/// Closing a cache, and shutting its cluster down, close the ledger of the
+/// writes it forwarded and no owner has answered for.
+#[tokio::test]
+async fn closing_a_cache_or_shutting_down_closes_its_forward_ledger() {
+    for shutdown in [false, true] {
+        let name = if shutdown {
+            "cache-it-forward-skew-ledger-shutdown"
+        } else {
+            "cache-it-forward-skew-ledger-close"
+        };
+        let rig = SkewRig::open(name).await;
+        let key = rig.keys_the_writer_does_not_own(1)[0];
+        rig.writer
+            .insert(key, "forwarded".into())
+            .await
+            .expect("the writer forwards");
+        let shard = Arc::clone(&rig.writer.shard);
+        assert_eq!(shard.forwards_retained().0, 1);
+
+        let SkewRig {
+            nodes,
+            owners,
+            writer,
+        } = rig;
+        if shutdown {
+            nodes[2].clone().shutdown().await;
+        } else {
+            writer.close().await;
+        }
+        assert_eq!(shard.forwards_retained(), (0, 0));
+
+        for cache in owners {
+            cache.close().await;
+        }
+        for node in nodes {
+            node.shutdown().await;
+        }
+    }
 }

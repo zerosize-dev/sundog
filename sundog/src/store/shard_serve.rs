@@ -17,6 +17,7 @@ use serde::de::DeserializeOwned;
 #[cfg(feature = "spill")]
 use super::SpillRead;
 use super::resolver::exchanges_both_records;
+use super::shard_forward::sort_group_answers;
 use super::shard_ops::MaskedDigest;
 use super::shard_oversize::Refused;
 #[cfg(feature = "spill")]
@@ -26,8 +27,8 @@ use super::spilled_needs_read;
 use super::{
     BUCKET_COUNT, BatchApplied, BucketDigest, BucketEntries, BucketLen, BucketPart,
     BucketPartDigests, CompactPassOutcome, CompactionBounds, Event, FanOutItem, FanOutRecords,
-    Incoming, KeyVersion, Mode, Origin, PartEntries, PartId, PartMask, Quiescence, Scope,
-    ScopedDigests, Shard, ShardOps, chunk_records_for_snapshot, compacted_version, crdt,
+    ForwardAnswers, Incoming, KeyVersion, Mode, Origin, PartEntries, PartId, PartMask, Quiescence,
+    Scope, ScopedDigests, Shard, ShardOps, chunk_records_for_snapshot, compacted_version, crdt,
     encode_key, engine, fan_out_ships_values, partition_writes,
 };
 use crate::hlc::Hlc;
@@ -39,8 +40,9 @@ use crate::wire::WireRecord;
 /// One inbound [`WireRecord`], decoded down to what
 /// [`ShardOps::apply_remote_batch`]'s per-stripe grouping needs: its
 /// precomputed hash, typed key, raw key bytes, version, and the value or
-/// tombstone it carries, plus which peer (or local call) it came from.
-type RemoteEntry<K, V> = (u64, K, Bytes, Hlc, Incoming<V>, Origin);
+/// tombstone it carries, which peer (or local call) it came from, and whether
+/// this owner answers its writer for it.
+type RemoteEntry<K, V> = (u64, K, Bytes, Hlc, Incoming<V>, Origin, bool);
 
 /// Which inbound records a shard in `mode` stores. An `Invalidation` cache
 /// holds only what it read or wrote itself, so a peer's merged record folds
@@ -96,7 +98,10 @@ where
     /// other refusal drops the record, because its sender or its writer still
     /// holds it. Answers how many records the stamp check refused and this
     /// call dropped, which the receiver of a state-transfer chunk needs
-    /// before it vouches for the bucket.
+    /// before it vouches for the bucket, and what this owner answers for the
+    /// held records: nothing for one held, redirected, dropped for a passing
+    /// cause, or applied once the fan-out queue is not open, which a closing
+    /// node discards.
     #[expect(
         clippy::too_many_lines,
         reason = "one inbound path's guard, decode, reserve and apply steps read best kept together"
@@ -105,7 +110,7 @@ where
         &self,
         recs: Vec<WireRecord>,
         inbound: Inbound,
-    ) -> BatchApplied {
+    ) -> (BatchApplied, ForwardAnswers) {
         #[cfg(feature = "spill")]
         if self.inbound_held() {
             tracing::trace!(
@@ -113,7 +118,7 @@ where
                 records = recs.len(),
                 "inbound batch for a cache still attaching its spill tier; dropped"
             );
-            return BatchApplied::default();
+            return (BatchApplied::default(), ForwardAnswers::default());
         }
         // The inbound-apply guard: a `Mode::Distributed` shard never
         // applies a record for a bucket its own *current* view does not
@@ -145,9 +150,11 @@ where
         }
         let mut decoded: Vec<RemoteEntry<K, V>> = Vec::with_capacity(recs.len());
         let mut refused = 0;
+        let mut answers = ForwardAnswers::default();
         for (i, rec) in recs.into_iter().enumerate() {
+            let answered = i < held;
             if !self.observe_remote(rec.ver) {
-                if i < held {
+                if answered {
                     self.hold_skewed(&rec);
                 } else {
                     refused += 1;
@@ -157,13 +164,15 @@ where
             let hash = engine::hash_key_bytes(rec.key.as_ref());
             let Ok(key) = postcard::from_bytes::<K>(&rec.key) else {
                 tracing::warn!(cache = %self.name, "apply_remote_batch: undecodable key bytes");
+                answers.refused.extend(answered.then_some(rec.ver));
                 continue;
             };
             let origin = Origin::Remote(rec.ver.node);
             let Some(incoming) = self.decode_incoming(rec.value, rec.expires_at_ms) else {
+                answers.refused.extend(answered.then_some(rec.ver));
                 continue;
             };
-            decoded.push((hash, key, rec.key, rec.ver, incoming, origin));
+            decoded.push((hash, key, rec.key, rec.ver, incoming, origin, answered));
         }
 
         let decodable = decoded.len();
@@ -179,7 +188,7 @@ where
                 self.reserve_for_batch(
                     decoded
                         .iter()
-                        .map(|(_, _, key_bytes, _, incoming, _)| (key_bytes, incoming)),
+                        .map(|(_, _, key_bytes, _, incoming, ..)| (key_bytes, incoming)),
                 )
                 .await
             }
@@ -204,10 +213,15 @@ where
                     continue;
                 }
                 let mut origins = Vec::with_capacity(group.len());
+                // Only a group of a batch with held records is answered.
+                let mut noted = Vec::new();
                 let entries: Vec<_> = group
                     .into_iter()
-                    .map(|(hash, key, key_bytes, ver, incoming, origin)| {
+                    .map(|(hash, key, key_bytes, ver, incoming, origin, answered)| {
                         origins.push(origin);
+                        if held > 0 {
+                            noted.push((ver, key_bytes.clone(), answered));
+                        }
                         (hash, key, key_bytes, ver, incoming)
                     })
                     .collect();
@@ -224,6 +238,19 @@ where
                     &mut written,
                 );
                 deficit += bucket_deficit;
+                if !noted.is_empty() {
+                    let unstored: Vec<bool> = outcomes
+                        .iter()
+                        .map(|outcome| {
+                            matches!(
+                                outcome,
+                                engine::ApplyOutcome::TooLarge { .. }
+                                    | engine::ApplyOutcome::Undecodable
+                            )
+                        })
+                        .collect();
+                    sort_group_answers(&noted, &unstored, &mut answers);
+                }
                 for (outcome, origin) in outcomes.into_iter().zip(origins) {
                     self.handle_apply_outcome(outcome, origin, true);
                 }
@@ -233,12 +260,16 @@ where
         self.note_ignored_tombstones(written.ignored_tombstones(), inbound);
         self.retry_reservation_deficit(0, deficit, wait_left, &mut written)
             .await;
-        BatchApplied::new(
+        let applied = BatchApplied::new(
             refused,
             decodable.saturating_sub(
                 usize::try_from(written.ignored_tombstones()).unwrap_or(usize::MAX),
             ),
-        )
+        );
+        if !self.fan_out.is_open() {
+            answers = ForwardAnswers::default();
+        }
+        (applied, answers)
     }
 
     /// The write a wire record stands for: a put of its decoded value, or the
@@ -815,7 +846,7 @@ where
     }
 
     fn apply_remote_batch_counted(&self, recs: Vec<WireRecord>) -> BoxFuture<'_, BatchApplied> {
-        Box::pin(self.apply_inbound(recs, Inbound::Replicated))
+        Box::pin(async move { self.apply_inbound(recs, Inbound::Replicated).await.0 })
     }
 
     fn apply_forwarded_batch(&self, recs: Vec<WireRecord>) -> BoxFuture<'_, ()> {
@@ -825,17 +856,41 @@ where
         })
     }
 
-    fn apply_forward_run(
+    fn apply_forward_run(&self, held: Vec<WireRecord>, kept: Vec<WireRecord>) -> BoxFuture<'_, ()> {
+        let run = self.apply_forward_run_settling(held, kept);
+        Box::pin(async move {
+            run.await;
+        })
+    }
+
+    fn apply_forward_run_settling(
         &self,
         mut held: Vec<WireRecord>,
         kept: Vec<WireRecord>,
-    ) -> BoxFuture<'_, ()> {
+    ) -> BoxFuture<'_, ForwardAnswers> {
         let count = held.len();
         held.extend(kept);
         Box::pin(async move {
             self.apply_inbound(held, Inbound::Forwarded { held: count })
-                .await;
+                .await
+                .1
         })
+    }
+
+    fn fresh_resends(&self, recs: Vec<WireRecord>) -> (Vec<WireRecord>, Vec<Hlc>) {
+        self.retain_fresh(recs)
+    }
+
+    fn forward_answered(&self, from: NodeId, answers: ForwardAnswers) {
+        self.answer_forwards(from, answers);
+    }
+
+    fn forwards_unacked_in_flight(&self) -> bool {
+        self.forwards_awaiting_first_ack()
+    }
+
+    fn close_forward_ledger(&self) {
+        self.close_forward_ledger_inner();
     }
 
     fn invalidate(&self, key: Bytes, ver: Hlc) -> BoxFuture<'_, ()> {

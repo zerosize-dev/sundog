@@ -722,7 +722,9 @@ async fn a_distributed_insert_at_the_frame_cap_forwards_and_one_byte_over_is_ref
     let recs: Vec<_> = forwarded
         .into_iter()
         .filter_map(|item| match item {
-            FanOutItem::Forward(rec) | FanOutItem::HandOff(rec, _) => Some(rec),
+            FanOutItem::Forward(rec) | FanOutItem::Resend(rec) | FanOutItem::HandOff(rec, _) => {
+                Some(rec)
+            }
             FanOutItem::Applied(..) => None,
         })
         .collect();

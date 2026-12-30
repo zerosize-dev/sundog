@@ -30,10 +30,6 @@ use crate::wire::{self, MAX_FRAME, WireRecord};
 
 mod engine;
 mod fan_out;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "only the unit tests drive the ledger")
-)]
 mod forward_ledger;
 mod load;
 pub(crate) mod part;
@@ -41,6 +37,7 @@ mod read_timing;
 mod refresh;
 mod resolver;
 mod shard_build;
+mod shard_forward;
 mod shard_ignored;
 mod shard_merge;
 mod shard_ops;
@@ -107,7 +104,7 @@ pub use resolver::{ConflictResolver, LwwResolver, Merged, RecordView, Winner, la
 use shard_build::SettlingResolver;
 #[cfg(doc)]
 use shard_merge::drain_due_deadlines;
-pub use shard_ops::ShardOps;
+pub use shard_ops::{ForwardAnswers, ShardOps};
 pub(crate) use shard_ops::{Scope, ScopedDigests};
 pub(crate) use shard_read_many::GET_MANY_YIELD_KEYS;
 #[cfg(all(doc, feature = "spill"))]
@@ -543,6 +540,9 @@ where
 {
     name: SmolStr,
     mode: Mode,
+    /// The node this shard runs on: the one its clock stamps local writes
+    /// with, and so the one an owner answers for a forwarded record.
+    node: NodeId,
     engine: Arc<Engine<K, V>>,
     events: broadcast::Sender<Event<K, V>>,
     /// Keys written locally and not yet fanned out; see [`FanOutQueue`]. Kept
@@ -586,6 +586,16 @@ where
     /// Set once the first forwarded record dropped instead of held has been
     /// logged at `warn`; later drops log at `debug` and only count.
     skew_drop_warned: AtomicBool,
+    /// The records this shard forwarded as a non-owner and retains until
+    /// their owners answer; see `shard_forward.rs`. Never held across an
+    /// `.await`.
+    forward_ledger: StdMutex<forward_ledger::ForwardLedger>,
+    /// Notified when a record enters an empty ledger, so the resend task
+    /// stops parking (mirrors `skew_wake`).
+    forward_wake: Notify,
+    /// Whether the ledger has published `sundog_forward_retained{cache}` and
+    /// its bytes twin: the close zeroes only gauges that exist.
+    forward_published: AtomicBool,
     /// The clock reading of the last warning about forwarded tombstones
     /// ignored as lapsed, `u64::MAX` before the first; see `shard_ignored.rs`.
     ignored_forward_warned_ms: AtomicU64,

@@ -1,12 +1,13 @@
 //! The hold a `Mode::Distributed` owner keeps for a forwarded write it
 //! refused for clock skew.
 //!
-//! A non-owner that forwards a write keeps no copy of it, so the frame is the
-//! only one there is. An owner whose clock runs more than `max_clock_skew`
-//! behind the write's stamp refuses to apply it, and without a hold the write
-//! is gone: an insert never appears, a remove leaves the key live. The owner
-//! parks the record here instead, in memory and bounded, and applies it once
-//! its own clock is within the bound of the stamp.
+//! A non-owner that forwards a write stores none of it and retains it only
+//! within its forward ledger's bounds, so the owner's hold matters. An owner
+//! whose clock runs more than `max_clock_skew` behind the write's stamp
+//! refuses to apply it, and without a hold the write is gone: an insert never
+//! appears, a remove leaves the key live. The owner parks the record here
+//! instead, in memory and bounded, and applies it once its own clock is within
+//! the bound of the stamp.
 //!
 //! Everything in this file is pure: the data structure and the rules that
 //! decide what it takes and when it releases. `Shard` drives it (see

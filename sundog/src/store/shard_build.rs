@@ -13,6 +13,7 @@ use smol_str::SmolStr;
 use tokio::sync::{Notify, broadcast};
 
 use super::engine::Engine;
+use super::forward_ledger::{FORWARD_LEDGER_MAX_BYTES, FORWARD_LEDGER_MAX_RECORDS, ForwardLedger};
 use super::shard_oversize::SyncSkips;
 use super::skew_hold::{SKEW_HOLD_MAX_BYTES, SKEW_HOLD_MAX_RECORDS, SkewHold};
 use super::{
@@ -159,6 +160,7 @@ where
         Self {
             name,
             mode,
+            node,
             engine,
             events: broadcast::channel(EVENTS_CAPACITY).0,
             fan_out,
@@ -175,6 +177,12 @@ where
             skew_wake: Notify::new(),
             skew_drop_warned: AtomicBool::new(false),
             skew_published: AtomicBool::new(false),
+            forward_ledger: StdMutex::new(ForwardLedger::new(
+                FORWARD_LEDGER_MAX_RECORDS,
+                FORWARD_LEDGER_MAX_BYTES,
+            )),
+            forward_wake: Notify::new(),
+            forward_published: AtomicBool::new(false),
             ignored_forward_warned_ms: AtomicU64::new(u64::MAX),
             merge_refused_warned_ms: AtomicU64::new(u64::MAX),
             sync_skips,
@@ -479,7 +487,9 @@ where
             .into_iter()
             .map(|item| match item {
                 FanOutItem::Applied(key, _) => SimFanOut::Applied(key),
-                FanOutItem::Forward(rec) | FanOutItem::HandOff(rec, _) => SimFanOut::Forward(rec),
+                FanOutItem::Forward(rec)
+                | FanOutItem::Resend(rec)
+                | FanOutItem::HandOff(rec, _) => SimFanOut::Forward(rec),
             })
             .collect()
     }

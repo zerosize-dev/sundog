@@ -34,7 +34,7 @@ impl TestClock {
         })
     }
 
-    fn set(&self, now_ms: u64) {
+    pub(super) fn set(&self, now_ms: u64) {
         self.now_ms.store(now_ms, Ordering::SeqCst);
     }
 

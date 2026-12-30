@@ -604,10 +604,15 @@ where
         if let Some(m) = &self.merge_metrics {
             m.flushed.increment(1);
         }
+        // A resolver's merged bytes can be a slice of a larger buffer, which a
+        // forwarded record retained for its owners' answers would keep alive.
+        // Every fold is copied: a view change can move the key's part between a
+        // check of its ownership here and the one the apply makes.
+        let encoded = Bytes::copy_from_slice(&pending.encoded);
         let incoming = Incoming::Put {
             value: pending.value,
             expires_at_ms: pending.expires_at_ms,
-            encoded: pending.encoded,
+            encoded,
         };
         // Best-effort: a forward failure here means the cache is closing,
         // and nothing calling this (the background sweep, the seal for a
@@ -957,8 +962,10 @@ where
     /// shard's last reference goes away, so a fold nothing ever explicitly
     /// closed still lands rather than vanishing silently. A no-op whenever
     /// nothing is pending, which is every shard
-    /// [`Shard::with_merge_coalesce_window`] never touched.
+    /// [`Shard::with_merge_coalesce_window`] never touched. The forward ledger
+    /// closes after the flush, so it counts what the flush forwarded.
     fn drop(&mut self) {
         self.flush_all_pending_merges();
+        self.close_forward_ledger_inner();
     }
 }

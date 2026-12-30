@@ -220,7 +220,8 @@ fn fan_out_backlog_gauge_value(len: usize) -> f64 {
 /// some peer takes, through `Shard::fan_out_records`, which reports a write
 /// whose entry is gone as departed. `Forward` is a `Mode::Distributed` non-owner write: the record
 /// is never applied, so there is nothing to re-fetch, and the fully built
-/// [`WireRecord`] travels with the queue entry itself. `HandOff` is a forward
+/// [`WireRecord`] travels with the queue entry itself. `Resend` is such a
+/// record sent again because an owner has not answered for it. `HandOff` is a forward
 /// the skew hold of a closing node handed off, with the instant it did: its
 /// only copy is this entry, so the drain waits for an owner of it that is
 /// missing from the peer table. One queue, one drain,
@@ -230,6 +231,7 @@ fn fan_out_backlog_gauge_value(len: usize) -> f64 {
 pub(crate) enum FanOutItem<K> {
     Applied(K, Hlc),
     Forward(WireRecord),
+    Resend(WireRecord),
     HandOff(WireRecord, tokio::time::Instant),
 }
 
@@ -247,7 +249,8 @@ pub(crate) struct FanOutRecords {
 }
 
 /// A drained backlog with its `Applied` writes collapsed by
-/// [`newest_per_key`], followed by its `Forward` and `HandOff` records in queue order: the
+/// [`newest_per_key`], followed by its `Forward`, `Resend` and `HandOff` records
+/// in queue order: the
 /// dedupe one fan-out batch runs over the whole backlog, so a backlog sent in
 /// turns sends what one batch of it would. Pure; unit tested directly.
 pub(crate) fn newest_per_backlog<K: Hash + Eq + Clone>(
@@ -258,7 +261,9 @@ pub(crate) fn newest_per_backlog<K: Hash + Eq + Clone>(
     for item in items {
         match item {
             FanOutItem::Applied(key, ver) => applied.push((key, ver)),
-            item @ (FanOutItem::Forward(_) | FanOutItem::HandOff(..)) => forwarded.push(item),
+            item @ (FanOutItem::Forward(_) | FanOutItem::Resend(_) | FanOutItem::HandOff(..)) => {
+                forwarded.push(item);
+            }
         }
     }
     newest_per_key(applied)

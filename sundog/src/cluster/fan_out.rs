@@ -558,7 +558,7 @@ pub(crate) async fn fan_out_batch<K, V>(
     for item in notified {
         match item {
             FanOutItem::Applied(key, ver) => applied.push((key, ver)),
-            FanOutItem::Forward(rec) => forwarded.push(rec),
+            FanOutItem::Forward(rec) | FanOutItem::Resend(rec) => forwarded.push(rec),
             FanOutItem::HandOff(rec, at) => {
                 handed.push(rec);
                 handed_at = Some(handed_at.map_or(at, |first| first.min(at)));
@@ -1201,7 +1201,7 @@ mod tests {
                 .into_iter()
                 .map(|item| match item {
                     FanOutItem::Applied(key, ver) => (key, ver),
-                    FanOutItem::Forward(_) | FanOutItem::HandOff(..) => {
+                    FanOutItem::Forward(_) | FanOutItem::Resend(_) | FanOutItem::HandOff(..) => {
                         unreachable!("a local write queues as applied")
                     }
                 })

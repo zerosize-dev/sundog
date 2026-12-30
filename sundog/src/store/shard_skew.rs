@@ -25,7 +25,7 @@ use super::shard_serve::Inbound;
 use super::skew_hold::{
     HoldOutcome, SkewHold, beyond_horizon, skew_due_ms, skew_hold_horizon_ms, skew_hold_wait,
 };
-use super::{FanOutItem, PartId, Shard};
+use super::{FanOutItem, ForwardAnswers, PartId, Shard};
 use crate::wire::WireRecord;
 
 /// Why a forwarded record refused for skew was not held, the `reason` label
@@ -69,8 +69,9 @@ where
     }
 
     /// Parks `rec`, which [`Shard::observe_remote`] refused as stamped past
-    /// `max_clock_skew`, a forwarded record whose writer may have kept no
-    /// copy. Whether the writer kept one is the inbound loop's call, from the
+    /// `max_clock_skew`, a forwarded record whose writer may store none of it
+    /// and retain it only within its forward ledger's bounds. Whether the
+    /// writer kept one is the inbound loop's call, from the
     /// sender and the view the record came under, not this node's current
     /// view: the writer's ownership when it sent the record decides it, and
     /// a view that moved since names other owners. A record whose wait would
@@ -148,8 +149,9 @@ where
     /// for a part this node no longer owns goes to the fan-out as a forward,
     /// so the current owners get it; the rest go through the apply body that
     /// refused them, with the hold still on, so a clock that stepped back
-    /// parks them again.
-    pub(crate) async fn release_due_skewed(&self) {
+    /// parks them again. Answers what this owner says of the records it
+    /// applied.
+    pub(crate) async fn release_due_skewed(&self) -> ForwardAnswers {
         let owned = {
             let mut hold = self
                 .skew_hold
@@ -157,11 +159,11 @@ where
                 .unwrap_or_else(PoisonError::into_inner);
             let due = hold.take_due(self.now_ms());
             if due.is_empty() {
-                return;
+                return ForwardAnswers::default();
             }
             self.publish_skew_hold(&hold);
             let Some(tracker) = self.ownership.as_ref() else {
-                return;
+                return ForwardAnswers::default();
             };
             let view = tracker.current();
             let (owned, unowned): (Vec<_>, Vec<_>) = due
@@ -172,10 +174,13 @@ where
             self.redirect_to_owners(unowned, "a part this node no longer owns");
             owned
         };
-        if !owned.is_empty() {
-            let held = owned.len();
-            self.apply_inbound(owned, Inbound::Forwarded { held }).await;
+        if owned.is_empty() {
+            return ForwardAnswers::default();
         }
+        let held = owned.len();
+        self.apply_inbound(owned, Inbound::Forwarded { held })
+            .await
+            .1
     }
 
     /// How long the release task sleeps before it looks at the hold again;

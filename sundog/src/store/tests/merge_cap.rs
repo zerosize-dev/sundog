@@ -24,7 +24,7 @@ const WINDOW: Duration = Duration::from_secs(60);
 /// the stored one, and clears the value when the incoming one is empty: a
 /// merge that can grow a value, leave it as it is, and shrink it.
 #[derive(Debug, Clone, Copy, Default)]
-struct ConcatResolver;
+pub(super) struct ConcatResolver;
 
 impl ConflictResolver for ConcatResolver {
     fn winner(&self, _key: &[u8], a: RecordView<'_>, b: RecordView<'_>) -> Winner {

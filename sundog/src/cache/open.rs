@@ -416,8 +416,8 @@ where
 /// that must be forwarded to another owner fails with [`CacheError::Closed`].
 /// The seal applies the folds still pending in a merge-coalesce window first,
 /// so they join that backlog, then hands it the forwards held for clock skew,
-/// so the other owners take them over. The name is freed last, after the spill
-/// tier has closed.
+/// so the other owners take them over. The forward ledger closes once no task
+/// runs, and the name is freed last, after the spill tier has closed.
 pub(super) async fn tear_down<K, V>(
     cluster: &Cluster,
     shard: &Arc<Shard<K, V>>,
@@ -431,6 +431,7 @@ pub(super) async fn tear_down<K, V>(
     cancel.cancel();
     tasks.close();
     tasks.wait().await;
+    shard.close_forward_ledger();
     shard.fan_out_queue().close();
     shard.close_spill_checkpointed().await;
     cluster.forget_cache(shard.name(), shard);
@@ -454,13 +455,15 @@ where
     V: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
 {
     /// Frees the name without waiting for anything: cancels the tasks, closes
-    /// the fan-out queue and the spill tier without a checkpoint, and removes
+    /// the fan-out queue, the forward ledger and the spill tier without a
+    /// checkpoint, and removes
     /// the cache from the cluster. For a drop that has no runtime to run
     /// [`tear_down`] on, and for an `open` that fails before it starts a task.
     /// The name is free when this returns.
     fn release(&self) {
         self.cancel.cancel();
         self.shard.fan_out_queue().close();
+        self.shard.close_forward_ledger();
         self.shard.close_spill();
         self.cluster.forget_cache(self.shard.name(), &self.shard);
     }

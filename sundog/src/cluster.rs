@@ -662,7 +662,8 @@ impl Cluster {
     /// that long and logs at `warn` the parts still diverging when a
     /// group ends. Then background loops are cancelled and joined, along with
     /// the close of any cache whose `open` was dropped, every
-    /// still-registered cache has its spill tier closed (see
+    /// still-registered cache has its forward ledger closed
+    /// ([`ShardOps::close_forward_ledger`]) and its spill tier closed (see
     /// [`ShardOps::close_spill_checkpointed`], a no-op if already closed),
     /// chitchat departs and the data plane sends the invalidations and writes
     /// still queued for each peer, waiting up to 500 ms for them, and closes
@@ -693,6 +694,7 @@ impl Cluster {
         let shards: Vec<Arc<dyn ShardOps>> =
             self.inner.shards.read_shards().values().cloned().collect();
         for shard in shards {
+            shard.close_forward_ledger();
             shard.close_spill_checkpointed().await;
         }
         self.inner.membership.clone().shutdown().await;

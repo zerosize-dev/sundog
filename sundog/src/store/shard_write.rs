@@ -274,12 +274,12 @@ where
     /// caller-supplied value: a non-owner holds no prior copy to tell a
     /// create from an update, so a forwarded write never emits
     /// [`Event::Updated`], a documented, deliberate difference from every
-    /// other write path here. The caller pushes the returned record onto
-    /// [`Shard::fan_out`] as [`FanOutItem::Forward`] and counts
+    /// other write path here. The caller queues the returned record with
+    /// [`Shard::queue_forward`] and counts
     /// `sundog_forwarded_writes_total{cache}`; this method only builds the
-    /// record and emits the event. The writer keeps no copy, so an owner that
-    /// refuses the record's stamp for clock skew holds it and applies it
-    /// once its clock allows; see `ShardOps::apply_forwarded_batch`.
+    /// record and emits the event. An owner that refuses the record's stamp
+    /// for clock skew holds it and applies it once its clock allows; see
+    /// `ShardOps::apply_forwarded_batch`.
     fn forward_write(
         &self,
         key: K,
@@ -350,10 +350,7 @@ where
         }
         let total = u64::try_from(prepared.len()).unwrap_or(u64::MAX);
         let mut landed = Vec::new();
-        let flush = |landed: &mut Vec<_>| {
-            self.fan_out
-                .extend(landed.drain(..).map(FanOutItem::Forward))
-        };
+        let flush = |landed: &mut Vec<_>| self.queue_forwards(std::mem::take(landed));
         for entry in prepared {
             let (key, key_bytes, ver, incoming) = to_forward(entry);
             landed.push(self.forward_write(key, key_bytes, incoming, ver));
@@ -452,8 +449,8 @@ where
     /// bucket, or builds and forwards it to the bucket's current owners
     /// otherwise: the tail every local-write entry point shares,
     /// [`Shard::insert_expiring`] and a coalesced [`Shard::merge`] fold's
-    /// flush alike. A forwarded record is the only copy of the write, so an
-    /// owner that refuses its stamp for clock skew holds it; see
+    /// flush alike. A forwarded record is stored by none but the owners, so
+    /// one that refuses its stamp for clock skew holds it; see
     /// [`Shard::forward_write`].
     pub(super) fn apply_or_forward(
         &self,
@@ -464,7 +461,7 @@ where
     ) -> Result<(), CacheError> {
         if !self.owns_key(key_bytes.as_ref()) {
             let rec = self.forward_write(key, key_bytes, incoming, ver);
-            if !self.fan_out.push(FanOutItem::Forward(rec)) {
+            if !self.queue_forward(rec) {
                 return Err(self.closed());
             }
             metrics::counter!("sundog_forwarded_writes_total", "cache" => self.name.to_string())
@@ -850,7 +847,7 @@ where
         let ver = self.stamp_local();
         if !self.owns_key(key_bytes.as_ref()) {
             let rec = self.forward_write(key.clone(), key_bytes, Incoming::DELETE, ver);
-            if !self.fan_out.push(FanOutItem::Forward(rec)) {
+            if !self.queue_forward(rec) {
                 return Err(self.closed());
             }
             metrics::counter!("sundog_forwarded_writes_total", "cache" => self.name.to_string())

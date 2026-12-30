@@ -187,6 +187,19 @@ pub(super) enum Retain {
     Closed,
 }
 
+/// What one send of a forwarded record leaves its writer waiting for.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "only the unit tests report a send")
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Awaited {
+    /// No node ever answers for the record, so it leaves the ledger.
+    Release,
+    /// The record stays until every one of these nodes has answered.
+    Owners(Vec<NodeId>),
+}
+
 /// The records that left the ledger because every awaited node answered.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Left {
