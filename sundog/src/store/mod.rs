@@ -30,6 +30,11 @@ use crate::wire::{self, MAX_FRAME, WireRecord};
 
 mod engine;
 mod fan_out;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "only the unit tests drive the ledger")
+)]
+mod forward_ledger;
 mod load;
 pub(crate) mod part;
 mod read_timing;
