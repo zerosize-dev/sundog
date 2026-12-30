@@ -379,6 +379,42 @@ impl Mesh {
         enqueued_all
     }
 
+    /// Queues `msg` on `peer`'s replicate outbox only while the outbox holds
+    /// fewer frames than half its bound, and answers whether it did. It never
+    /// waits. A skipped message neither marks the peer dirty nor counts in
+    /// `sundog_backlog_dropped_total`, and a queued one does not count as
+    /// replication toward the peer. A `peer` the mesh doesn't know about
+    /// takes nothing.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the peer-table lock is poisoned.
+    #[cfg_attr(
+        any(not(test), feature = "sim"),
+        expect(dead_code, reason = "only the unit tests send on spare room")
+    )]
+    pub(crate) fn send_if_spare(&self, peer: NodeId, msg: Msg) -> bool {
+        let table = self
+            .inner
+            .peers
+            .read()
+            .expect("invariant: peers lock is never poisoned");
+        let Some(handle) = table.get(&peer) else {
+            return false;
+        };
+        let outbox = &handle.replicate_tx;
+        if outbox.queued().saturating_mul(2) >= outbox.max_capacity() {
+            return false;
+        }
+        match OutFrame::new(msg) {
+            Ok(frame) => outbox.try_send(frame).is_ok(),
+            Err(error) => {
+                tracing::warn!(%error, "failed to encode outbound message; skipped");
+                false
+            }
+        }
+    }
+
     /// [`Mesh::send_frames_within`] with no budget: waits for as long as
     /// `peer` stays in the peer table, for a send whose frames have no
     /// other copy and no bound of their own, as the inbound loop's

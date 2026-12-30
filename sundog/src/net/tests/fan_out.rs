@@ -1,6 +1,7 @@
 //! Replicate batching and fan-out send tests.
 
 use super::*;
+use crate::net::frames::batch_resend;
 use crate::wire::{REPLICATE_BATCH_BUDGET, REPLICATE_BATCH_COUNT};
 
 #[test]
@@ -1681,4 +1682,182 @@ async fn a_waiting_frame_keeps_its_place_for_the_outbox_bytes_across_slices() {
     );
     assert_eq!(heavy_send.await.expect("no panic"), 1);
     assert_eq!(light_send.await.expect("no panic"), 3);
+}
+
+#[test]
+fn batch_resend_chunks_like_batch_forward() {
+    let cache = SmolStr::new("users");
+    let big = |n: u8| WireRecord {
+        value: Some(Bytes::from(vec![0u8; REPLICATE_BATCH_BUDGET / 3])),
+        ..sample_record(n)
+    };
+    let tiny: Vec<WireRecord> = (0..=REPLICATE_BATCH_COUNT)
+        .map(|_| sample_record(0))
+        .collect();
+    for records in [
+        Vec::new(),
+        vec![sample_record(0)],
+        (0..4).map(big).collect(),
+        tiny,
+    ] {
+        let resent: Vec<Vec<WireRecord>> = batch_resend(&cache, 9, records.clone())
+            .into_iter()
+            .map(|msg| match msg {
+                Msg::ForwardResend {
+                    view_hash: 9,
+                    hops: 0,
+                    recs,
+                    ..
+                } => recs,
+                other => panic!("every chunk is a ForwardResend: {other:?}"),
+            })
+            .collect();
+        let forwarded: Vec<Vec<WireRecord>> = batch_forward(&cache, 9, 0, records)
+            .into_iter()
+            .map(|msg| match msg {
+                Msg::ForwardBatch { recs, .. } => recs,
+                other => panic!("every chunk is a ForwardBatch: {other:?}"),
+            })
+            .collect();
+        assert_eq!(resent, forwarded);
+    }
+}
+
+#[test]
+fn resident_bytes_counts_the_records_of_a_resend_and_the_ids_of_an_ack() {
+    let cache = SmolStr::new("users");
+    let rec = sample_record(1);
+    let record_bytes = std::mem::size_of::<WireRecord>()
+        + rec.key.len()
+        + rec.value.as_ref().map_or(0, Bytes::len);
+    let base = |msg: &Msg| std::mem::size_of::<Msg>() + wire::encode(msg).expect("encodes").len();
+
+    let resend = Msg::ForwardResend {
+        cache: cache.clone(),
+        view_hash: 9,
+        hops: 0,
+        recs: vec![rec.clone(), rec],
+    };
+    let expected = base(&resend) + 2 * record_bytes;
+    assert_eq!(
+        OutFrame::new(resend).expect("encodes").resident_bytes(),
+        expected
+    );
+
+    let id = ForwardAckId {
+        wall_ms: 1,
+        logical: 2,
+    };
+    let ack = Msg::ForwardAck {
+        cache,
+        acks: vec![id; 3],
+        refused: vec![id; 2],
+    };
+    let expected = base(&ack) + 5 * std::mem::size_of::<ForwardAckId>();
+    assert_eq!(
+        OutFrame::new(ack).expect("encodes").resident_bytes(),
+        expected
+    );
+}
+
+/// A forward acknowledgement for `users`, naming no record.
+fn empty_ack() -> Msg {
+    Msg::ForwardAck {
+        cache: SmolStr::new("users"),
+        acks: Vec::new(),
+        refused: Vec::new(),
+    }
+}
+
+/// The frames queued on `peer`'s replicate outbox, and when one last counted
+/// as replication toward it.
+fn replicate_queue(mesh: &Mesh, peer: NodeId) -> (usize, u64) {
+    let table = mesh.inner.peers.read().expect("lock");
+    let handle = table.get(&peer).expect("peer registered");
+    (
+        handle.replicate_tx.queued(),
+        handle.last_replicate_enqueued.load(Ordering::Relaxed),
+    )
+}
+
+#[tokio::test]
+async fn send_if_spare_skips_a_half_full_outbox_without_marking_the_peer() {
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let peer = NodeId::from(2);
+    let mesh = mesh_with_a_stalled_peer(4, 0).await;
+
+    assert!(mesh.send_if_spare(peer, empty_ack()));
+    assert!(mesh.send_if_spare(peer, empty_ack()), "under half full");
+    assert!(!mesh.send_if_spare(peer, empty_ack()), "half full");
+    assert_eq!(
+        replicate_queue(&mesh, peer),
+        (2, 0),
+        "two frames queued, neither counted as replication"
+    );
+    assert!(
+        !mesh.send_if_spare(NodeId::from(9), empty_ack()),
+        "an unknown peer takes nothing"
+    );
+
+    assert_eq!(mesh.take_dirty_peers(), Vec::<NodeId>::new());
+    assert!(
+        !counter_totals(&snapshotter).contains_key("sundog_backlog_dropped_total"),
+        "a skipped frame is no backlog drop"
+    );
+}
+
+#[tokio::test]
+async fn send_if_spare_skips_an_outbox_out_of_bytes_without_marking_the_peer() {
+    let config = ClusterConfig {
+        outbox_bytes: 1,
+        ..ClusterConfig::default()
+    };
+    let addr: SocketAddr = "127.0.0.1:0".parse().expect("valid loopback addr");
+    let (mesh, _inbound) = Mesh::spawn(addr, NodeId::from(1), 1, &config, empty_handler())
+        .await
+        .expect("bind loopback");
+    let peer = NodeId::from(2);
+    let dead_peer: SocketAddr = "127.0.0.1:1".parse().expect("valid unroutable addr");
+    mesh.update_peers(vec![peer_at(peer, dead_peer)]);
+
+    assert!(mesh.send_if_spare(peer, empty_ack()));
+    assert!(!mesh.send_if_spare(peer, empty_ack()), "the byte is taken");
+    assert_eq!(mesh.take_dirty_peers(), Vec::<NodeId>::new());
+}
+
+#[tokio::test]
+async fn the_server_hands_forward_acks_and_resends_to_the_inbound_channel() {
+    let (server, mut inbound) = spawn_mesh(NodeId::from(1), empty_handler()).await;
+    let (client, _) = spawn_mesh(NodeId::from(2), empty_handler()).await;
+    client.update_peers(vec![peer_at(NodeId::from(1), server.local_addr())]);
+    let id = ForwardAckId {
+        wall_ms: 5,
+        logical: 1,
+    };
+    let sent = [
+        Msg::ForwardAck {
+            cache: SmolStr::new("users"),
+            acks: vec![id],
+            refused: vec![id],
+        },
+        Msg::ForwardResend {
+            cache: SmolStr::new("users"),
+            view_hash: 9,
+            hops: 0,
+            recs: vec![sample_record(1)],
+        },
+    ];
+    for msg in sent.clone() {
+        assert!(client.send_if_spare(NodeId::from(1), msg));
+    }
+    for expected in sent {
+        let received = tokio::time::timeout(Duration::from_secs(5), inbound.recv())
+            .await
+            .expect("delivered in time")
+            .expect("the channel is open");
+        assert_eq!(received.from, NodeId::from(2));
+        assert_eq!(received.msg, expected);
+    }
 }

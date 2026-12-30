@@ -481,6 +481,8 @@ async fn dispatch_one(
         | Msg::Replicate { .. }
         | Msg::ReplicateBatch { .. }
         | Msg::ForwardBatch { .. }
+        | Msg::ForwardAck { .. }
+        | Msg::ForwardResend { .. }
         | Msg::RefreshHint { .. } => {
             let _ = inbound_tx.send(InboundMsg { from, msg }).await;
             false

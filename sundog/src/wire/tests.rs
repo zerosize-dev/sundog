@@ -1037,3 +1037,98 @@ fn the_fetch_many_cost_constants_cover_the_widest_entries() {
         FETCH_MANY_POSITION_MAX_WIRE_LEN
     );
 }
+
+/// The protocol numbers are an interop contract with released nodes.
+#[test]
+fn the_forward_ack_protocol_is_11_and_this_build_speaks_it() {
+    assert_eq!(PROTOCOL_FORWARD_ACK, 11);
+    assert_eq!(FORWARD_ACK_BATCH, 4096);
+    const { assert!(PROTOCOL_VERSION >= PROTOCOL_FORWARD_ACK) };
+    assert!(!peer_supports(10, PROTOCOL_FORWARD_ACK));
+    assert!(!peer_supports(PROTOCOL_DISTRIBUTED, PROTOCOL_FORWARD_ACK));
+    assert!(peer_supports(11, PROTOCOL_FORWARD_ACK));
+    assert!(peer_supports(PROTOCOL_VERSION, PROTOCOL_FORWARD_ACK));
+}
+
+#[test]
+fn a_forward_resend_shares_the_forward_batch_raw_layout() {
+    let cache = SmolStr::new("users");
+    let recs = vec![sample_record(Some("v1")), sample_record(None)];
+    let resend = Msg::ForwardResend {
+        cache: cache.clone(),
+        view_hash: 0xDEAD_BEEF_CAFE_F00D,
+        hops: 1,
+        recs: recs.clone(),
+    };
+    roundtrip(&resend);
+    roundtrip(&Msg::ForwardResend {
+        cache: cache.clone(),
+        view_hash: 0,
+        hops: 0,
+        recs: Vec::new(),
+    });
+
+    let again = encode(&resend).expect("encodes");
+    let forwarded = encode(&Msg::ForwardBatch {
+        cache: cache.clone(),
+        view_hash: 0xDEAD_BEEF_CAFE_F00D,
+        hops: 1,
+        recs,
+    })
+    .expect("encodes");
+    assert_eq!(again.len(), forwarded.len());
+    assert_eq!(again[0], FRAME_KIND_RAW_RECORD);
+    assert_eq!(again[1], 5, "the raw record kind of a resend");
+    assert_eq!(again[1], RAW_KIND_FORWARD_RESEND);
+    assert_eq!(again[2..], forwarded[2..], "only the kind byte differs");
+
+    let rec = sample_record(Some("v1"));
+    let (key_len, value_len) = (rec.key.len(), rec.value.as_ref().map_or(0, Bytes::len));
+    let one = encode(&Msg::ForwardResend {
+        cache: cache.clone(),
+        view_hash: 7,
+        hops: 0,
+        recs: vec![rec],
+    })
+    .expect("encodes");
+    assert_eq!(
+        one.len(),
+        forward_frame_len(cache.len(), key_len, value_len)
+    );
+
+    let cut = one.slice(..1 + size_of::<RawFrameHeader>() + cache.len() + 4);
+    assert!(matches!(
+        decode(&cut),
+        Err(CodecError::MalformedFrame("forward header truncated"))
+    ));
+}
+
+#[test]
+fn a_forward_ack_round_trips_and_stays_within_fifteen_bytes_per_id() {
+    let widest = ForwardAckId {
+        wall_ms: u64::MAX,
+        logical: u32::MAX,
+    };
+    let typical = ForwardAckId {
+        wall_ms: 1_700_000_000_000,
+        logical: 3,
+    };
+    let ack = |acks: Vec<ForwardAckId>, refused: Vec<ForwardAckId>| Msg::ForwardAck {
+        cache: SmolStr::new("users"),
+        acks,
+        refused,
+    };
+    roundtrip(&ack(vec![typical, widest], vec![widest]));
+    roundtrip(&ack(Vec::new(), Vec::new()));
+
+    let len = |msg: &Msg| encode(msg).expect("encodes").len();
+    let empty = len(&ack(Vec::new(), Vec::new()));
+    assert_eq!(len(&ack(vec![widest], Vec::new())) - empty, 15);
+    assert_eq!(len(&ack(Vec::new(), vec![widest])) - empty, 15);
+    assert_eq!(len(&ack(vec![typical], Vec::new())) - empty, 7);
+
+    let full = len(&ack(vec![widest; FORWARD_ACK_BATCH], Vec::new()));
+    // The id count takes one byte more than the empty list's.
+    assert_eq!(full - empty, 15 * FORWARD_ACK_BATCH + 1);
+    assert!(full < 62 * 1024, "{full}");
+}

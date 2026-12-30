@@ -330,7 +330,8 @@ pub(super) async fn inbound_loop(
                     }
                     turn.spend(1).await;
                 }
-                // `Hello` and the request/response messages never reach this channel.
+                // `Hello` and the request/response messages never reach this
+                // channel; `ForwardAck` and `ForwardResend` are ignored.
                 Msg::Hello { .. }
                 | Msg::StRequest { .. }
                 | Msg::StChunk { .. }
@@ -361,6 +362,8 @@ pub(super) async fn inbound_loop(
                 | Msg::Loaded { .. }
                 | Msg::LoadFailed { .. }
                 | Msg::LoadDeclined { .. }
+                | Msg::ForwardAck { .. }
+                | Msg::ForwardResend { .. }
                 | Msg::ReqDone => {}
             }
         }

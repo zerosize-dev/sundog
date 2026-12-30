@@ -3,12 +3,12 @@
 //! Every frame starts with a one-byte discriminant. Control messages carry
 //! `FRAME_KIND_POSTCARD` and are postcard-encoded. The record-carrying
 //! variants [`Msg::Replicate`], [`Msg::ReplicateBatch`], [`Msg::StChunk`],
-//! [`Msg::StBucketChunk`], and [`Msg::ForwardBatch`] carry
-//! `FRAME_KIND_RAW_RECORD`: a fixed header read through `zerocopy`'s
+//! [`Msg::StBucketChunk`], [`Msg::ForwardBatch`], and [`Msg::ForwardResend`]
+//! carry `FRAME_KIND_RAW_RECORD`: a fixed header read through `zerocopy`'s
 //! [`FromBytes`] and [`IntoBytes`] views, then each record's key and value
-//! bytes back to back. A [`Msg::ForwardBatch`] frame carries one more fixed
-//! header between the cache name and the records: the sender's view hash
-//! and the batch's hop count.
+//! bytes back to back. A [`Msg::ForwardBatch`] or [`Msg::ForwardResend`]
+//! frame carries one more fixed header between the cache name and the
+//! records: the sender's view hash and the batch's hop count.
 //!
 //! Decoding a raw-record frame slices `Bytes` views out of the received
 //! buffer with no payload copy. Encoding assembles one exact-size `BytesMut`
@@ -79,7 +79,10 @@ pub(crate) const REPLICATE_BATCH_COUNT: usize = 4096;
 /// - 10: Distribution-mode reads of many keys in one request. Adds
 ///   [`Msg::FetchMany`] and [`Msg::FetchManyReply`]. See
 ///   [`PROTOCOL_FETCH_MANY`].
-pub const PROTOCOL_VERSION: u16 = 10;
+/// - 11: Forwarded writes are acknowledged and resent. Adds
+///   [`Msg::ForwardAck`] and [`Msg::ForwardResend`]. See
+///   [`PROTOCOL_FORWARD_ACK`].
+pub const PROTOCOL_VERSION: u16 = 11;
 
 /// The oldest peer protocol this build still serves in full.
 pub const MIN_PROTOCOL_VERSION: u16 = 1;
@@ -158,6 +161,14 @@ pub const PROTOCOL_AE_LISTING_CHUNKS: u16 = 9;
 /// responder answers a `FetchMany` from a connection whose `Hello` names an
 /// older protocol with [`Msg::FetchDeclined`].
 pub const PROTOCOL_FETCH_MANY: u16 = 10;
+
+/// The protocol that introduced [`Msg::ForwardAck`] and
+/// [`Msg::ForwardResend`]. A node sends either only to a peer that speaks it.
+pub const PROTOCOL_FORWARD_ACK: u16 = 11;
+
+/// The most ids one [`Msg::ForwardAck`] carries, `acks` and `refused`
+/// together.
+pub const FORWARD_ACK_BATCH: usize = 4096;
 
 /// The most keys one [`Msg::FetchMany`] carries.
 pub const FETCH_MANY_KEYS: usize = 4096;
@@ -243,6 +254,17 @@ impl WireRecord {
             expires_at_ms: self.expires_at_ms,
         }
     }
+}
+
+/// Names one forwarded record in a [`Msg::ForwardAck`]: the wall time and
+/// logical counter of the record's version. The third part of the version,
+/// the node, is the writer the ack is addressed to, so it does not travel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForwardAckId {
+    /// The version's [`Hlc::wall_ms`].
+    pub wall_ms: u64,
+    /// The version's [`Hlc::logical`].
+    pub logical: u32,
 }
 
 /// Every message exchanged on the data-plane mesh. `#[non_exhaustive]`: new
@@ -694,6 +716,31 @@ pub enum Msg {
         /// How many of the request's keys, from the first, the reply covers.
         answered: u32,
     },
+    /// An owner's answer to forwarded records, sent to the node that stamped
+    /// them. `acks` names the records the owner settled, `refused` the ones
+    /// it does not store however often they are sent; the two together hold
+    /// at most [`FORWARD_ACK_BATCH`] ids. Introduced in protocol 11.
+    ForwardAck {
+        /// The cache's name.
+        cache: SmolStr,
+        /// The records the owner settled.
+        acks: Vec<ForwardAckId>,
+        /// The records the owner refuses.
+        refused: Vec<ForwardAckId>,
+    },
+    /// Forwarded records their writer sends again. The layout is
+    /// [`Msg::ForwardBatch`]'s, so a record fits the same frame in both.
+    /// Raw-record layout, not postcard. Introduced in protocol 11.
+    ForwardResend {
+        /// The cache's name.
+        cache: SmolStr,
+        /// The sender's ownership-view hash.
+        view_hash: u64,
+        /// How many hops the batch has travelled.
+        hops: u8,
+        /// The records sent again.
+        recs: Vec<WireRecord>,
+    },
 }
 
 /// Frame discriminant: everything after this byte is a postcard-encoded
@@ -708,6 +755,7 @@ const RAW_KIND_REPLICATE_BATCH: u8 = 1;
 const RAW_KIND_ST_CHUNK: u8 = 2;
 const RAW_KIND_ST_BUCKET_CHUNK: u8 = 3;
 const RAW_KIND_FORWARD_BATCH: u8 = 4;
+const RAW_KIND_FORWARD_RESEND: u8 = 5;
 
 /// Record-level flag: this record is a tombstone (`WireRecord::value` is
 /// `None`).
@@ -732,9 +780,9 @@ struct RawFrameHeader {
     record_count: U32,
 }
 
-/// The extra fixed header a [`Msg::ForwardBatch`] frame carries between
-/// the cache name and its records: the sender's ownership view hash and
-/// the batch's hop count.
+/// The extra fixed header a [`Msg::ForwardBatch`] or [`Msg::ForwardResend`]
+/// frame carries between the cache name and its records: the sender's
+/// ownership view hash and the batch's hop count.
 #[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned, Clone, Copy, Debug)]
 #[repr(C)]
 struct ForwardHeader {
@@ -773,7 +821,8 @@ pub(crate) fn replicate_frame_len(cache_len: usize, key_len: usize, value_len: u
 /// the cache-name/key/value lengths: [`replicate_frame_len`] plus the
 /// [`ForwardHeader`]. A `Distributed` owner fans a record out to its
 /// co-owners as a forward, so this is the widest frame one record travels
-/// in, and the one a merged value is held within.
+/// in, and the one a merged value is held within. A [`Msg::ForwardResend`]
+/// of one record encodes to the same length.
 #[must_use]
 pub(crate) fn forward_frame_len(cache_len: usize, key_len: usize, value_len: usize) -> usize {
     replicate_frame_len(cache_len, key_len, value_len) + size_of::<ForwardHeader>()
@@ -830,7 +879,8 @@ fn check_frame_len(len: usize) -> Result<(), CodecError> {
 }
 
 /// Encodes a message to its wire form: postcard for control messages, the
-/// raw-record layout for `Replicate`/`ReplicateBatch`/`StChunk`.
+/// raw-record layout for `Replicate`/`ReplicateBatch`/`StChunk`/
+/// `StBucketChunk`/`ForwardBatch`/`ForwardResend`.
 ///
 /// # Errors
 ///
@@ -869,6 +919,20 @@ pub fn encode(msg: &Msg) -> Result<Bytes, CodecError> {
                 hops: *hops,
             },
         ),
+        Msg::ForwardResend {
+            cache,
+            view_hash,
+            hops,
+            recs,
+        } => encode_raw_frame(
+            RAW_KIND_FORWARD_RESEND,
+            cache,
+            recs,
+            RawExtra::Forward {
+                view_hash: *view_hash,
+                hops: *hops,
+            },
+        ),
         _ => encode_postcard(msg),
     }
 }
@@ -883,8 +947,9 @@ fn encode_postcard(msg: &Msg) -> Result<Bytes, CodecError> {
 }
 
 /// What a raw-record frame carries beyond its cache name and records: the
-/// state-transfer `done` flag in the fixed header, or a
-/// [`Msg::ForwardBatch`]'s [`ForwardHeader`] after the cache name.
+/// state-transfer `done` flag in the fixed header, or the [`ForwardHeader`]
+/// of a [`Msg::ForwardBatch`] or [`Msg::ForwardResend`] after the cache
+/// name.
 #[derive(Clone, Copy)]
 enum RawExtra {
     None,
@@ -1006,7 +1071,10 @@ fn decode_raw_frame(body: &Bytes) -> Result<Msg, CodecError> {
             .map_err(|_| CodecError::MalformedFrame("cache name is not valid utf-8"))?,
     );
 
-    let forward = if header.msg_kind == RAW_KIND_FORWARD_BATCH {
+    let forward = if matches!(
+        header.msg_kind,
+        RAW_KIND_FORWARD_BATCH | RAW_KIND_FORWARD_RESEND
+    ) {
         let (fh, _) = ForwardHeader::read_from_prefix(&body.as_ref()[offset.min(body.len())..])
             .map_err(|_| CodecError::MalformedFrame("forward header truncated"))?;
         offset += size_of::<ForwardHeader>();
@@ -1074,21 +1142,42 @@ fn decode_raw_frame(body: &Bytes) -> Result<Msg, CodecError> {
             recs,
             done: header.done != 0,
         }),
-        RAW_KIND_FORWARD_BATCH => {
-            let fh = forward.ok_or(CodecError::MalformedFrame(
-                "ForwardBatch frame carries no forward header",
-            ))?;
-            Ok(Msg::ForwardBatch {
-                cache,
-                view_hash: fh.view_hash.get(),
-                hops: fh.hops,
-                recs,
-            })
+        RAW_KIND_FORWARD_BATCH | RAW_KIND_FORWARD_RESEND => {
+            forward_msg(header.msg_kind, cache, forward, recs)
         }
         _ => Err(CodecError::MalformedFrame(
             "unknown raw-record message kind",
         )),
     }
+}
+
+/// The [`Msg::ForwardBatch`] or [`Msg::ForwardResend`] that a raw-record
+/// frame of `kind` decodes to, from its [`ForwardHeader`] and records.
+fn forward_msg(
+    kind: u8,
+    cache: SmolStr,
+    forward: Option<ForwardHeader>,
+    recs: Vec<WireRecord>,
+) -> Result<Msg, CodecError> {
+    let fh = forward.ok_or(CodecError::MalformedFrame(
+        "forward frame carries no forward header",
+    ))?;
+    let (view_hash, hops) = (fh.view_hash.get(), fh.hops);
+    Ok(if kind == RAW_KIND_FORWARD_RESEND {
+        Msg::ForwardResend {
+            cache,
+            view_hash,
+            hops,
+            recs,
+        }
+    } else {
+        Msg::ForwardBatch {
+            cache,
+            view_hash,
+            hops,
+            recs,
+        }
+    })
 }
 
 /// Decodes a message from its wire form. `frame` need only be borrowed: a

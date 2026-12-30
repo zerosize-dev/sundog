@@ -6,7 +6,7 @@ use bytes::Bytes;
 use proptest::prelude::*;
 use smol_str::SmolStr;
 
-use super::{Cell, Msg, WireRecord, decode, encode};
+use super::{Cell, ForwardAckId, Msg, WireRecord, decode, encode};
 use crate::hlc::Hlc;
 use crate::node::NodeId;
 
@@ -45,8 +45,8 @@ fn wire_record_strategy() -> impl Strategy<Value = WireRecord> {
         })
 }
 
-/// The three raw-record-layout variants: `Replicate`, `ReplicateBatch`,
-/// `StChunk`.
+/// Raw-record-layout variants: `Replicate`, `ReplicateBatch`, `StChunk`,
+/// `ForwardResend`.
 fn raw_record_msg_strategy() -> impl Strategy<Value = Msg> {
     prop_oneof![
         (smol_str_strategy(), wire_record_strategy())
@@ -62,6 +62,18 @@ fn raw_record_msg_strategy() -> impl Strategy<Value = Msg> {
             proptest::collection::vec(wire_record_strategy(), 0..8),
         )
             .prop_map(|(cache, recs)| Msg::ReplicateBatch { cache, recs }),
+        (
+            smol_str_strategy(),
+            any::<u64>(),
+            any::<u8>(),
+            proptest::collection::vec(wire_record_strategy(), 0..8),
+        )
+            .prop_map(|(cache, view_hash, hops, recs)| Msg::ForwardResend {
+                cache,
+                view_hash,
+                hops,
+                recs,
+            }),
     ]
 }
 
@@ -137,6 +149,37 @@ fn msg_strategy() -> impl Strategy<Value = Msg> {
         part_msg_strategy(),
         load_msg_strategy(),
         fetch_many_msg_strategy(),
+        forward_ack_msg_strategy(),
+    ]
+}
+
+/// The protocol-11 forward acknowledgement and resend variants.
+fn forward_ack_msg_strategy() -> impl Strategy<Value = Msg> {
+    let ids = || {
+        proptest::collection::vec(
+            (any::<u64>(), any::<u32>())
+                .prop_map(|(wall_ms, logical)| ForwardAckId { wall_ms, logical }),
+            0..8,
+        )
+    };
+    prop_oneof![
+        (smol_str_strategy(), ids(), ids()).prop_map(|(cache, acks, refused)| Msg::ForwardAck {
+            cache,
+            acks,
+            refused,
+        }),
+        (
+            smol_str_strategy(),
+            any::<u64>(),
+            any::<u8>(),
+            proptest::collection::vec(wire_record_strategy(), 0..8),
+        )
+            .prop_map(|(cache, view_hash, hops, recs)| Msg::ForwardResend {
+                cache,
+                view_hash,
+                hops,
+                recs,
+            }),
     ]
 }
 
@@ -286,7 +329,9 @@ proptest! {
         let decoded = decode(&frame).expect("decodes");
         let recs: &[WireRecord] = match &decoded {
             Msg::Replicate { rec, .. } => std::slice::from_ref(rec),
-            Msg::ReplicateBatch { recs, .. } | Msg::StChunk { recs, .. } => recs,
+            Msg::ReplicateBatch { recs, .. }
+            | Msg::StChunk { recs, .. }
+            | Msg::ForwardResend { recs, .. } => recs,
             _ => unreachable!("raw_record_msg_strategy only generates record-carrying variants"),
         };
         for rec in recs {

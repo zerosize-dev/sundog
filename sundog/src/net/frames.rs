@@ -9,7 +9,7 @@ use bytes::Bytes;
 use smol_str::SmolStr;
 
 use crate::error::CodecError;
-use crate::wire::{self, Msg, WireRecord};
+use crate::wire::{self, ForwardAckId, Msg, WireRecord};
 use crate::wire::{REPLICATE_BATCH_BUDGET, REPLICATE_BATCH_COUNT};
 
 /// A queued outbound message paired with its already-encoded wire frame,
@@ -56,8 +56,11 @@ fn resident_bytes(msg: &Msg, encoded: usize) -> usize {
     };
     let decoded = match msg {
         Msg::Replicate { rec, .. } => record(rec),
-        Msg::ReplicateBatch { recs, .. } | Msg::ForwardBatch { recs, .. } => {
-            recs.iter().map(record).sum()
+        Msg::ReplicateBatch { recs, .. }
+        | Msg::ForwardBatch { recs, .. }
+        | Msg::ForwardResend { recs, .. } => recs.iter().map(record).sum(),
+        Msg::ForwardAck { acks, refused, .. } => {
+            (acks.len() + refused.len()) * std::mem::size_of::<ForwardAckId>()
         }
         Msg::Invalidate { key, .. } => key.len(),
         _ => 0,
@@ -85,7 +88,7 @@ pub(super) fn record_frame_sent(len: usize) {
 /// Splits a run of records into chunks by the same budget and count cap
 /// `net::conn::writer`'s coalescer enforces
 /// ([`REPLICATE_BATCH_BUDGET`]/[`REPLICATE_BATCH_COUNT`]), the shared core
-/// of [`batch_replicate`] and [`batch_forward`].
+/// of [`batch_replicate`], [`batch_forward`] and [`batch_resend`].
 fn chunk_records(cache_name: &SmolStr, records: Vec<WireRecord>) -> Vec<Vec<WireRecord>> {
     let mut chunks: Vec<Vec<WireRecord>> = Vec::new();
     let mut current: Vec<WireRecord> = Vec::new();
@@ -151,6 +154,28 @@ pub(crate) fn batch_forward(
             cache: cache_name.clone(),
             view_hash,
             hops,
+            recs,
+        })
+        .collect()
+}
+
+/// [`batch_forward`] for records their writer sends again: every chunk is a
+/// [`Msg::ForwardResend`] stamped with the sender's `view_hash`, at hop 0.
+#[cfg_attr(
+    any(not(test), feature = "sim"),
+    expect(dead_code, reason = "only the unit tests build a resend batch")
+)]
+pub(crate) fn batch_resend(
+    cache_name: &SmolStr,
+    view_hash: u64,
+    records: Vec<WireRecord>,
+) -> Vec<Msg> {
+    chunk_records(cache_name, records)
+        .into_iter()
+        .map(|recs| Msg::ForwardResend {
+            cache: cache_name.clone(),
+            view_hash,
+            hops: 0,
             recs,
         })
         .collect()

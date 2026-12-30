@@ -6,7 +6,7 @@ use std::fs;
 use bytes::Bytes;
 use sundog::hlc::Hlc;
 use sundog::node::NodeId;
-use sundog::wire::{Cell, Msg, WireRecord};
+use sundog::wire::{Cell, ForwardAckId, Msg, WireRecord};
 
 fn main() {
     let node = NodeId::from(7);
@@ -93,6 +93,23 @@ fn main() {
             missed: vec![1],
             stale: vec![2],
             answered: 4,
+        },
+        Msg::ForwardAck {
+            cache: "users".into(),
+            acks: vec![ForwardAckId {
+                wall_ms: ver.wall_ms,
+                logical: ver.logical,
+            }],
+            refused: vec![ForwardAckId {
+                wall_ms: u64::MAX,
+                logical: u32::MAX,
+            }],
+        },
+        Msg::ForwardResend {
+            cache: "users".into(),
+            view_hash: u64::MAX,
+            hops: 0,
+            recs: vec![rec(b"\x01k", Some(b"v")), rec(b"\x01d", None)],
         },
     ];
     for target in ["decode_never_panics", "decode_encode_roundtrip"] {
