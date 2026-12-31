@@ -49,6 +49,10 @@ where
     V: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
 {
     let hash = hash_key_bytes(kb.as_ref());
+    // Under the fingerprint index the entry is a row filed by the key's hash.
+    if !engine.debug_cold_rows(hash).is_empty() {
+        return true;
+    }
     let bucket = stripe_index_from_hash(hash);
     let stripe = engine.stripe_lock(bucket).read();
     stripe
@@ -72,7 +76,11 @@ fn set_spill_makes_it_visible_via_spill_accessor() {
 #[test]
 fn eviction_hands_off_weight_immediately_and_install_never_double_subtracts_it() {
     let dir = temp_dir("evict");
-    let cfg = SpillConfig::new(&dir, 1 << 20).region_bytes(4096);
+    // The fingerprint index moves an installed victim to a row with no slab
+    // entry, and this test reads the entry's weight.
+    let cfg = SpillConfig::new(&dir, 1 << 20)
+        .region_bytes(4096)
+        .fingerprint_index(false);
     let tier = Arc::new(SpillTier::open(&cfg, "evict").expect("tier opens"));
     let weigher: Weigher<u32, String> =
         Box::new(|_k, v| u32::try_from(v.len()).unwrap_or(u32::MAX));
@@ -771,6 +779,9 @@ fn merge_against_a_spilled_counter_folds_the_stored_side_instead_of_dropping_it(
         }
         ApplyOutcome::TooLarge { .. } => {
             panic!("expected a Put outcome carrying the merged counter, got TooLarge")
+        }
+        ApplyOutcome::Unreadable => {
+            panic!("expected a Put outcome carrying the merged counter, got Unreadable")
         }
         ApplyOutcome::Undecodable => {
             panic!("expected a Put outcome carrying the merged counter, got Undecodable")

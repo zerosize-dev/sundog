@@ -71,6 +71,20 @@ pub(super) fn sort_group_answers(
     }
 }
 
+/// Which entries of a stripe group, noted as [`sort_group_answers`] takes them,
+/// are of a key that has an entry `unread` says could not be ordered against
+/// its stored record. Every record of such a key counts as unread, a pre-folded
+/// group's absorbed contributions among them. Pure; unit tested directly.
+pub(super) fn unread_entries(noted: &[(Hlc, Bytes, bool)], unread: &[bool]) -> Vec<bool> {
+    let keys: HashSet<&Bytes> = noted
+        .iter()
+        .zip(unread)
+        .filter(|&(_, &unread)| unread)
+        .map(|((_, key, _), _)| key)
+        .collect();
+    noted.iter().map(|(_, key, _)| keys.contains(key)).collect()
+}
+
 impl<K, V> Shard<K, V>
 where
     K: Hash + Eq + Serialize + DeserializeOwned + Clone + Send + Sync + 'static,

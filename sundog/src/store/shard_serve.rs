@@ -17,7 +17,7 @@ use serde::de::DeserializeOwned;
 #[cfg(feature = "spill")]
 use super::SpillRead;
 use super::resolver::exchanges_both_records;
-use super::shard_forward::sort_group_answers;
+use super::shard_forward::{sort_group_answers, unread_entries};
 use super::shard_ops::MaskedDigest;
 use super::shard_oversize::Refused;
 #[cfg(feature = "spill")]
@@ -145,8 +145,13 @@ where
             }
             engine::ApplyScope::Any => (recs, Vec::new(), held),
         };
+        // Records behind cold rows are read on a blocking thread, ahead of
+        // the stripe locks that meet them.
+        let mut ahead = self.read_ahead(removals.iter().map(|rec| &rec.key)).await;
         for rec in removals {
-            self.invalidate_key(rec.key.as_ref(), rec.ver, true);
+            self.with_read_ahead(&mut ahead, || {
+                self.invalidate_key(rec.key.as_ref(), rec.ver, true);
+            });
         }
         let mut decoded: Vec<RemoteEntry<K, V>> = Vec::with_capacity(recs.len());
         let mut refused = 0;
@@ -176,6 +181,7 @@ where
         }
 
         let decodable = decoded.len();
+        let mut unreadable = 0;
         // One reservation for the whole decoded batch (see
         // `Shard::reserve_for_batch`) throttles replication, anti-entropy
         // repair, and state-transfer apply alike through this one method.
@@ -213,32 +219,52 @@ where
                     continue;
                 }
                 let mut origins = Vec::with_capacity(group.len());
-                // Only a group of a batch with held records is answered.
+                // A group of a batch with held records is answered, and one a
+                // cold row can refuse is counted by key.
+                let noting = held > 0 || self.is_cold_layout();
                 let mut noted = Vec::new();
                 let entries: Vec<_> = group
                     .into_iter()
                     .map(|(hash, key, key_bytes, ver, incoming, origin, answered)| {
                         origins.push(origin);
-                        if held > 0 {
+                        if noting {
                             noted.push((ver, key_bytes.clone(), answered));
                         }
                         (hash, key, key_bytes, ver, incoming)
                     })
                     .collect();
-                let (outcomes, bucket_deficit) = self.engine.apply_many_in(
-                    scope,
-                    engine::Arrival::Peer,
-                    bucket,
-                    entries,
-                    self.resolver.as_ref(),
-                    self.tombstone_ttl_ms,
-                    self.tombstone_max_ttl_ms,
-                    now,
-                    reservation.as_mut(),
-                    &mut written,
-                );
+                // One stripe at a time, so the records of a single group are
+                // all the batch holds at once.
+                let mut ahead = self.read_ahead(entries.iter().map(|entry| &entry.2)).await;
+                let (outcomes, bucket_deficit) = self.with_read_ahead(&mut ahead, || {
+                    self.engine.apply_many_in(
+                        scope,
+                        engine::Arrival::Peer,
+                        bucket,
+                        entries,
+                        self.resolver.as_ref(),
+                        self.tombstone_ttl_ms,
+                        self.tombstone_max_ttl_ms,
+                        now,
+                        reservation.as_mut(),
+                        &mut written,
+                    )
+                });
                 deficit += bucket_deficit;
-                if !noted.is_empty() {
+                if outcomes.iter().any(engine::ApplyOutcome::is_unreadable) {
+                    let unread: Vec<bool> = outcomes
+                        .iter()
+                        .map(engine::ApplyOutcome::is_unreadable)
+                        .collect();
+                    // A record of an unread key gets no answer, so a writer
+                    // that retains it sends it again.
+                    let unread = unread_entries(&noted, &unread);
+                    for (note, unread) in noted.iter_mut().zip(unread) {
+                        unreadable += usize::from(unread);
+                        note.2 &= !unread;
+                    }
+                }
+                if held > 0 {
                     let unstored: Vec<bool> = outcomes
                         .iter()
                         .map(|outcome| {
@@ -260,12 +286,13 @@ where
         self.note_ignored_tombstones(written.ignored_tombstones(), inbound);
         self.retry_reservation_deficit(0, deficit, wait_left, &mut written)
             .await;
-        let applied = BatchApplied::new(
+        let mut applied = BatchApplied::new(
             refused,
-            decodable.saturating_sub(
-                usize::try_from(written.ignored_tombstones()).unwrap_or(usize::MAX),
-            ),
+            decodable
+                .saturating_sub(usize::try_from(written.ignored_tombstones()).unwrap_or(usize::MAX))
+                .saturating_sub(unreadable),
         );
+        applied.unreadable = unreadable;
         if !self.fan_out.is_open() {
             answers = ForwardAnswers::default();
         }
@@ -896,7 +923,12 @@ where
     }
 
     fn invalidate(&self, key: Bytes, ver: Hlc) -> BoxFuture<'_, ()> {
-        Box::pin(async move { self.invalidate_key(key.as_ref(), ver, false) })
+        Box::pin(async move {
+            let mut ahead = self.read_ahead([&key]).await;
+            self.with_read_ahead(&mut ahead, || {
+                self.invalidate_key(key.as_ref(), ver, false);
+            });
+        })
     }
 
     #[allow(private_interfaces, reason = "see ShardOps::serve_load")]
@@ -905,8 +937,7 @@ where
     }
 
     fn refresh_hint(&self, key: Bytes, ver: Hlc) -> BoxFuture<'_, ()> {
-        self.take_refresh_hint(&key, ver);
-        Box::pin(async {})
+        Box::pin(async move { self.take_refresh_hint(&key, ver).await })
     }
 
     fn digests(&self) -> BoxFuture<'_, Vec<BucketDigest>> {

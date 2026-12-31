@@ -76,23 +76,35 @@ fn engine_over_a_saturated_default_queue(
     (engine, tier, dir)
 }
 
-/// Runs `pass` against `engine` on a helper thread and returns whether it
-/// ended within [`PASS_DEADLINE`]. Frees a spinning pass by resuming the
-/// flusher either way, so the test process winds down.
+/// What a pass that ended left behind.
+struct Pass {
+    /// [`Engine::debug_totals`].
+    totals: (u64, u64),
+    /// [`Engine::debug_eviction_lock_acquisitions`].
+    lock_acquisitions: u64,
+}
+
+/// Runs `pass` against `engine` on a helper thread and returns what it left if
+/// it ended within [`PASS_DEADLINE`]. Frees a spinning pass by resuming the
+/// flusher either way, so the test process winds down. The counts are read
+/// first: a resumed flusher runs eviction again once it resolves a batch.
 fn ends_in_time(
     engine: &Arc<Engine<u32, String>>,
     tier: &SpillTier,
     pass: impl FnOnce(&Engine<u32, String>) + Send + 'static,
-) -> bool {
+) -> Option<Pass> {
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let evicting = Arc::clone(engine);
     std::thread::spawn(move || {
         pass(&evicting);
         let _ = done_tx.send(());
     });
-    let finished = done_rx.recv_timeout(PASS_DEADLINE).is_ok();
+    let left = done_rx.recv_timeout(PASS_DEADLINE).ok().map(|()| Pass {
+        totals: engine.debug_totals(),
+        lock_acquisitions: engine.debug_eviction_lock_acquisitions(),
+    });
     tier.resume_flusher();
-    finished
+    left
 }
 
 fn first_bucket() -> usize {
@@ -103,21 +115,18 @@ fn first_bucket() -> usize {
 fn enforce_capacity_deletes_a_victim_when_small_hand_offs_fill_the_flush_queue() {
     let (engine, tier, dir) = engine_over_a_saturated_default_queue("slots-delete", false);
     let bucket = first_bucket();
-    assert!(
-        ends_in_time(&engine, &tier, move |e| {
-            e.enforce_capacity(bucket, &mut Written::default(), 1);
-        }),
-        "a pass ends when the queue refuses a hand-off, instead of spinning"
-    );
+    let left = ends_in_time(&engine, &tier, move |e| {
+        e.enforce_capacity(bucket, &mut Written::default(), 1);
+    })
+    .expect("a pass ends when the queue refuses a hand-off, instead of spinning");
     assert_eq!(
-        engine.debug_totals().1,
-        100,
+        left.totals.1, 100,
         "a tier that deletes on refusal drops one victim and is back under the cap"
     );
     assert!(
-        engine.debug_eviction_lock_acquisitions() <= SCAN_BOUND,
+        left.lock_acquisitions <= SCAN_BOUND,
         "the loop does not spin: {} lock acquisitions",
-        engine.debug_eviction_lock_acquisitions()
+        left.lock_acquisitions
     );
     drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
@@ -127,21 +136,19 @@ fn enforce_capacity_deletes_a_victim_when_small_hand_offs_fill_the_flush_queue()
 fn enforce_capacity_keeps_both_entries_when_a_keep_resident_tier_finds_the_queue_full() {
     let (engine, tier, dir) = engine_over_a_saturated_default_queue("slots-keep", true);
     let bucket = first_bucket();
-    assert!(
-        ends_in_time(&engine, &tier, move |e| {
-            e.enforce_capacity(bucket, &mut Written::default(), 1);
-        }),
-        "a pass ends when the queue refuses a hand-off, instead of spinning"
-    );
+    let left = ends_in_time(&engine, &tier, move |e| {
+        e.enforce_capacity(bucket, &mut Written::default(), 1);
+    })
+    .expect("a pass ends when the queue refuses a hand-off, instead of spinning");
     assert_eq!(
-        engine.debug_totals(),
+        left.totals,
         (2, 200),
         "a Replicated or Distributed tier leaves both victims resident"
     );
     assert!(
-        engine.debug_eviction_lock_acquisitions() <= SCAN_BOUND,
+        left.lock_acquisitions <= SCAN_BOUND,
         "the loop does not spin: {} lock acquisitions",
-        engine.debug_eviction_lock_acquisitions()
+        left.lock_acquisitions
     );
     drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
@@ -151,21 +158,19 @@ fn enforce_capacity_keeps_both_entries_when_a_keep_resident_tier_finds_the_queue
 fn a_promotion_pass_ends_and_deletes_nothing_when_the_queue_is_full() {
     let (engine, tier, dir) = engine_over_a_saturated_default_queue("slots-promote", false);
     let bucket = first_bucket();
-    assert!(
-        ends_in_time(&engine, &tier, move |e| {
-            let _ = e.evict_down_to(
-                100,
-                bucket,
-                None,
-                &mut Written::default(),
-                OnRefusal::KeepResident,
-                1,
-            );
-        }),
-        "a promotion's eviction ends when the queue refuses a hand-off"
-    );
+    let left = ends_in_time(&engine, &tier, move |e| {
+        let _ = e.evict_down_to(
+            100,
+            bucket,
+            None,
+            &mut Written::default(),
+            OnRefusal::KeepResident,
+            1,
+        );
+    })
+    .expect("a promotion's eviction ends when the queue refuses a hand-off");
     assert_eq!(
-        engine.debug_totals(),
+        left.totals,
         (2, 200),
         "a read never deletes an entry, in any mode"
     );
@@ -199,14 +204,12 @@ fn an_abandoned_hand_off_is_not_progress_so_a_pass_over_a_tier_with_no_flusher_e
     }
 
     let bucket = first_bucket();
-    assert!(
-        ends_in_time(&engine, &tier, move |e| {
-            e.enforce_capacity(bucket, &mut Written::default(), 1);
-        }),
-        "a hand-off the channel cannot take is not eviction progress"
-    );
+    let left = ends_in_time(&engine, &tier, move |e| {
+        e.enforce_capacity(bucket, &mut Written::default(), 1);
+    })
+    .expect("a hand-off the channel cannot take is not eviction progress");
     assert_eq!(
-        engine.debug_totals(),
+        left.totals,
         (2, 200),
         "the abandoned victims stay resident at their full weight"
     );

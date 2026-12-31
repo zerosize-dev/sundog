@@ -71,6 +71,23 @@ where
         }
     }
 
+    /// [`Shard::finish_fill`] with the record behind a cold row read on a
+    /// blocking thread.
+    async fn finish_fill_off_thread(
+        &self,
+        key: &K,
+        key_bytes: &Bytes,
+        hash: u64,
+        ver: Hlc,
+        inflight: &engine::Inflight<V>,
+        fill: Fill<V>,
+    ) -> Result<(), CacheError> {
+        let mut ahead = self.read_ahead([key_bytes]).await;
+        self.with_read_ahead(&mut ahead, || {
+            self.finish_fill(key, key_bytes, hash, ver, inflight, fill)
+        })
+    }
+
     /// [`Shard::finish_fill`] for a refresh-ahead reload of the entry at
     /// `held`, which has no error to return: the value is stored only over
     /// that version ([`engine::Engine::complete_reload`]), and one that
@@ -628,28 +645,20 @@ where
                     // An error drops `guard` uncompleted, which frees the
                     // fill for a joined call to take over.
                     if let Some(value) = ask_first(key).await? {
-                        let filled = self.finish_fill(
-                            key,
-                            &key_bytes,
-                            hash,
-                            ver,
-                            &inflight,
-                            Fill::loaded(value.clone()),
-                        );
+                        let fill = Fill::loaded(value.clone());
+                        let filled = self
+                            .finish_fill_off_thread(key, &key_bytes, hash, ver, &inflight, fill)
+                            .await;
                         guard.complete();
                         filled?;
                         return Ok(value);
                     }
                     return match loader(key).await {
                         Ok(value) => {
-                            let filled = self.finish_fill(
-                                key,
-                                &key_bytes,
-                                hash,
-                                ver,
-                                &inflight,
-                                Fill::loaded(value.clone()),
-                            );
+                            let fill = Fill::loaded(value.clone());
+                            let filled = self
+                                .finish_fill_off_thread(key, &key_bytes, hash, ver, &inflight, fill)
+                                .await;
                             guard.complete();
                             filled.map(|()| value)
                         }

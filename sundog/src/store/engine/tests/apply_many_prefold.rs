@@ -670,6 +670,8 @@ fn garbled_outcomes(
                 ApplyOutcome::Put { .. } => "put",
                 ApplyOutcome::Rejected => "rejected",
                 ApplyOutcome::Undecodable => "undecodable",
+                #[cfg(feature = "spill")]
+                ApplyOutcome::Unreadable => "unreadable",
                 ApplyOutcome::Tombstoned { .. } | ApplyOutcome::TooLarge { .. } => "unexpected",
             })
             .collect();

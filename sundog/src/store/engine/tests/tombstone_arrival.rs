@@ -490,7 +490,7 @@ fn a_local_delete_is_never_ignored() {
             );
             let label = format!("{arrival:?}, ttl {ttl_ms}, now {now_ms}");
             match arrival {
-                Arrival::Local => {
+                Arrival::Local | Arrival::Rearm => {
                     assert!(
                         matches!(outcomes[0], ApplyOutcome::Tombstoned { .. }),
                         "{label}"

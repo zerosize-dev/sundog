@@ -194,9 +194,6 @@ where
         loc: SpillLoc,
         now_ms: u64,
     ) {
-        let hash = hash_key_bytes(key_bytes.as_ref());
-        let bucket = stripe_index_from_hash(hash);
-        let part = part_index_from_hash(hash);
         #[cfg(feature = "spill-fingerprint-default")]
         self.init_cold(
             DEBUG_COLD_REGIONS,
@@ -205,11 +202,33 @@ where
                 drops_on_peer_failure: false,
             },
         );
+        self.debug_insert_spilled_classic(key_bytes, ver, expires_at_ms, loc, now_ms);
+    }
+
+    /// Test-only: [`Engine::debug_insert_spilled`] in the engine's own
+    /// layout, so an engine with no cold store gets the key-only slab entry
+    /// whatever the crate's features: for a test of that entry, its pointer
+    /// or its reverse-index row.
+    #[cfg(feature = "spill")]
+    pub(crate) fn debug_insert_spilled_classic(
+        &self,
+        key_bytes: &Bytes,
+        ver: Hlc,
+        expires_at_ms: Option<u64>,
+        loc: SpillLoc,
+        now_ms: u64,
+    ) {
+        let hash = hash_key_bytes(key_bytes.as_ref());
+        let bucket = stripe_index_from_hash(hash);
+        let part = part_index_from_hash(hash);
         let cold_row = self
             .cold
             .get()
             .is_some_and(|cold| freezes(expires_at_ms, cold.policy().keeps_ttl_keys));
         if cold_row {
+            if let Some(cold) = self.cold.get() {
+                cold.file_record(loc, key_bytes.clone(), ver);
+            }
             let mut stripe = self.stripes[bucket].write();
             self.file_row(
                 &mut stripe,
@@ -271,6 +290,41 @@ where
             .fetch_xor(fingerprint, Ordering::Relaxed);
         self.live_count.fetch_add(1, Ordering::Relaxed);
         self.note_spill_arrival();
+    }
+
+    /// Test-only: the threads this engine has read cold records on since the
+    /// last call.
+    #[cfg(all(feature = "spill", test))]
+    pub(crate) fn debug_take_read_threads(&self) -> Vec<std::thread::ThreadId> {
+        self.cold
+            .get()
+            .map_or_else(Vec::new, super::cold::ColdStore::take_read_threads)
+    }
+
+    /// Test-only: runs `hook` before each record read for a mutation or a
+    /// sync probe.
+    #[cfg(all(feature = "spill", test))]
+    pub(crate) fn set_read_hook(&self, hook: impl FnMut() + Send + 'static) {
+        self.cold
+            .get()
+            .expect("a read hook needs the fingerprint layout")
+            .set_read_hook(Box::new(hook));
+    }
+
+    /// Test-only: how many slab entries stand for a record on disk.
+    #[cfg(all(feature = "spill", test))]
+    pub(crate) fn debug_spilled_slab_entries(&self) -> usize {
+        self.stripes
+            .iter()
+            .map(|stripe| {
+                stripe
+                    .read()
+                    .live
+                    .iter()
+                    .filter(|entry| matches!(entry.state, super::EntryState::Spilled(_)))
+                    .count()
+            })
+            .sum()
     }
 
     /// Test-only: the cold rows filed under `hash`.

@@ -19,7 +19,7 @@ const VALUE_LEN: usize = 1_000;
 pub(super) struct Rig {
     pub(super) engine: Arc<Engine<u32, String>>,
     pub(super) tier: Arc<SpillTier>,
-    dir: std::path::PathBuf,
+    pub(super) dir: std::path::PathBuf,
 }
 
 impl Rig {

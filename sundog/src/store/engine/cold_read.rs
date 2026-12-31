@@ -9,6 +9,8 @@
 //! reads while holding the stripe read lock, where a live row is neither
 //! killed nor rotated away.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::hash::Hash;
 
 use bytes::Bytes;
@@ -16,18 +18,20 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::hlc::Hlc;
-use crate::store::entry_fingerprint;
 use crate::store::shard_spill::SPILL_READ_ROUNDS;
 use crate::store::spill::{SpillLoc, SpillReadKeyed, SpillTier, Unreadable};
+use crate::store::{ConflictResolver, entry_fingerprint};
 
+use super::apply::Arrival;
 use super::cold::{ColdHit, ColdRef};
 use super::expiry::{encode_expiry, idle_elapsed_ms, touch_stamp};
 use super::keys::{hasher_for, stripe_index_from_hash};
+use super::prefold::{BatchEntry, PrefoldSeed};
 use super::record::{build_key_only_record, record_key};
 use super::{Engine, EntryState, Live, Stripe, remove_live};
 
 /// What a read of the record a cold row points at found.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ColdRead {
     /// The row's record. `encoded` holds the value bytes, `None` where the
     /// source of the record holds none.
@@ -90,13 +94,60 @@ pub(crate) enum LockedRead {
     Read(Vec<(ColdHit, ColdRead)>),
 }
 
+/// Records read off any lock, by the place each was read from.
+pub(crate) type ColdReads = HashMap<SpillLoc, ColdRead>;
+
+thread_local! {
+    /// The records [`Engine::with_reads_ahead`] lends the calls under it,
+    /// with the address of the engine they were read for.
+    static READ_AHEAD: RefCell<Option<(usize, ColdReads)>> = const { RefCell::new(None) };
+}
+
+/// What a mutation does with a key whose only candidate records cannot be
+/// read for an I/O error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OnFailedRead {
+    /// The row stays and nothing is stored: the write cannot be ordered
+    /// against a version that is not read.
+    Refuse,
+    /// The row is dropped, as a damaged record's is, and the write applies.
+    DropRow,
+}
+
+/// What a batch or an invalidation does with a failed read, by who asks. This
+/// node's own write supersedes the stored copy, and a `Mode::Invalidation`
+/// cache (`drops_on_peer_failure`) drops it for a peer too: a lost cached copy
+/// is a miss and a kept one can be stale. Every other peer arrival keeps the
+/// row, as a re-arm does, which carries an older copy. Pure; unit tested
+/// directly.
+pub(super) const fn on_failed_read(arrival: Arrival, drops_on_peer_failure: bool) -> OnFailedRead {
+    match arrival {
+        Arrival::Local => OnFailedRead::DropRow,
+        Arrival::Peer if drops_on_peer_failure => OnFailedRead::DropRow,
+        Arrival::Peer | Arrival::Rearm => OnFailedRead::Refuse,
+    }
+}
+
+/// What [`Engine::thaw`] made of a key.
+#[derive(Debug)]
+pub(super) enum Thaw {
+    /// No cold row stands for the key, so the slab answers for it.
+    NotCold,
+    /// The key's row is a slab entry until [`Engine::settle`]; the bytes are
+    /// the value its record holds.
+    Thawed(Thawed, Option<Bytes>),
+    /// A candidate record cannot be read and the row is kept: the write
+    /// stores nothing.
+    Refused,
+}
+
 /// A cold row's temporary slab entry, which [`Engine::settle`] resolves in
 /// the write-lock hold that made it.
 #[derive(Debug)]
 #[must_use = "a thawed entry is settled in the lock hold that thawed it"]
 pub(super) struct Thawed {
     r: ColdRef,
-    loc: SpillLoc,
+    pub(super) loc: SpillLoc,
 }
 
 /// Whether the record holding `key` at `ver` is the one the row `hit` was
@@ -165,32 +216,321 @@ struct RoundReads {
     rotated: bool,
 }
 
-/// Reads `hits` in turn, up to the first that holds `key_bytes`.
-fn read_round<V: DeserializeOwned>(
-    tier: &SpillTier,
-    key_bytes: &[u8],
-    hits: &[(ColdHit, bool)],
-) -> RoundReads {
-    let mut round = RoundReads::default();
-    for &(hit, _) in hits {
-        match judge_candidate(read_cold_blocking::<V>(tier, &hit, false), key_bytes) {
-            Candidate::Match(ver, _) => {
-                round.found = Some((hit, ver));
-                break;
-            }
-            Candidate::Damaged(why) => round.damaged.push((hit, why)),
-            Candidate::Rotated => round.rotated = true,
-            Candidate::Collision | Candidate::Failed => {}
-        }
-    }
-    round
-}
-
 impl<K, V> Engine<K, V>
 where
     K: Hash + Eq + Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
     V: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
 {
+    /// Reads and verifies the record of `hit`, taking the one
+    /// [`Engine::with_reads_ahead`] lent for it first. An engine with no tier
+    /// reads the records its test helpers filed. Blocking.
+    pub(super) fn read_for(&self, hit: &ColdHit, decode: bool) -> ColdRead {
+        let engine = std::ptr::from_ref(self).addr();
+        let ahead = READ_AHEAD.with_borrow(|ahead| {
+            ahead
+                .as_ref()
+                .filter(|(owner, _)| *owner == engine)
+                .and_then(|(_, reads)| reads.get(&hit.loc).cloned())
+        });
+        if let Some(read) = ahead {
+            return read;
+        }
+        #[cfg(test)]
+        if let Some(cold) = self.cold.get() {
+            cold.note_read();
+        }
+        if let Some(tier) = self.spill() {
+            return read_cold_blocking::<V>(tier, hit, decode);
+        }
+        #[cfg(test)]
+        if let Some(read) = self.cold.get().and_then(|cold| cold.filed_record(hit.loc)) {
+            return read;
+        }
+        ColdRead::Failed
+    }
+
+    /// Reads `hits` in turn, up to the first that holds `key_bytes`.
+    fn read_round(&self, key_bytes: &[u8], hits: &[(ColdHit, bool)]) -> RoundReads {
+        let mut round = RoundReads::default();
+        for &(hit, _) in hits {
+            match judge_candidate(self.read_for(&hit, false), key_bytes) {
+                Candidate::Match(ver, _) => {
+                    round.found = Some((hit, ver));
+                    break;
+                }
+                Candidate::Damaged(why) => round.damaged.push((hit, why)),
+                Candidate::Rotated => round.rotated = true,
+                Candidate::Collision | Candidate::Failed => {}
+            }
+        }
+        round
+    }
+
+    /// Whether only the record behind a cold row can say what this engine
+    /// holds for `key_bytes`: no slab entry or tombstone answers and a row
+    /// has its hash.
+    pub(crate) fn needs_cold_read(&self, key_bytes: &[u8], hash: u64) -> bool {
+        if !self.is_cold_layout() {
+            return false;
+        }
+        let stripe = self.stripes[stripe_index_from_hash(hash)].read();
+        !holds_in_ram(&stripe, key_bytes, hash) && !self.cold_refs(&stripe, hash).is_empty()
+    }
+
+    /// Reads the record of every cold row a mutation of `keys`, all of stripe
+    /// `bucket`, thaws: the candidates of each key that is neither in the slab
+    /// nor tombstoned, found under the stripe read lock and read with no lock
+    /// held. `decode` is the resolver's
+    /// [`needs_value_bytes`](crate::store::ConflictResolver::needs_value_bytes);
+    /// without it a record is kept with no value bytes. Blocking.
+    pub(super) fn prefetch_cold<'a>(
+        &self,
+        bucket: usize,
+        keys: impl IntoIterator<Item = (u64, &'a [u8])>,
+        decode: bool,
+    ) -> ColdReads {
+        if !self.is_cold_layout() {
+            return ColdReads::new();
+        }
+        let mut hits = Vec::new();
+        {
+            let stripe = self.stripes[bucket].read();
+            for (hash, key_bytes) in keys {
+                if !holds_in_ram(&stripe, key_bytes, hash) {
+                    hits.extend(
+                        self.cold_candidates(&stripe, hash, 0)
+                            .into_iter()
+                            .map(|c| c.0),
+                    );
+                }
+            }
+        }
+        hits.sort_unstable_by_key(|hit| (hit.loc.region, hit.loc.offset));
+        hits.dedup_by_key(|hit| hit.loc);
+        hits.into_iter()
+            .map(|hit| {
+                let mut read = self.read_for(&hit, decode);
+                // Only a resolver that reads stored values takes the bytes.
+                if !decode && let ColdRead::Record { encoded, .. } = &mut read {
+                    *encoded = None;
+                }
+                (hit.loc, read)
+            })
+            .collect()
+    }
+
+    /// [`Engine::prefetch_cold`] for keys of any stripe, for an async caller
+    /// to run on a blocking thread and lend to the writes that follow.
+    pub(crate) fn read_ahead(&self, keys: &[(u64, Bytes)], decode: bool) -> ColdReads {
+        let mut reads = ColdReads::new();
+        for (hash, key_bytes) in keys {
+            reads.extend(self.prefetch_cold(
+                stripe_index_from_hash(*hash),
+                [(*hash, key_bytes.as_ref())],
+                decode,
+            ));
+        }
+        reads
+    }
+
+    /// Runs `f` with `reads`, records read off any lock, standing in for the
+    /// disk reads of this engine on the calling thread. A record is immutable
+    /// at its place, so one read before `f` is the record there.
+    pub(crate) fn with_reads_ahead<T>(&self, reads: &mut ColdReads, f: impl FnOnce() -> T) -> T {
+        /// Takes the lent records back, on unwind too.
+        struct Return<'a>(&'a mut ColdReads, Option<(usize, ColdReads)>);
+        impl Drop for Return<'_> {
+            fn drop(&mut self) {
+                if let Some((_, reads)) = READ_AHEAD.replace(self.1.take()) {
+                    *self.0 = reads;
+                }
+            }
+        }
+        if reads.is_empty() {
+            return f();
+        }
+        let engine = std::ptr::from_ref(self).addr();
+        let outer = READ_AHEAD.replace(Some((engine, std::mem::take(reads))));
+        let _lent = Return(reads, outer);
+        f()
+    }
+
+    /// Whether a peer's arrival that cannot read a stored record drops it.
+    pub(super) fn cold_drops_on_peer_failure(&self) -> bool {
+        self.cold
+            .get()
+            .is_some_and(|cold| cold.policy().drops_on_peer_failure)
+    }
+
+    /// Makes the cold row that stands for `key_bytes`, hashed `hash`, a slab
+    /// entry, for a mutation under the write lock of stripe `bucket`. A record
+    /// missing from `reads` is read here. A damaged record drops its row. With
+    /// no record holding the key and one that cannot be read, `on_failed`
+    /// keeps the rows and refuses the write, or drops the unreadable ones.
+    /// Returns how many rows it dropped, whose spill gauge departures the
+    /// caller counts.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the lock hold, the key, the reads made off it and the two rules of a failed one"
+    )]
+    pub(super) fn thaw(
+        &self,
+        stripe: &mut Stripe<K, V>,
+        bucket: usize,
+        hash: u64,
+        key_bytes: &[u8],
+        reads: &ColdReads,
+        decode: bool,
+        on_failed: OnFailedRead,
+    ) -> (Thaw, usize) {
+        let Some(cold) = self.cold.get() else {
+            return (Thaw::NotCold, 0);
+        };
+        if holds_in_ram(stripe, key_bytes, hash) {
+            return (Thaw::NotCold, 0);
+        }
+        let mut candidates: Vec<(ColdRef, ColdHit)> = self
+            .cold_refs(stripe, hash)
+            .into_iter()
+            .map(|r| (r, cold.hit(r)))
+            .collect();
+        candidates.sort_unstable_by_key(|(_, hit)| (hit.loc.region, hit.loc.offset));
+        let mut failed = Vec::new();
+        let mut dropped = 0;
+        for (r, hit) in candidates {
+            // A live row's region is not reclaimed while this lock is held,
+            // so a record lent as rotated is read again.
+            let read = match reads.get(&hit.loc) {
+                Some(ColdRead::Rotated) | None => self.read_for(&hit, decode),
+                Some(read) => read.clone(),
+            };
+            match judge_candidate(read, key_bytes) {
+                Candidate::Match(ver, encoded) => {
+                    let thawed = self.insert_thawed(stripe, hash, key_bytes, ver, r, &hit);
+                    return (Thaw::Thawed(thawed, encoded), dropped);
+                }
+                Candidate::Collision => {}
+                Candidate::Damaged(why) => {
+                    if self.drop_row(stripe, bucket, r, true) {
+                        dropped += 1;
+                        if let Some(tier) = self.spill() {
+                            tier.log_unreadable_drop(key_bytes.len(), why);
+                        }
+                    }
+                }
+                Candidate::Failed | Candidate::Rotated => failed.push(r),
+            }
+        }
+        if failed.is_empty() {
+            return (Thaw::NotCold, dropped);
+        }
+        match on_failed {
+            OnFailedRead::Refuse => (Thaw::Refused, dropped),
+            OnFailedRead::DropRow => {
+                for r in failed {
+                    if self.drop_row(stripe, bucket, r, true) {
+                        dropped += 1;
+                        tracing::warn!(
+                            key_len = key_bytes.len(),
+                            "sundog spill: a stored record cannot be read; a write replaces it"
+                        );
+                    }
+                }
+                (Thaw::NotCold, dropped)
+            }
+        }
+    }
+
+    /// Inserts the slab entry that stands for the row `r`, copied as `hit`,
+    /// while the row stays filed.
+    fn insert_thawed(
+        &self,
+        stripe: &mut Stripe<K, V>,
+        hash: u64,
+        key_bytes: &[u8],
+        ver: Hlc,
+        r: ColdRef,
+        hit: &ColdHit,
+    ) -> Thawed {
+        let last_access = self.cold.get().map_or(0, |cold| cold.last_access(r));
+        let (expiry, long_ttl_value) = encode_expiry(ver.wall_ms, hit.expires_at_ms);
+        if let Some(deadline) = long_ttl_value {
+            stripe
+                .long_ttl
+                .insert(Bytes::copy_from_slice(key_bytes), deadline);
+        }
+        stripe.live.insert_unique(
+            hash,
+            Live::new(
+                build_key_only_record(key_bytes),
+                ver,
+                expiry,
+                0,
+                u64::from(last_access),
+                EntryState::Spilled(hit.loc),
+            ),
+            hasher_for,
+        );
+        Thawed { r, loc: hit.loc }
+    }
+
+    /// [`Engine::thaw`] for an apply under `resolver`: counts the rows it
+    /// drops as gone from the spill gauge, and where `resolver` reads stored
+    /// bytes adds the thawed value to `prefetched`, which the apply reads its
+    /// stored side from. A [`Thaw::Thawed`] carries no bytes of its own.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Engine::thaw's arguments and the bytes it adds to"
+    )]
+    pub(super) fn thaw_for_apply(
+        &self,
+        stripe: &mut Stripe<K, V>,
+        bucket: usize,
+        hash: u64,
+        key_bytes: &[u8],
+        reads: &ColdReads,
+        resolver: &dyn ConflictResolver,
+        on_failed: OnFailedRead,
+        prefetched: &mut HashMap<SpillLoc, Bytes>,
+    ) -> Thaw {
+        let decode = resolver.needs_value_bytes();
+        let (thaw, dropped) = self.thaw(stripe, bucket, hash, key_bytes, reads, decode, on_failed);
+        self.note_spill_departures(dropped);
+        match thaw {
+            Thaw::Thawed(thawed, encoded) => {
+                if let Some(encoded) = encoded.filter(|_| decode) {
+                    prefetched.insert(thawed.loc, encoded);
+                }
+                Thaw::Thawed(thawed, None)
+            }
+            other => other,
+        }
+    }
+
+    /// Marks every run of `runs` that folds from a vacant seed, over a key a
+    /// cold row can hold, as left to sequential application: the fold would
+    /// otherwise start from nothing over a stored value.
+    pub(super) fn leave_cold_runs_sequential(
+        &self,
+        stripe: &Stripe<K, V>,
+        entries: &[BatchEntry<K, V>],
+        runs: &[Vec<usize>],
+        seeds: &mut HashMap<Bytes, PrefoldSeed>,
+    ) {
+        if !self.is_cold_layout() {
+            return;
+        }
+        for run in runs {
+            let (hash, _, key_bytes, ..) = &entries[run[0]];
+            if let Some(seed) = seeds.get_mut(key_bytes)
+                && *seed == PrefoldSeed::Vacant
+                && !self.cold_refs(stripe, *hash).is_empty()
+            {
+                *seed = PrefoldSeed::Sequential;
+            }
+        }
+    }
+
     /// Whether the row `r`, copied as `hit`, is past its expiry, or idle for
     /// `tti_ms`, at `now_ms`.
     fn row_lapsed(&self, r: ColdRef, hit: &ColdHit, now_ms: u64) -> bool {
@@ -364,26 +704,7 @@ where
             return None;
         }
         let (r, hit) = self.cold_row_at(stripe, key_bytes, hash, ver)?;
-        let last_access = self.cold.get()?.last_access(r);
-        let (expiry, long_ttl_value) = encode_expiry(ver.wall_ms, hit.expires_at_ms);
-        if let Some(deadline) = long_ttl_value {
-            stripe
-                .long_ttl
-                .insert(Bytes::copy_from_slice(key_bytes), deadline);
-        }
-        stripe.live.insert_unique(
-            hash,
-            Live::new(
-                build_key_only_record(key_bytes),
-                ver,
-                expiry,
-                0,
-                u64::from(last_access),
-                EntryState::Spilled(hit.loc),
-            ),
-            hasher_for,
-        );
-        Some(Thawed { r, loc: hit.loc })
+        Some(self.insert_thawed(stripe, hash, key_bytes, ver, r, &hit))
     }
 
     /// Resolves a thawed entry in the lock hold that thawed it: an entry
@@ -437,10 +758,7 @@ where
                 Ok(hits) => hits,
                 Err(answer) => return answer,
             };
-            let Some(tier) = self.spill() else {
-                return Probe::Absent;
-            };
-            let round = read_round::<V>(tier, key_bytes, &hits);
+            let round = self.read_round(key_bytes, &hits);
             self.run_probe_hook(false);
             let again = look(&held.read());
             self.drop_damaged_rows(key_bytes, hash, &round.damaged);
@@ -454,15 +772,12 @@ where
                 Err(answer) => return answer,
             }
         }
-        let Some(tier) = self.spill() else {
-            return Probe::Absent;
-        };
         let stripe = held.read();
         let hits = match look(&stripe) {
             Ok(hits) => hits,
             Err(answer) => return answer,
         };
-        let round = read_round::<V>(tier, key_bytes, &hits);
+        let round = self.read_round(key_bytes, &hits);
         self.run_probe_hook(true);
         drop(stripe);
         self.drop_damaged_rows(key_bytes, hash, &round.damaged);
@@ -544,6 +859,15 @@ where
         #[cfg(not(test))]
         let _ = locked;
     }
+}
+
+/// Whether `stripe`'s slab or tombstones answer for `key_bytes`.
+fn holds_in_ram<K, V>(stripe: &Stripe<K, V>, key_bytes: &[u8], hash: u64) -> bool {
+    stripe.tombstones.contains_key(key_bytes)
+        || stripe
+            .live
+            .find(hash, |l| record_key(&l.record) == key_bytes)
+            .is_some()
 }
 
 /// What a round that read `hits` and was not overtaken answers.

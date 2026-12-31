@@ -4,6 +4,7 @@ mod claim_cancel;
 mod cold;
 mod fan_out;
 mod get_many;
+mod mutations;
 mod pressure;
 mod unreadable;
 
@@ -95,6 +96,32 @@ fn spill_shard_in(
 ) -> (Shard<u32, String>, PathBuf) {
     let dir = temp_dir(label);
     let cfg = SpillConfig::new(&dir, 1 << 20).region_bytes(4096);
+    spill_shard_over(&cfg, name, mode, max_capacity, dir)
+}
+
+/// [`spill_shard_in`] with the fingerprint index off, for a test of what the
+/// slab entry of a spilled key answers with no disk read.
+fn classic_spill_shard_in(
+    label: &str,
+    name: &str,
+    mode: Mode,
+    max_capacity: u64,
+) -> (Shard<u32, String>, PathBuf) {
+    let dir = temp_dir(label);
+    let cfg = SpillConfig::new(&dir, 1 << 20)
+        .region_bytes(4096)
+        .fingerprint_index(false);
+    spill_shard_over(&cfg, name, mode, max_capacity, dir)
+}
+
+/// The shard of [`spill_shard_in`] over the tier `cfg` configures in `dir`.
+fn spill_shard_over(
+    cfg: &SpillConfig,
+    name: &str,
+    mode: Mode,
+    max_capacity: u64,
+    dir: PathBuf,
+) -> (Shard<u32, String>, PathBuf) {
     let shard = Shard::<u32, String>::new(
         SmolStr::new(name),
         mode,
@@ -103,7 +130,7 @@ fn spill_shard_in(
         None,
         None,
     )
-    .with_spill(&cfg)
+    .with_spill(cfg)
     .expect("tier opens");
     (shard, dir)
 }

@@ -5,12 +5,15 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 
 use super::cold::Rig;
+use super::unreadable::damage;
 use super::*;
 use crate::explain::{Lapse, LocalRecord};
-use crate::store::engine::cold::ColdHit;
+use crate::store::engine::cold::{ColdHit, ColdPolicy};
 use crate::store::engine::cold_read::{
-    Candidate, ColdRead, LockedRead, judge_candidate, read_cold_blocking, verify_record,
+    Candidate, ColdRead, ColdReads, LockedRead, OnFailedRead, Thaw, judge_candidate,
+    on_failed_read, read_cold_blocking, verify_record,
 };
+use crate::store::engine::{ApplyOutcome, Arrival};
 use crate::store::{Ttl, now_ms};
 
 /// The hash of `key`'s encoded bytes.
@@ -33,7 +36,13 @@ fn spill_at(rig: &Rig, key: u32, ver: Hlc, expires_at_ms: Option<u64>) -> ColdHi
     let _ = rig
         .engine
         .evict_one_sampled(stripe_index_from_hash(hash(key)), 0);
-    assert!(poll_until(POLL_TIMEOUT, || rig.row(key).is_some()));
+    // The flusher counts an entry into the spill gauge after it lets go of the
+    // stripe lock it installed the row under.
+    assert!(poll_until(POLL_TIMEOUT, || {
+        rig.row(key).is_some()
+            && u64::try_from(rig.engine.debug_spill_entries_count())
+                == Ok(rig.engine.live_entry_count())
+    }));
     rig.row(key).expect("a row").1
 }
 
@@ -492,4 +501,172 @@ fn apply_if_current_thaws_a_cold_row_and_settles_it_on_every_path() {
         rig.engine.resident_bytes(),
         Some(rig.engine.recount_resident_bytes())
     );
+}
+
+#[test]
+fn on_failed_read_drops_only_for_local_writes_and_invalidation_caches() {
+    for (arrival, drops, want) in [
+        (Arrival::Local, false, OnFailedRead::DropRow),
+        (Arrival::Local, true, OnFailedRead::DropRow),
+        (Arrival::Peer, false, OnFailedRead::Refuse),
+        (Arrival::Peer, true, OnFailedRead::DropRow),
+        (Arrival::Rearm, false, OnFailedRead::Refuse),
+        (Arrival::Rearm, true, OnFailedRead::Refuse),
+    ] {
+        assert_eq!(on_failed_read(arrival, drops), want, "{arrival:?} {drops}");
+    }
+}
+
+#[test]
+fn an_unreadable_outcome_names_no_key_version_or_size() {
+    let outcome = ApplyOutcome::<u32, String>::Unreadable;
+    assert!(outcome.is_unreadable());
+    assert_eq!(outcome.key(), None);
+    assert_eq!(outcome.version(), None);
+    assert_eq!(outcome.too_large(), None);
+    assert!(!ApplyOutcome::<u32, String>::Rejected.is_unreadable());
+}
+
+#[test]
+fn records_read_ahead_stand_in_for_the_reads_made_under_the_lock() {
+    let rig = Rig::new("cold-read-ahead", false);
+    let hit = spill_at(&rig, 1, hlc(2, 1), None);
+    let kb = key_bytes(1);
+    assert!(rig.engine.needs_cold_read(kb.as_ref(), hash(1)));
+    assert!(!rig.engine.needs_cold_read(key_bytes(2).as_ref(), hash(2)));
+    let calls = rig.tier.read_calls();
+
+    let mut reads = rig.engine.read_ahead(&[(hash(1), kb.clone())], false);
+    assert!(matches!(reads.get(&hit.loc), Some(ColdRead::Record { .. })));
+    assert_eq!(rig.tier.read_calls(), calls + 1);
+
+    let lent = rig
+        .engine
+        .with_reads_ahead(&mut reads, || rig.engine.read_for(&hit, false));
+    assert!(matches!(lent, ColdRead::Record { .. }));
+    assert_eq!(rig.tier.read_calls(), calls + 1, "the lent record is used");
+    assert_eq!(reads.len(), 1, "and handed back");
+    let _ = rig.engine.read_for(&hit, false);
+    assert_eq!(rig.tier.read_calls(), calls + 2, "nothing stays lent");
+
+    let _ = put(
+        &rig.engine,
+        2,
+        key_bytes(2),
+        "v".to_string(),
+        hlc(3, 1),
+        None,
+        0,
+    );
+    assert!(
+        rig.engine
+            .prefetch_cold(
+                stripe_index_from_hash(hash(2)),
+                [(hash(2), key_bytes(2).as_ref())],
+                false
+            )
+            .is_empty(),
+        "a key in the slab needs no record"
+    );
+}
+
+#[test]
+fn thaw_makes_refuses_or_drops_by_what_the_read_says() {
+    let rig = Rig::new("cold-thaw-rules", false);
+    let hit = spill_at(&rig, 1, hlc(2, 1), None);
+    let kb = key_bytes(1);
+    let bucket = stripe_index_from_hash(hash(1));
+    let thaw = |on_failed| {
+        let mut stripe = rig.engine.stripe_lock(bucket).write();
+        let (thaw, dropped) = rig.engine.thaw(
+            &mut stripe,
+            bucket,
+            hash(1),
+            kb.as_ref(),
+            &ColdReads::new(),
+            false,
+            on_failed,
+        );
+        rig.engine.note_spill_departures(dropped);
+        let made = match thaw {
+            Thaw::NotCold => "not cold",
+            Thaw::Refused => "refused",
+            Thaw::Thawed(thawed, _) => {
+                assert_eq!(thawed.loc, hit.loc);
+                rig.engine.settle(&mut stripe, hash(1), kb.as_ref(), thawed);
+                "thawed"
+            }
+        };
+        (made, dropped)
+    };
+
+    assert_eq!(thaw(OnFailedRead::Refuse), ("thawed", 0));
+    rig.tier.fail_next_reads(1);
+    assert_eq!(thaw(OnFailedRead::Refuse), ("refused", 0));
+    assert_eq!(rig.row(1).expect("the row stays").1, hit);
+    rig.assert_counts(1);
+    rig.tier.fail_next_reads(1);
+    assert_eq!(thaw(OnFailedRead::DropRow), ("not cold", 1));
+    assert!(rig.row(1).is_none());
+    rig.assert_counts(0);
+    assert_eq!(thaw(OnFailedRead::Refuse), ("not cold", 0), "no row");
+}
+
+#[test]
+fn an_engine_with_no_tier_reads_the_records_filed_for_its_rows() {
+    let engine = Engine::<u32, String>::new(u64::MAX, None, None, None);
+    engine.init_cold(
+        1024,
+        ColdPolicy {
+            keeps_ttl_keys: false,
+            drops_on_peer_failure: false,
+        },
+    );
+    let kb = key_bytes(1);
+    let loc = SpillLoc {
+        region: 3,
+        offset: 0,
+        len: 1,
+        generation: 1,
+    };
+    engine.debug_insert_spilled(&kb, hlc(2, 1), None, loc, now_ms());
+
+    assert!(engine.needs_cold_read(kb.as_ref(), hash(1)));
+    assert!(engine.contains_key(&1, now_ms()));
+    engine.invalidate_local(kb.as_ref(), hash(1));
+    assert!(!engine.contains_key(&1, now_ms()));
+    assert_eq!(engine.live_entry_count(), 0);
+}
+
+#[test]
+fn a_conditional_apply_over_a_damaged_cold_record_lands() {
+    let rig = Rig::new("cold-conditional-damaged", false);
+    let _ = spill_at(&rig, 1, hlc(2, 1), None);
+    let kb = key_bytes(1);
+    damage(&rig.dir, b"value-2");
+    let value = "newer".to_string();
+    let encoded = Bytes::from(postcard::to_stdvec(&value).expect("encodes"));
+
+    let outcome = rig.engine.apply_if_current(
+        (
+            hash(1),
+            1,
+            kb,
+            hlc(3, 1),
+            Incoming::Put {
+                value: value.clone(),
+                expires_at_ms: None,
+                encoded,
+            },
+        ),
+        hlc(2, 1),
+        &LwwResolver,
+        60_000,
+        600_000,
+        0,
+    );
+
+    assert!(matches!(outcome, Some(ApplyOutcome::Put { .. })));
+    assert!(rig.row(1).is_none());
+    assert_eq!(rig.engine.get(&1, 0), Some(value));
 }

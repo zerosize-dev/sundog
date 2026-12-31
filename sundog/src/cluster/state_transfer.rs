@@ -551,8 +551,9 @@ where
 }
 
 /// Whether a receiver acks a bucket whose chunks had `refused` records the
-/// shard dropped for a stamp further ahead of its clock than
-/// `max_clock_skew`: only a bucket every record of which was taken. The
+/// shard did not take, for a stamp further ahead of its clock than
+/// `max_clock_skew` or a stored record it cannot read to order them against:
+/// only a bucket every record of which was taken. The
 /// donor's release otherwise waits for an anti-entropy round that finds the
 /// digests equal. Pure; unit tested directly.
 pub(crate) const fn vouches_for_bucket(refused: usize) -> bool {
@@ -594,8 +595,8 @@ where
 
     let mut applied: u64 = 0;
     let mut chunks: u64 = 0;
-    // Records refused for clock skew since the last `BucketDone`: the donor's
-    // copy of them is the only one, so it must not be told the bucket landed.
+    // Records not taken since the last `BucketDone`: the donor's copy of them
+    // is the only one, so it must not be told the bucket landed.
     let mut refused: usize = 0;
     loop {
         match stream.next().await {
@@ -605,10 +606,8 @@ where
                 // versioned-apply path live `Replicate` uses.
                 chunks += 1;
                 applied += chunk.len() as u64;
-                refused += shard
-                    .apply_remote_batch_counted(chunk)
-                    .await
-                    .refused_for_skew;
+                let taken = shard.apply_remote_batch_counted(chunk).await;
+                refused += taken.refused_for_skew + taken.unreadable;
             }
             Some(Ok(BucketStreamItem::BucketDone { bucket, veto })) => {
                 if !vouches_for_bucket(std::mem::take(&mut refused)) {
@@ -616,7 +615,7 @@ where
                     tracing::debug!(
                         %donor,
                         bucket,
-                        "records of the bucket were refused for clock skew; its ack is withheld"
+                        "records of the bucket were not taken; its ack is withheld"
                     );
                 }
                 on_bucket_done(bucket);

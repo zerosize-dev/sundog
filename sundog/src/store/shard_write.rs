@@ -83,6 +83,37 @@ fn put_incoming<V>(value: V, expires_at_ms: Option<u64>, encoded: Bytes) -> Inco
     }
 }
 
+/// Records read off any lock for the writes that follow, empty unless the
+/// spill tier keeps no key for a spilled entry.
+#[derive(Default)]
+pub(super) struct ReadAhead {
+    /// The records, by the place each was read from.
+    #[cfg(feature = "spill")]
+    reads: engine::ColdReads,
+}
+
+/// The keys a bulk write has landed and not handed to the fan-out. Dropping it
+/// hands them over, so a call dropped at an await fans out what it has applied.
+struct Landed<'a, K> {
+    fan_out: &'a FanOutQueue<FanOutItem<K>>,
+    keys: Vec<(K, Hlc)>,
+}
+
+impl<K> Drop for Landed<'_, K> {
+    fn drop(&mut self) {
+        if self.keys.is_empty() {
+            return;
+        }
+        // A refusal means the cache is closing: these writes landed here, as
+        // detached local writes, and fan out nowhere.
+        let _ = self.fan_out.extend(
+            self.keys
+                .drain(..)
+                .map(|(key, ver)| FanOutItem::Applied(key, ver)),
+        );
+    }
+}
+
 #[allow(
     clippy::unused_async,
     clippy::unused_async_trait_impl,
@@ -137,7 +168,8 @@ where
     /// frame limit, is counted, and logged when it came from a peer; a local
     /// caller gets the error from [`Shard::apply`] or [`Shard::apply_grouped`].
     /// An `Undecodable` outcome, merged bytes that are not the value type, is
-    /// counted.
+    /// counted. An `Unreadable` outcome, a write the stored record could not
+    /// be read to order, is logged.
     ///
     /// `notify_fan_out: false` is how [`Shard::insert_many`] and
     /// [`Shard::remove_many`] opt out of the per-write queue push in favor
@@ -151,6 +183,8 @@ where
         match outcome {
             ApplyOutcome::Rejected => {}
             ApplyOutcome::Undecodable => self.count_merge_undecodable(),
+            #[cfg(feature = "spill")]
+            ApplyOutcome::Unreadable => self.log_unreadable_refusal(&origin),
             ApplyOutcome::TooLarge { key_bytes, size } => {
                 self.count_merge_refused();
                 if matches!(origin, Origin::Remote(_)) {
@@ -220,12 +254,29 @@ where
         incoming: Incoming<V>,
         origin: Origin,
     ) -> Result<(), CacheError> {
+        let arrival = engine::Arrival::Local;
+        self.apply_arriving(key, key_bytes, ver, incoming, origin, arrival)
+            .map(drop)
+    }
+
+    /// [`Shard::apply`] for a write that arrives as `arrival` says. Returns
+    /// whether the write is refused because the stored record cannot be read
+    /// to order it.
+    fn apply_arriving(
+        &self,
+        key: K,
+        key_bytes: Bytes,
+        ver: Hlc,
+        incoming: Incoming<V>,
+        origin: Origin,
+        arrival: engine::Arrival,
+    ) -> Result<bool, CacheError> {
         let hash = engine::hash_key_bytes(key_bytes.as_ref());
         let bucket = engine::stripe_index_from_hash(hash);
         let outcome = self
             .engine
             .apply_many(
-                engine::Arrival::Local,
+                arrival,
                 bucket,
                 vec![(hash, key, key_bytes, ver, incoming)],
                 self.resolver.as_ref(),
@@ -236,8 +287,9 @@ where
             .pop()
             .expect("invariant: apply_many returns exactly one outcome per entry given");
         let refused = outcome.too_large();
+        let unreadable = outcome.is_unreadable();
         self.handle_apply_outcome(outcome, origin, true);
-        refused.map_or(Ok(()), |size| Err(self.merge_too_large(size)))
+        refused.map_or(Ok(unreadable), |size| Err(self.merge_too_large(size)))
     }
 
     /// The frame a write of `value_len` encoded bytes under a key of
@@ -396,7 +448,8 @@ where
     /// by [`Shard::with_max_resident_bytes`].
     pub async fn insert(&self, key: K, value: V) -> Result<(), CacheError> {
         self.wait_for_fan_out_room().await;
-        self.insert_sync(key, value)
+        let mut ahead = self.read_ahead_of(&key).await;
+        self.with_read_ahead(&mut ahead, || self.insert_sync(key, value))
     }
 
     /// [`Shard::insert`] without an async runtime: same fan-out and events.
@@ -416,7 +469,8 @@ where
     /// As [`Shard::insert`].
     pub async fn insert_with_ttl(&self, key: K, value: V, ttl: Duration) -> Result<(), CacheError> {
         self.wait_for_fan_out_room().await;
-        self.insert_expiring(key, value, Some(ttl))
+        let mut ahead = self.read_ahead_of(&key).await;
+        self.with_read_ahead(&mut ahead, || self.insert_expiring(key, value, Some(ttl)))
     }
 
     fn insert_expiring(&self, key: K, value: V, ttl: Option<Duration>) -> Result<(), CacheError> {
@@ -439,6 +493,100 @@ where
             encoded,
         };
         self.apply_or_forward(key, key_bytes, ver, incoming)
+    }
+
+    /// Whether the spill tier keeps no key for a spilled entry, so a write
+    /// may have to read a record to order itself.
+    #[cfg_attr(
+        not(feature = "spill"),
+        allow(
+            clippy::unused_self,
+            reason = "the layout only exists under feature = \"spill\""
+        )
+    )]
+    pub(super) fn is_cold_layout(&self) -> bool {
+        #[cfg(feature = "spill")]
+        {
+            self.engine.is_cold_layout()
+        }
+        #[cfg(not(feature = "spill"))]
+        {
+            false
+        }
+    }
+
+    /// Reads, on a blocking thread, the records a write of `keys` needs from
+    /// behind cold rows, so the write itself reads nothing on an async worker.
+    /// [`Shard::with_read_ahead`] lends them to it. Resolves at once, with
+    /// nothing read, when no key needs the disk.
+    #[cfg_attr(
+        not(feature = "spill"),
+        allow(
+            clippy::unused_async,
+            clippy::unused_async_trait_impl,
+            clippy::unused_self,
+            reason = "the tier only exists under feature = \"spill\""
+        )
+    )]
+    pub(super) async fn read_ahead<'k>(
+        &self,
+        keys: impl IntoIterator<Item = &'k Bytes>,
+    ) -> ReadAhead {
+        #[cfg(feature = "spill")]
+        if self.engine.is_cold_layout() {
+            let wanted: Vec<(u64, Bytes)> = keys
+                .into_iter()
+                .map(|key| (engine::hash_key_bytes(key), key))
+                .filter(|&(hash, key)| self.engine.needs_cold_read(key, hash))
+                .map(|(hash, key)| (hash, key.clone()))
+                .collect();
+            if !wanted.is_empty() {
+                let engine = Arc::clone(&self.engine);
+                let decode = self.resolver.needs_value_bytes();
+                let reads =
+                    tokio::task::spawn_blocking(move || engine.read_ahead(&wanted, decode)).await;
+                // A read that did not run is made again under the write.
+                return ReadAhead {
+                    reads: reads.unwrap_or_default(),
+                };
+            }
+        }
+        #[cfg(not(feature = "spill"))]
+        let _ = keys;
+        ReadAhead::default()
+    }
+
+    /// [`Shard::read_ahead`] for one decoded key, which is encoded only where
+    /// the layout can need the read.
+    pub(super) async fn read_ahead_of(&self, key: &K) -> ReadAhead {
+        let key_bytes = if self.is_cold_layout() {
+            encode_key(key).ok()
+        } else {
+            None
+        };
+        self.read_ahead(&key_bytes).await
+    }
+
+    /// Runs `write` with the records of `ahead` standing in for its disk
+    /// reads.
+    #[cfg_attr(
+        not(feature = "spill"),
+        allow(
+            clippy::unused_self,
+            clippy::needless_pass_by_ref_mut,
+            reason = "the records only exist under feature = \"spill\""
+        )
+    )]
+    pub(super) fn with_read_ahead<T>(&self, ahead: &mut ReadAhead, write: impl FnOnce() -> T) -> T {
+        #[cfg(feature = "spill")]
+        {
+            self.engine.with_reads_ahead(&mut ahead.reads, write)
+        }
+        #[cfg(not(feature = "spill"))]
+        {
+            let _ = ahead;
+            write()
+        }
     }
 
     /// Waits for the fan-out backlog to fall under capacity via
@@ -464,6 +612,22 @@ where
         ver: Hlc,
         incoming: Incoming<V>,
     ) -> Result<(), CacheError> {
+        let arrival = engine::Arrival::Local;
+        self.apply_or_forward_arriving(key, key_bytes, ver, incoming, arrival)
+            .map(drop)
+    }
+
+    /// [`Shard::apply_or_forward`] for a write that, applied here, arrives as
+    /// `arrival` says. Returns what [`Shard::apply_arriving`] does, `false`
+    /// for a forwarded write.
+    pub(super) fn apply_or_forward_arriving(
+        &self,
+        key: K,
+        key_bytes: Bytes,
+        ver: Hlc,
+        incoming: Incoming<V>,
+        arrival: engine::Arrival,
+    ) -> Result<bool, CacheError> {
         if !self.owns_key(key_bytes.as_ref()) {
             let rec = self.forward_write(key, key_bytes, incoming, ver);
             if !self.fan_out.push(FanOutItem::Forward(rec)) {
@@ -471,9 +635,9 @@ where
             }
             metrics::counter!("sundog_forwarded_writes_total", "cache" => self.name.to_string())
                 .increment(1);
-            return Ok(());
+            return Ok(false);
         }
-        self.apply(key, key_bytes, ver, incoming, Origin::Local)
+        self.apply_arriving(key, key_bytes, ver, incoming, Origin::Local, arrival)
     }
 
     /// [`Shard::insert`] for many entries, grouped by key stripe and applied
@@ -774,7 +938,10 @@ where
             by_stripe[stripe].push(batch_entry);
         }
         let now = self.now_ms();
-        let mut applied_keys: Vec<(K, Hlc)> = Vec::new();
+        let mut landed = Landed {
+            fan_out: &self.fan_out,
+            keys: Vec::new(),
+        };
         let mut written = engine::Written::default();
         let mut first_refused: Vec<(usize, usize, usize)> = Vec::new();
         // The reservation lives in this block only, so its unspent budget
@@ -788,20 +955,27 @@ where
                 if group.is_empty() {
                     continue;
                 }
-                let (outcomes, bucket_deficit) = self.engine.apply_many_with_reservation(
-                    engine::Arrival::Local,
-                    bucket,
-                    group,
-                    self.resolver.as_ref(),
-                    self.tombstone_ttl_ms,
-                    self.tombstone_max_ttl_ms,
-                    now,
-                    reservation.as_mut(),
-                    &mut written,
-                );
+                // One stripe at a time, so the records of a single group are
+                // all the call holds at once.
+                let mut ahead = self.read_ahead(group.iter().map(|entry| &entry.2)).await;
+                let (outcomes, bucket_deficit) = self.with_read_ahead(&mut ahead, || {
+                    self.engine.apply_many_with_reservation(
+                        engine::Arrival::Local,
+                        bucket,
+                        group,
+                        self.resolver.as_ref(),
+                        self.tombstone_ttl_ms,
+                        self.tombstone_max_ttl_ms,
+                        now,
+                        reservation.as_mut(),
+                        &mut written,
+                    )
+                });
                 deficit += bucket_deficit;
                 for (index, outcome) in outcomes.into_iter().enumerate() {
-                    applied_keys.extend(outcome.key().cloned().zip(outcome.version()));
+                    landed
+                        .keys
+                        .extend(outcome.key().cloned().zip(outcome.version()));
                     if let Some(size) = outcome.too_large()
                         && first_refused
                             .last()
@@ -811,11 +985,11 @@ where
                     }
                     self.handle_apply_outcome(outcome, Origin::Local, false);
                 }
-                self.hand_off_bulk(&mut applied_keys, false);
+                self.hand_off_bulk(&mut landed.keys, false);
             }
             deficit
         };
-        self.hand_off_bulk(&mut applied_keys, true);
+        drop(landed);
         self.retry_reservation_deficit(0, deficit, wait_left, &mut written)
             .await;
         first_refusal_in_call_order(&stripe_of, &first_refused)
@@ -836,7 +1010,8 @@ where
     /// Returns a [`CacheError`] if the key cannot be encoded for the wire.
     pub async fn remove(&self, key: &K) -> Result<(), CacheError> {
         self.wait_for_fan_out_room().await;
-        self.remove_sync(key)
+        let mut ahead = self.read_ahead_of(key).await;
+        self.with_read_ahead(&mut ahead, || self.remove_sync(key))
     }
 
     /// [`Shard::remove`] without an async runtime: same fan-out and events.
@@ -969,8 +1144,12 @@ where
         let Ok(key_bytes) = postcard::to_stdvec(key) else {
             return;
         };
+        let key_bytes = Bytes::from(key_bytes);
         let hash = engine::hash_key_bytes(&key_bytes);
-        self.engine.invalidate_local(&key_bytes, hash);
+        let mut ahead = self.read_ahead([&key_bytes]).await;
+        self.with_read_ahead(&mut ahead, || {
+            self.engine.invalidate_local(&key_bytes, hash);
+        });
     }
 
     /// Subscribes to this shard's change events.

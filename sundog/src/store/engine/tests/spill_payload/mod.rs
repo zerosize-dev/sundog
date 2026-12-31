@@ -389,7 +389,7 @@ fn spilled_loc_snapshots_the_pointer_and_touches_last_access() {
     let hash = hash_key_bytes(kb.as_ref());
     let ver = hlc(1, 1);
     let l = loc(2, 8, 4, 1);
-    engine.debug_insert_spilled(&kb, ver, None, l, 0);
+    engine.debug_insert_spilled_classic(&kb, ver, None, l, 0);
 
     assert_eq!(
         engine.spilled_loc(kb.as_ref(), hash, 100),
@@ -490,7 +490,7 @@ fn promote_locked_adds_the_restored_value_heap_bytes_to_resident_bytes() {
     let kb = key_bytes(key);
     let hash = hash_key_bytes(kb.as_ref());
     let ver = hlc(5, 1);
-    engine.debug_insert_spilled(&kb, ver, None, loc(0, 0, 10, 0), 0);
+    engine.debug_insert_spilled_classic(&kb, ver, None, loc(0, 0, 10, 0), 0);
     assert_eq!(
         engine.resident_bytes(),
         Some(ENTRY_OVERHEAD_BYTES),
@@ -773,7 +773,7 @@ fn region_reclaim_removes_only_the_entry_at_the_listed_offset() {
     let kb = key_bytes(key);
     let hash = hash_key_bytes(kb.as_ref());
     let bucket = stripe_index_from_hash(hash);
-    engine.debug_insert_spilled(&kb, hlc(1, 1), None, loc(3, 40, 10, 0), 0);
+    engine.debug_insert_spilled_classic(&kb, hlc(1, 1), None, loc(3, 40, 10, 0), 0);
 
     let elsewhere = SpillSink::reclaim(&engine, 3, 0, &[ReclaimRef::new(bucket, hash, 0)]);
     assert_eq!(
@@ -1330,6 +1330,16 @@ fn tombstone_over_a_spilled_key_removes_it_and_corrects_weight_and_live_count() 
     {
         let mut stripe = engine.stripe_lock(bucket).write();
         let resolver = LwwResolver;
+        // As the write path does, so a cold row is a slab entry for the apply.
+        let thawed = thaw_for_apply(
+            &engine,
+            &mut stripe,
+            hash,
+            &kb,
+            &resolver,
+            Arrival::Local,
+            &mut std::collections::HashMap::new(),
+        );
         let apply_ctx = test_ctx(&engine, bucket, hash, &resolver, 60_000, 600_000, 0);
         let (outcome, displaced_spilled) = apply_locked(
             &mut stripe,
@@ -1348,6 +1358,9 @@ fn tombstone_over_a_spilled_key_removes_it_and_corrects_weight_and_live_count() 
             "apply_locked reports that the tombstoned entry was spilled"
         );
         engine.note_spill_departure(displaced_spilled);
+        if let Some(thawed) = thawed {
+            engine.settle(&mut stripe, hash, &kb, thawed);
+        }
     }
     assert_eq!(engine.get(&key, 0), None);
     let (live_count, weight) = engine.debug_totals();

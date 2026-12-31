@@ -210,7 +210,21 @@ where
         engine.tti_ms,
         now_ms,
     );
+    #[cfg(feature = "spill")]
+    let mut prefetched_spilled = prefetched_spilled;
     let mut stripe = engine.stripes[bucket].write();
+    #[cfg(feature = "spill")]
+    let settled_key = key_bytes.clone();
+    #[cfg(feature = "spill")]
+    let thawed = thaw_for_apply(
+        engine,
+        &mut stripe,
+        hash,
+        &key_bytes,
+        &resolver,
+        arrival,
+        &mut prefetched_spilled,
+    );
     let ctx = ApplyCtx {
         digest_bucket: &engine.digest[digest_slot(bucket, part_index_from_hash(hash))],
         total_weight: &engine.total_weight,
@@ -233,7 +247,7 @@ where
         ignored: &UNCOUNTED,
         held_only: false,
     };
-    apply_locked(
+    let (outcome, _) = apply_locked(
         &mut stripe,
         &ctx,
         EntryKey {
@@ -243,8 +257,44 @@ where
         },
         ver,
         Incoming::Tombstone { expired_at_ms },
-    )
-    .0
+    );
+    #[cfg(feature = "spill")]
+    if let Some(thawed) = thawed {
+        engine.settle(&mut stripe, hash, &settled_key, thawed);
+    }
+    outcome
+}
+
+/// Makes a cold row of `key_bytes` a slab entry for the apply that follows,
+/// as the write path does, adding the value the thaw read to `prefetched`.
+/// The caller settles it after the apply.
+#[cfg(feature = "spill")]
+fn thaw_for_apply<K, V>(
+    engine: &Engine<K, V>,
+    stripe: &mut Stripe<K, V>,
+    hash: u64,
+    key_bytes: &Bytes,
+    resolver: &dyn ConflictResolver,
+    arrival: Arrival,
+    prefetched: &mut std::collections::HashMap<crate::store::spill::SpillLoc, Bytes>,
+) -> Option<super::cold_read::Thawed>
+where
+    K: Hash + Eq + Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+    V: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+{
+    match engine.thaw_for_apply(
+        stripe,
+        stripe_index_from_hash(hash),
+        hash,
+        key_bytes,
+        &std::collections::HashMap::new(),
+        resolver,
+        super::cold_read::on_failed_read(arrival, engine.cold_drops_on_peer_failure()),
+        prefetched,
+    ) {
+        super::cold_read::Thaw::Thawed(thawed, _) => Some(thawed),
+        super::cold_read::Thaw::NotCold | super::cold_read::Thaw::Refused => None,
+    }
 }
 
 /// [`put`]'s counterpart for a test that needs a resolver other than
@@ -281,6 +331,21 @@ where
         engine.tti_ms,
         now_ms,
     );
+    #[cfg(feature = "spill")]
+    let mut prefetched_spilled = prefetched_spilled;
+    let mut stripe = engine.stripes[bucket].write();
+    #[cfg(feature = "spill")]
+    let settled_key = key_bytes.clone();
+    #[cfg(feature = "spill")]
+    let thawed = thaw_for_apply(
+        engine,
+        &mut stripe,
+        hash,
+        &key_bytes,
+        resolver,
+        Arrival::Local,
+        &mut prefetched_spilled,
+    );
     let ctx = ApplyCtx {
         digest_bucket: &engine.digest[digest_slot(bucket, part_index_from_hash(hash))],
         total_weight: &engine.total_weight,
@@ -303,25 +368,27 @@ where
         ignored: &UNCOUNTED,
         held_only: false,
     };
-    let (outcome, displaced_spilled) = {
-        let mut stripe = engine.stripes[bucket].write();
-        apply_locked(
-            &mut stripe,
-            &ctx,
-            EntryKey {
-                hash,
-                key,
-                key_bytes,
-            },
-            ver,
-            Incoming::Put {
-                value,
-                expires_at_ms,
-                encoded,
-            },
-        )
-    };
+    let (outcome, displaced_spilled) = apply_locked(
+        &mut stripe,
+        &ctx,
+        EntryKey {
+            hash,
+            key,
+            key_bytes,
+        },
+        ver,
+        Incoming::Put {
+            value,
+            expires_at_ms,
+            encoded,
+        },
+    );
     engine.note_spill_departure(displaced_spilled);
+    #[cfg(feature = "spill")]
+    if let Some(thawed) = thawed {
+        engine.settle(&mut stripe, hash, &settled_key, thawed);
+    }
+    drop(stripe);
     outcome
 }
 

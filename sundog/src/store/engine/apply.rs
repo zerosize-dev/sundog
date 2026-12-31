@@ -24,6 +24,8 @@ use crate::store::{ConflictResolver, Incoming, Tombstone, Weigher, entry_fingerp
 
 #[cfg(feature = "spill")]
 use super::EntryState;
+#[cfg(feature = "spill")]
+use super::cold_read::{ColdReads, OnFailedRead, Thaw, on_failed_read};
 use super::expiry::{
     absent_at, decode_expiry, deferred_retention_ms, drops_lapsed_tombstone, encode_expiry,
     tombstone_anchor_ms, tombstone_deadlines,
@@ -151,6 +153,11 @@ pub(crate) enum Arrival {
     /// rebalance, a forward, or a released skew hold. A tombstone that
     /// arrives already past its retention is ignored.
     Peer,
+    /// This node's re-arm of a copy an owner answered with
+    /// ([`Shard::forward_rearm`](crate::store::Shard)): applied as
+    /// [`Arrival::Local`] is, except that it supersedes nothing it cannot
+    /// read.
+    Rearm,
 }
 
 impl Arrival {
@@ -836,6 +843,41 @@ where
         )
     }
 
+    /// Reads off any lock what a batch of `entries`, all of stripe `bucket`,
+    /// needs from disk: the stored values a resolver reads of spilled keys,
+    /// and the records behind the cold rows the batch thaws. A tombstone
+    /// `rule` ignores as lapsed never meets its key's stored side, so nothing
+    /// of that key is read for it.
+    #[cfg(feature = "spill")]
+    fn prefetch_batch(
+        &self,
+        bucket: usize,
+        entries: &[BatchEntry<K, V>],
+        rule: ArrivalRule,
+        resolver: &dyn ConflictResolver,
+    ) -> (HashMap<SpillLoc, Bytes>, ColdReads) {
+        let met = || {
+            entries
+                .iter()
+                .filter(|(_, _, _, ver, incoming)| !rule.ignores(rule.deadlines(incoming, *ver)))
+                .map(|(hash, _, key_bytes, ..)| (*hash, key_bytes))
+        };
+        let prefetched = prefetch_spilled_conflict_bytes(
+            &self.stripes[bucket],
+            met(),
+            resolver,
+            self.spill().map(Arc::as_ref),
+            self.tti_ms,
+            rule.now_ms,
+        );
+        let cold_reads = self.prefetch_cold(
+            bucket,
+            met().map(|(hash, key_bytes)| (hash, key_bytes.as_ref())),
+            resolver.needs_value_bytes(),
+        );
+        (prefetched, cold_reads)
+    }
+
     /// [`Engine::apply_many_with_reservation`] with the batch's
     /// [`ApplyScope`] given. [`ApplyScope::Any`] is that method;
     /// [`ApplyScope::HeldOnly`] applies each entry only as a fold into a key
@@ -851,6 +893,10 @@ where
     #[allow(
         clippy::too_many_arguments,
         reason = "the same call shape as `apply_many_with_reservation`, plus the scope"
+    )]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one stripe lock hold over a batch, its steps in the order they happen"
     )]
     pub(crate) fn apply_many_in(
         &self,
@@ -881,19 +927,8 @@ where
         let prefold =
             resolver.merges() && !held_only && self.prefold_enabled.load(Ordering::Relaxed);
         #[cfg(feature = "spill")]
-        let prefetched_spilled = prefetch_spilled_conflict_bytes(
-            &self.stripes[bucket],
-            // A tombstone ignored as lapsed never meets its key's stored
-            // side, so nothing of that key is read for it.
-            entries
-                .iter()
-                .filter(|(_, _, _, ver, incoming)| !rule.ignores(rule.deadlines(incoming, *ver)))
-                .map(|(hash, _, key_bytes, ..)| (*hash, key_bytes)),
-            resolver,
-            self.spill().map(Arc::as_ref),
-            self.tti_ms,
-            now_ms,
-        );
+        let (mut prefetched_spilled, cold_reads) =
+            self.prefetch_batch(bucket, &entries, rule, resolver);
         let entries: Vec<Slot<K, V>> = if prefold {
             self.prefold_slots(
                 bucket,
@@ -920,6 +955,31 @@ where
                 let Some((hash, key, key_bytes, ver, incoming)) = slot.into_entry(&mut outcomes)
                 else {
                     continue;
+                };
+                // A cold row comes back as a slab entry for the apply, which
+                // the settle below resolves. A write the arrival rule ignores
+                // meets no stored side.
+                #[cfg(feature = "spill")]
+                let thawed = if rule.ignores(rule.deadlines(&incoming, ver)) {
+                    None
+                } else {
+                    match self.thaw_for_apply(
+                        &mut stripe,
+                        bucket,
+                        hash,
+                        key_bytes.as_ref(),
+                        &cold_reads,
+                        resolver,
+                        on_failed_read(arrival, self.cold_drops_on_peer_failure()),
+                        &mut prefetched_spilled,
+                    ) {
+                        Thaw::NotCold => None,
+                        Thaw::Refused => {
+                            outcomes.push(ApplyOutcome::Unreadable);
+                            continue;
+                        }
+                        Thaw::Thawed(thawed, _) => Some((thawed, key_bytes.clone())),
+                    }
                 };
                 let ctx = ApplyCtx {
                     digest_bucket: &self.digest[digest_slot(bucket, part_index_from_hash(hash))],
@@ -955,6 +1015,10 @@ where
                     incoming,
                 );
                 self.note_spill_departure(displaced_spilled);
+                #[cfg(feature = "spill")]
+                if let Some((thawed, key_bytes)) = thawed {
+                    self.settle(&mut stripe, hash, &key_bytes, thawed);
+                }
                 if matches!(outcome, ApplyOutcome::Put { .. }) {
                     wrote = true;
                     if self.max_capacity != u64::MAX {
@@ -989,7 +1053,8 @@ where
         let runs = group_prefold_runs(&entries);
         let stored_seeds = {
             let stripe = self.stripes[bucket].read();
-            peek_prefold_seeds(
+            #[cfg_attr(not(feature = "spill"), allow(unused_mut))]
+            let mut seeds = peek_prefold_seeds(
                 &stripe,
                 &entries,
                 &runs,
@@ -997,7 +1062,10 @@ where
                 now_ms,
                 #[cfg(feature = "spill")]
                 prefetched_spilled,
-            )
+            );
+            #[cfg(feature = "spill")]
+            self.leave_cold_runs_sequential(&stripe, &entries, &runs, &mut seeds);
+            seeds
         };
         prefold_batch(entries, runs, resolver, cap, &stored_seeds, now_ms)
     }
@@ -1007,6 +1075,10 @@ where
     /// `None`, changing nothing, once it has moved on to another version, a
     /// tombstone, or expiry. The check and the apply share one stripe write
     /// lock, so no write lands between them.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one stripe lock hold: thaw, the version check, the apply and the settle"
+    )]
     pub(crate) fn apply_if_current(
         &self,
         entry: BatchEntry<K, V>,
@@ -1028,12 +1100,40 @@ where
             self.tti_ms,
             now_ms,
         );
+        #[cfg(feature = "spill")]
+        let cold_reads = self.prefetch_cold(
+            bucket,
+            [(hash, key_bytes.as_ref())],
+            resolver.needs_value_bytes(),
+        );
+        #[cfg(feature = "spill")]
+        let mut prefetched_spilled = prefetched_spilled;
         let outcome = 'applied: {
             let mut stripe = self.stripes[bucket].write();
-            // A cold row at the version read comes back as a slab entry for
-            // the apply, and the settle below then resolves it.
+            // A cold row comes back as a slab entry for the check and the
+            // apply, and the settle below then resolves it. A re-arm stores
+            // nothing over a record it cannot read.
             #[cfg(feature = "spill")]
-            let thawed = self.thaw_verified(&mut stripe, hash, key_bytes.as_ref(), expected);
+            let row_at_expected = self
+                .cold_row_at(&stripe, key_bytes.as_ref(), hash, expected)
+                .is_some();
+            #[cfg(feature = "spill")]
+            let thawed = {
+                match self.thaw_for_apply(
+                    &mut stripe,
+                    bucket,
+                    hash,
+                    key_bytes.as_ref(),
+                    &cold_reads,
+                    resolver,
+                    OnFailedRead::Refuse,
+                    &mut prefetched_spilled,
+                ) {
+                    Thaw::NotCold => None,
+                    Thaw::Refused => break 'applied Some(ApplyOutcome::Unreadable),
+                    Thaw::Thawed(thawed, _) => Some((thawed, key_bytes.clone())),
+                }
+            };
             let current = stripe
                 .live
                 .find(hash, |l| record_key(&l.record) == key_bytes.as_ref())
@@ -1041,8 +1141,15 @@ where
                     live.ver() == expected
                         && !self.is_absent(live, key_bytes.as_ref(), &stripe.long_ttl, now_ms)
                 });
+            // A damaged record at the version read drops its row in the thaw,
+            // and the apply lands over it.
             #[cfg(feature = "spill")]
-            let thawed = thawed.map(|thawed| (thawed, key_bytes.clone()));
+            let current = current
+                || (row_at_expected
+                    && thawed.is_none()
+                    && self
+                        .cold_row_at(&stripe, key_bytes.as_ref(), hash, expected)
+                        .is_none());
             if !current {
                 #[cfg(feature = "spill")]
                 if let Some((thawed, key_bytes)) = thawed {

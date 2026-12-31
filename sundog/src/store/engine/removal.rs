@@ -11,11 +11,15 @@ use crate::hlc::Hlc;
 use crate::store::part::PartSet;
 use crate::store::{BUCKET_COUNT, PART_COUNT, PartId};
 
+#[cfg(feature = "spill")]
+use super::apply::Arrival;
+#[cfg(feature = "spill")]
+use super::cold_read::{OnFailedRead, Thaw, on_failed_read};
 use super::keys::{
     digest_slot, hash_key_bytes, hasher_for, part_index_from_hash, stripe_index_from_hash,
 };
 use super::record::record_key;
-use super::{Engine, Live, is_spilled, remove_live};
+use super::{Engine, Live, RemovedLive, Stripe, is_spilled, remove_live};
 
 impl<K, V> Engine<K, V>
 where
@@ -26,10 +30,70 @@ where
     /// at `key_bytes` iff `ver` is newer than whatever version is stored,
     /// writing no tombstone of its own, and marks a load in flight for the
     /// key so its fill stores nothing. Returns the departing version on an
-    /// actual removal, `None` otherwise.
+    /// actual removal, `None` otherwise. A cold row's version is read off
+    /// disk; where it cannot be, the row stays, or in a `Mode::Invalidation`
+    /// cache is dropped. A row dropped with no version to report returns
+    /// `ver`.
     pub(crate) fn invalidate(&self, key_bytes: &[u8], hash: u64, ver: Hlc) -> Option<Hlc> {
         let bucket = stripe_index_from_hash(hash);
+        #[cfg(feature = "spill")]
+        let cold_reads = self.prefetch_cold(bucket, [(hash, key_bytes)], false);
         let mut stripe = self.stripes[bucket].write();
+        #[cfg(feature = "spill")]
+        let mut dropped_unread = false;
+        #[cfg(feature = "spill")]
+        let thawed = {
+            let (thaw, dropped) = self.thaw(
+                &mut stripe,
+                bucket,
+                hash,
+                key_bytes,
+                &cold_reads,
+                false,
+                on_failed_read(Arrival::Peer, self.cold_drops_on_peer_failure()),
+            );
+            self.note_spill_departures(dropped);
+            match thaw {
+                Thaw::NotCold => {
+                    dropped_unread = dropped > 0;
+                    None
+                }
+                // The version behind the row is unknown, so a fill racing
+                // this is not stored.
+                Thaw::Refused => {
+                    mark_load_invalidated(&stripe, key_bytes);
+                    return None;
+                }
+                Thaw::Thawed(thawed, _) => Some(thawed),
+            }
+        };
+        let removed = self.invalidate_locked(&mut stripe, bucket, hash, key_bytes, ver);
+        #[cfg(feature = "spill")]
+        if let Some(thawed) = thawed {
+            self.settle(&mut stripe, hash, key_bytes, thawed);
+        }
+        drop(stripe);
+        let Some(removed) = removed else {
+            #[cfg(feature = "spill")]
+            return dropped_unread.then_some(ver);
+            #[cfg(not(feature = "spill"))]
+            return None;
+        };
+        self.account_removed_totals(&removed, false);
+        Some(removed.ver)
+    }
+
+    /// [`Engine::invalidate`] under the stripe write lock: the entry it
+    /// removed, whose digest share is folded out and whose totals are the
+    /// caller's.
+    fn invalidate_locked(
+        &self,
+        stripe: &mut Stripe<K, V>,
+        bucket: usize,
+        hash: u64,
+        key_bytes: &[u8],
+        ver: Hlc,
+    ) -> Option<RemovedLive> {
         let prior_tombstone = stripe.tombstones.get(key_bytes).copied();
         let stored_ver = match prior_tombstone {
             Some(t) => Some(t.ver),
@@ -41,36 +105,56 @@ where
         if stored_ver.is_some_and(|sv| ver <= sv) {
             return None;
         }
-        if let Some(inflight) = stripe.inflight.get(key_bytes) {
-            inflight.invalidated.store(true, Ordering::Relaxed);
-        }
+        mark_load_invalidated(stripe, key_bytes);
         let had_live = prior_tombstone.is_none() && stored_ver.is_some();
         if !had_live {
             return None;
         }
-        let removed = remove_live(&mut stripe, hash, key_bytes)?;
+        let removed = remove_live(stripe, hash, key_bytes)?;
         let part = part_index_from_hash(hash);
         self.fold_removed_digest(bucket, part, key_bytes, &removed);
-        drop(stripe);
-        let ver_out = removed.ver;
-        self.account_removed_totals(&removed, false);
-        Some(ver_out)
+        Some(removed)
     }
 
     /// Drops the local live entry at `key_bytes` unconditionally, no version
     /// check, no tombstone, for [`super::super::Shard::invalidate_local`]'s
     /// cache-busting escape hatch, and marks a load in flight for the key so
-    /// its fill stores nothing.
+    /// its fill stores nothing. A cold row whose record cannot be read is
+    /// dropped too.
     pub(crate) fn invalidate_local(&self, key_bytes: &[u8], hash: u64) {
         let bucket = stripe_index_from_hash(hash);
+        #[cfg(feature = "spill")]
+        let cold_reads = self.prefetch_cold(bucket, [(hash, key_bytes)], false);
         let mut stripe = self.stripes[bucket].write();
-        if let Some(inflight) = stripe.inflight.get(key_bytes) {
-            inflight.invalidated.store(true, Ordering::Relaxed);
-        }
-        if let Some(removed) = remove_live(&mut stripe, hash, key_bytes) {
+        mark_load_invalidated(&stripe, key_bytes);
+        #[cfg(feature = "spill")]
+        let thawed = {
+            let (thaw, dropped) = self.thaw(
+                &mut stripe,
+                bucket,
+                hash,
+                key_bytes,
+                &cold_reads,
+                false,
+                OnFailedRead::DropRow,
+            );
+            self.note_spill_departures(dropped);
+            match thaw {
+                Thaw::Thawed(thawed, _) => Some(thawed),
+                Thaw::NotCold | Thaw::Refused => None,
+            }
+        };
+        let removed = remove_live(&mut stripe, hash, key_bytes);
+        if let Some(removed) = &removed {
             let part = part_index_from_hash(hash);
-            self.fold_removed_digest(bucket, part, key_bytes, &removed);
-            drop(stripe);
+            self.fold_removed_digest(bucket, part, key_bytes, removed);
+        }
+        #[cfg(feature = "spill")]
+        if let Some(thawed) = thawed {
+            self.settle(&mut stripe, hash, key_bytes, thawed);
+        }
+        drop(stripe);
+        if let Some(removed) = removed {
             self.account_removed_totals(&removed, false);
         }
     }
@@ -244,5 +328,13 @@ where
             }
         }
         held.iter().collect()
+    }
+}
+
+/// Marks a load in flight for `key_bytes` invalidated, so its fill stores
+/// nothing.
+fn mark_load_invalidated<K, V>(stripe: &Stripe<K, V>, key_bytes: &[u8]) {
+    if let Some(inflight) = stripe.inflight.get(key_bytes) {
+        inflight.invalidated.store(true, Ordering::Relaxed);
     }
 }

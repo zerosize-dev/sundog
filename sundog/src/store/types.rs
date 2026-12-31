@@ -215,16 +215,21 @@ pub struct BatchApplied {
     /// and not a tombstone already past its retention. A record an older
     /// version of which the shard already holds is still taken in.
     pub accepted: usize,
+    /// Records stored nowhere because the stored record of their key cannot
+    /// be read, so they could not be ordered against it. Not among
+    /// `accepted`.
+    pub unreadable: usize,
 }
 
 impl BatchApplied {
     /// A batch result of `refused_for_skew` refusals and `accepted` records
-    /// taken in.
+    /// taken in, with none unreadable.
     #[must_use]
     pub const fn new(refused_for_skew: usize, accepted: usize) -> Self {
         Self {
             refused_for_skew,
             accepted,
+            unreadable: 0,
         }
     }
 }

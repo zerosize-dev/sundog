@@ -16,6 +16,10 @@ use crate::store::spill::spilled_is_current;
 
 #[cfg(feature = "spill")]
 use super::EntryState;
+#[cfg(feature = "spill")]
+use super::Stripe;
+#[cfg(feature = "spill")]
+use super::cold_read::{ColdReads, OnFailedRead, Thaw};
 use super::expiry::encode_expiry;
 use super::keys::{digest_slot, hasher_for, part_index_from_hash, stripe_index_from_hash};
 use super::record::{build_resident_record, decode_value, record_key, record_value};
@@ -29,7 +33,8 @@ pub(crate) enum FillOutcome {
     /// sweep has not yet removed does not count.
     Installed { replaced_visible: bool },
     /// A write or removal at least as new as the fill landed while the
-    /// loader ran, and stays in place of the loaded value.
+    /// loader ran, or the stored record cannot be read to order the fill
+    /// against it: what is stored stays.
     Superseded,
     /// An invalidation landed while the loader ran, so the loaded value may
     /// predate the change it announces: nothing is stored, and joined
@@ -232,6 +237,33 @@ where
         self.complete_expecting(write, Some(expected), now_ms, inflight)
     }
 
+    /// [`Engine::thaw`] for a fill, under the write lock of its stripe.
+    #[cfg(feature = "spill")]
+    fn thaw_for_fill(
+        &self,
+        stripe: &mut Stripe<K, V>,
+        hash: u64,
+        key_bytes: &[u8],
+        reads: &ColdReads,
+    ) -> Thaw {
+        let bucket = stripe_index_from_hash(hash);
+        let (thaw, dropped) = self.thaw(
+            stripe,
+            bucket,
+            hash,
+            key_bytes,
+            reads,
+            false,
+            OnFailedRead::Refuse,
+        );
+        self.note_spill_departures(dropped);
+        thaw
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one stripe lock hold: thaw, the ordering check, the install and the settle"
+    )]
     fn complete_expecting(
         &self,
         write: FreshLoad<'_, K, V>,
@@ -250,6 +282,8 @@ where
         } = write;
         let bucket = stripe_index_from_hash(hash);
         let part = part_index_from_hash(hash);
+        #[cfg(feature = "spill")]
+        let cold_reads = self.prefetch_cold(bucket, [(hash, key_bytes.as_ref())], false);
         let outcome = {
             let mut stripe = self.stripes[bucket].write();
             stripe.inflight.remove(key_bytes.as_ref());
@@ -259,6 +293,21 @@ where
                 inflight.finish();
                 return FillOutcome::Invalidated;
             }
+            // A cold row comes back as a slab entry for the fill to order
+            // against. A record that cannot be read keeps its row, and the
+            // value goes to the callers without being stored.
+            #[cfg(feature = "spill")]
+            let thawed = {
+                match self.thaw_for_fill(&mut stripe, hash, key_bytes.as_ref(), &cold_reads) {
+                    Thaw::NotCold => None,
+                    Thaw::Refused => {
+                        drop(stripe);
+                        keep_stored(inflight, expected, value);
+                        return FillOutcome::Superseded;
+                    }
+                    Thaw::Thawed(thawed, _) => Some(thawed),
+                }
+            };
             let existing = stripe
                 .tombstones
                 .get(key_bytes.as_ref())
@@ -270,6 +319,10 @@ where
                         .map(Live::ver)
                 });
             if !fill_replaces(existing, ver, expected) {
+                #[cfg(feature = "spill")]
+                if let Some(thawed) = thawed {
+                    self.settle(&mut stripe, hash, key_bytes.as_ref(), thawed);
+                }
                 drop(stripe);
                 inflight.finish();
                 return FillOutcome::Superseded;
@@ -324,6 +377,10 @@ where
             }
             self.total_weight
                 .fetch_add(u64::from(weight), Ordering::Relaxed);
+            #[cfg(feature = "spill")]
+            if let Some(thawed) = thawed {
+                self.settle(&mut stripe, hash, key_bytes.as_ref(), thawed);
+            }
             FillOutcome::Installed { replaced_visible }
         };
         inflight.finish();
@@ -429,4 +486,15 @@ where
         self.finish_inflight(key_bytes, hash);
         inflight.finish();
     }
+}
+
+/// Ends a load whose fill cannot be ordered against the stored record, which
+/// stays. A fresh load's waiters answer with the value; a reload's, which
+/// `expected` marks, read again.
+#[cfg(feature = "spill")]
+fn keep_stored<V>(inflight: &Inflight<V>, expected: Option<Hlc>, value: V) {
+    if expected.is_none() {
+        let _ = inflight.value.set(value);
+    }
+    inflight.finish();
 }

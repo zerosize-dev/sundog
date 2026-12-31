@@ -5,7 +5,6 @@ use std::collections::hash_map::{Entry, OccupiedEntry};
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::hash::Hash;
-#[cfg(test)]
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::{MutexGuard, PoisonError, RwLockReadGuard};
@@ -19,6 +18,7 @@ use super::crdt::WriterId;
 use super::engine::{Fold, fold_sides};
 use super::shard_oversize::Refused;
 use super::shard_skew::gauge_value;
+use super::shard_write::ReadAhead;
 use super::{
     Incoming, Merged, PendingMerge, PendingMergeStripe, RecordView, Shard, Winner, duration_ms,
     encode_key, engine,
@@ -298,17 +298,20 @@ where
         let ver = self.stamp_local();
         if self.merge_applies_immediately() {
             self.wait_for_fan_out_room().await;
+            let mut ahead = self.read_ahead([&key_bytes]).await;
             let expires_at_ms = self.expiry_for(ver.wall_ms, ttl);
-            return self.apply_or_forward(
-                key,
-                key_bytes,
-                ver,
-                Incoming::Put {
-                    value,
-                    expires_at_ms,
-                    encoded,
-                },
-            );
+            return self.with_read_ahead(&mut ahead, || {
+                self.apply_or_forward(
+                    key,
+                    key_bytes,
+                    ver,
+                    Incoming::Put {
+                        value,
+                        expires_at_ms,
+                        encoded,
+                    },
+                )
+            });
         }
         let expires_at_ms = self.expiry_for(ver.wall_ms, ttl);
         let stripe = self.lock_pending_stripe(&key_bytes);
@@ -342,9 +345,12 @@ where
         self.check_ceiling()?;
         let key_bytes = encode_key(&key)?;
         let windowed = !self.merge_applies_immediately();
-        if !windowed {
+        let mut ahead = if windowed {
+            ReadAhead::default()
+        } else {
             self.wait_for_fan_out_room().await;
-        }
+            self.read_ahead([&key_bytes]).await
+        };
         let stripe = self.lock_pending_stripe(&key_bytes);
         let value = make(writer, self.draw_merge_seq());
         let encoded = Bytes::from(postcard::to_stdvec(&value).map_err(CodecError::from)?);
@@ -364,16 +370,18 @@ where
                 },
             );
         }
-        let applied = self.apply_or_forward(
-            key,
-            key_bytes,
-            ver,
-            Incoming::Put {
-                value,
-                expires_at_ms,
-                encoded,
-            },
-        );
+        let applied = self.with_read_ahead(&mut ahead, || {
+            self.apply_or_forward(
+                key,
+                key_bytes,
+                ver,
+                Incoming::Put {
+                    value,
+                    expires_at_ms,
+                    encoded,
+                },
+            )
+        });
         drop(stripe);
         applied
     }
@@ -866,6 +874,22 @@ where
         let pending: HashSet<K> = keys.iter().cloned().collect();
         keys.extend(self.keys().into_iter().filter(|key| !pending.contains(key)));
         keys
+    }
+
+    /// [`Shard::flush_due_pending_merges`] for an async caller: where a fold
+    /// may have to read a record to apply, the sweep runs on a blocking
+    /// thread.
+    pub(crate) async fn flush_due_pending_merges_off_thread(self: &Arc<Self>, now_ms: u64) {
+        if !self.is_cold_layout() {
+            self.flush_due_pending_merges(now_ms);
+            return;
+        }
+        let shard = Arc::clone(self);
+        if let Err(err) =
+            tokio::task::spawn_blocking(move || shard.flush_due_pending_merges(now_ms)).await
+        {
+            tracing::warn!(cache = %self.name, %err, "sundog: a merge sweep did not finish");
+        }
     }
 
     /// Flushes every key whose [`Shard::merge`] coalescing window has

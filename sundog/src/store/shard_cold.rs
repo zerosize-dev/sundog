@@ -9,6 +9,7 @@
 
 use std::hash::Hash;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use serde::Serialize;
@@ -19,7 +20,7 @@ use super::engine::{
 };
 use super::shard_spill::SpilledRead;
 use super::spill::{SpillTier, Unreadable};
-use super::{Shard, SpillRead, encode_key, engine};
+use super::{Origin, Shard, SpillRead, encode_key, engine};
 use crate::hlc::Hlc;
 
 /// One candidate row's read, its value decoded, counted.
@@ -89,6 +90,26 @@ where
     K: Hash + Eq + Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
     V: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
 {
+    /// Logs a write refused because the stored record of its key cannot be
+    /// read: the first one at `warn`, every later one at `debug`.
+    pub(super) fn log_unreadable_refusal(&self, origin: &Origin) {
+        if self.unreadable_warned.swap(true, Ordering::Relaxed) {
+            tracing::debug!(
+                cache = %self.name,
+                ?origin,
+                "sundog spill: a write is not stored: the stored record cannot be read"
+            );
+        } else {
+            tracing::warn!(
+                cache = %self.name,
+                ?origin,
+                "sundog spill: a write is not stored because the record of the stored value \
+                 cannot be read, so the two cannot be ordered. A sender that keeps the record \
+                 sends it again"
+            );
+        }
+    }
+
     /// [`Shard::contains_key`] in the fingerprint layout: what RAM settles is
     /// answered at once, and a key only a cold row can hold has its record
     /// read on a blocking thread. `None` in the classic layout and for a key

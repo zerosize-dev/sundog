@@ -161,25 +161,32 @@ where
         };
         let expires_at_ms = self.deadline_for(base_ver.wall_ms, lifetime);
         let ver = rearmed_version(base_ver, expires_at_ms);
-        let applied = self.engine.apply_if_current(
-            (
-                hash,
-                key.clone(),
-                key_bytes,
-                ver,
-                Incoming::Put {
-                    value,
-                    expires_at_ms,
-                    encoded,
-                },
-            ),
-            base_ver,
-            self.resolver.as_ref(),
-            self.tombstone_ttl_ms,
-            self.tombstone_max_ttl_ms,
-            self.now_ms(),
-        );
+        let mut ahead = self.read_ahead([&key_bytes]).await;
+        let applied = self.with_read_ahead(&mut ahead, || {
+            self.engine.apply_if_current(
+                (
+                    hash,
+                    key.clone(),
+                    key_bytes,
+                    ver,
+                    Incoming::Put {
+                        value,
+                        expires_at_ms,
+                        encoded,
+                    },
+                ),
+                base_ver,
+                self.resolver.as_ref(),
+                self.tombstone_ttl_ms,
+                self.tombstone_max_ttl_ms,
+                self.now_ms(),
+            )
+        });
         if let Some(outcome) = applied {
+            if outcome.is_unreadable() {
+                self.handle_apply_outcome(outcome, Origin::Local, true);
+                return Ok(rearm_without_base(&residency, true));
+            }
             self.observe_derived(ver);
             self.handle_apply_outcome(outcome, Origin::Local, true);
         }
@@ -257,7 +264,9 @@ where
     /// this shard holds no copy it can answer from: the same write
     /// [`Shard::rearm_local`] makes, applied here if this shard owns the
     /// key's part and forwarded to the owners otherwise. Returns `false`
-    /// for a tombstone or an expired record, which has nothing to re-arm.
+    /// for a tombstone or an expired record, which has nothing to re-arm,
+    /// and where this shard keeps an entry it cannot read to order the write
+    /// against, which stores and fans out nothing.
     ///
     /// # Errors
     ///
@@ -284,16 +293,20 @@ where
         let expires_at_ms = self.deadline_for(base.ver.wall_ms, lifetime);
         let ver = rearmed_version(base.ver, expires_at_ms);
         self.wait_for_fan_out_room().await;
-        self.apply_or_forward(
-            key,
-            key_bytes,
-            ver,
-            Incoming::Put {
-                value,
-                expires_at_ms,
-                encoded,
-            },
-        )?;
-        Ok(true)
+        let mut ahead = self.read_ahead([&key_bytes]).await;
+        let unreadable = self.with_read_ahead(&mut ahead, || {
+            self.apply_or_forward_arriving(
+                key,
+                key_bytes,
+                ver,
+                Incoming::Put {
+                    value,
+                    expires_at_ms,
+                    encoded,
+                },
+                engine::Arrival::Rearm,
+            )
+        })?;
+        Ok(!unreadable)
     }
 }

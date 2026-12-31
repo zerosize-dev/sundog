@@ -49,10 +49,17 @@ fn spilled_at_five_expiring(
         poll_until(POLL_TIMEOUT, || is_spilled(&engine, &kb)),
         "the flusher installs the spilled entry"
     );
-    let (_, loc) = engine
-        .spilled_loc(kb.as_ref(), hash, 0)
-        .spilled()
-        .expect("a spilled entry");
+    // Under the fingerprint index the pointer is a row's.
+    let loc = engine.debug_cold_rows(hash).first().map_or_else(
+        || {
+            engine
+                .spilled_loc(kb.as_ref(), hash, 0)
+                .spilled()
+                .expect("a spilled entry")
+                .1
+        },
+        |row| row.loc,
+    );
     (engine, tier, kb, loc)
 }
 
@@ -73,7 +80,7 @@ where
 /// Flips one byte of `needle`, a value's encoding, in the one region file
 /// under `dir` that holds it, leaving every length field intact, so the
 /// record still frames and only its checksum fails.
-fn damage(dir: &Path, needle: &[u8]) {
+pub(super) fn damage(dir: &Path, needle: &[u8]) {
     let mut flipped = 0;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(path) = stack.pop() {

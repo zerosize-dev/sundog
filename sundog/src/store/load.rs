@@ -897,20 +897,25 @@ where
                 mut store,
                 mut answer,
             }) => {
+                let mut ahead = self
+                    .read_ahead(chunk.iter().map(|item| &item.key_bytes))
+                    .await;
                 for item in chunk {
                     if let Some(fill) = store.remove(&item.key) {
                         self.misses.increment(1);
                         match self.plan_fill(&item.key_bytes, item.ver, fill) {
                             Ok(plan) => {
                                 let _ = item.slot.set(Ok(Some(plan.value().clone())));
-                                self.commit_fill(
-                                    &item.key,
-                                    &item.key_bytes,
-                                    item.hash,
-                                    item.ver,
-                                    &item.inflight,
-                                    plan,
-                                );
+                                self.with_read_ahead(&mut ahead, || {
+                                    self.commit_fill(
+                                        &item.key,
+                                        &item.key_bytes,
+                                        item.hash,
+                                        item.ver,
+                                        &item.inflight,
+                                        plan,
+                                    )
+                                });
                             }
                             Err(failure) => {
                                 let failure = Arc::new(failure);

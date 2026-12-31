@@ -16,14 +16,23 @@ use crate::verdict::CopyRead;
 
 /// A `Mode::Local` shard over a fresh tier with the fingerprint index on,
 /// holding at most `max_capacity` entries in RAM.
-fn cold_shard(label: &str, max_capacity: u64) -> (Arc<Shard<u32, String>>, PathBuf) {
+pub(super) fn cold_shard(label: &str, max_capacity: u64) -> (Arc<Shard<u32, String>>, PathBuf) {
+    cold_shard_in(label, Mode::Local, max_capacity)
+}
+
+/// [`cold_shard`] in `mode`.
+pub(super) fn cold_shard_in(
+    label: &str,
+    mode: Mode,
+    max_capacity: u64,
+) -> (Arc<Shard<u32, String>>, PathBuf) {
     let dir = temp_dir(label);
     let cfg = SpillConfig::new(&dir, 1 << 20)
         .region_bytes(4096)
         .fingerprint_index(true);
     let shard = Shard::<u32, String>::new(
         SmolStr::new(label),
-        Mode::Local,
+        mode,
         NodeId::from(1u64),
         max_capacity,
         None,
@@ -35,22 +44,22 @@ fn cold_shard(label: &str, max_capacity: u64) -> (Arc<Shard<u32, String>>, PathB
 }
 
 /// The value stored for `key`.
-fn value(key: u32) -> String {
+pub(super) fn value(key: u32) -> String {
     format!("value-{key}")
 }
 
 /// The hash of `key`'s encoded bytes.
-fn hash(key: u32) -> u64 {
+pub(super) fn hash(key: u32) -> u64 {
     hash_key_bytes(&key_bytes(&key))
 }
 
 /// The cold row of `key`, if it has one.
-fn row(shard: &Shard<u32, String>, key: u32) -> Option<ColdHit> {
+pub(super) fn row(shard: &Shard<u32, String>, key: u32) -> Option<ColdHit> {
     shard.engine.debug_cold_rows(hash(key)).into_iter().next()
 }
 
 /// Waits for every hand-off to the flusher to resolve.
-async fn settled(shard: &Shard<u32, String>) {
+pub(super) async fn settled(shard: &Shard<u32, String>) {
     assert!(
         poll_until(POLL_TIMEOUT, || shard.engine.debug_pending_spill_weight()
             == 0)
@@ -61,7 +70,10 @@ async fn settled(shard: &Shard<u32, String>) {
 
 /// Writes `keys` to a shard that holds nothing in RAM, and waits for each to
 /// get its cold row.
-async fn spill_all(shard: &Shard<u32, String>, keys: impl IntoIterator<Item = u32> + Clone) {
+pub(super) async fn spill_all(
+    shard: &Shard<u32, String>,
+    keys: impl IntoIterator<Item = u32> + Clone,
+) {
     for key in keys.clone() {
         shard.insert(key, value(key)).await.expect("insert");
     }
@@ -75,7 +87,7 @@ async fn spill_all(shard: &Shard<u32, String>, keys: impl IntoIterator<Item = u3
 }
 
 /// The digests, the live count and the spill gauge agree with what is stored.
-fn assert_counts(shard: &Shard<u32, String>, live: u64) {
+pub(super) fn assert_counts(shard: &Shard<u32, String>, live: u64) {
     assert_eq!(shard.engine.live_entry_count(), live);
     assert_eq!(shard.engine.recompute_live_entry_count(), live);
     let parts = shard.engine.recompute_digests();
@@ -88,12 +100,12 @@ fn assert_counts(shard: &Shard<u32, String>, live: u64) {
 }
 
 /// How many records the shard's tier has read.
-fn read_calls(shard: &Shard<u32, String>) -> u64 {
+pub(super) fn read_calls(shard: &Shard<u32, String>) -> u64 {
     shard.engine.spill().expect("a tier").read_calls()
 }
 
 /// The version of the record `hit` points at.
-fn ver_on_disk(shard: &Shard<u32, String>, hit: &ColdHit) -> Hlc {
+pub(super) fn ver_on_disk(shard: &Shard<u32, String>, hit: &ColdHit) -> Hlc {
     let tier = shard.engine.spill().expect("a tier");
     match tier.read_record(hit.loc).expect("the record reads") {
         crate::store::spill::SpillReadAt::Found(record) => record.ver,
@@ -146,7 +158,7 @@ async fn get_many_reads_cold_keys() {
 
 /// Refiles the rows of keys 1 and 2 under one hash, that of key 1, and
 /// returns the hash.
-async fn collide(shard: &Shard<u32, String>) -> u64 {
+pub(super) async fn collide(shard: &Shard<u32, String>) -> u64 {
     spill_all(shard, [1, 2]).await;
     let rows = [1, 2].map(|key| row(shard, key).expect("a row"));
     let versions = rows.map(|hit| ver_on_disk(shard, &hit));

@@ -119,7 +119,7 @@ pub(crate) use self::checkpoint::CheckpointFinalizeCounts;
 pub(crate) use self::cold::{ColdHit, ColdPolicy};
 #[cfg(feature = "spill")]
 pub(crate) use self::cold_read::{
-    Candidate, ColdRead, LockedRead, judge_candidate, read_cold_blocking,
+    Candidate, ColdRead, ColdReads, LockedRead, judge_candidate, read_cold_blocking,
 };
 #[cfg(doc)]
 use self::evict::VictimOutcome;
@@ -614,6 +614,10 @@ pub(crate) enum ApplyOutcome<K, V> {
     TooLarge { key_bytes: Bytes, size: usize },
     /// A merge built bytes that do not decode as `V`; nothing changes.
     Undecodable,
+    /// The record of the value stored for the key cannot be read for an I/O
+    /// error and this write cannot be ordered against it; nothing changes.
+    #[cfg(feature = "spill")]
+    Unreadable,
 }
 
 impl<K, V> ApplyOutcome<K, V> {
@@ -623,22 +627,47 @@ impl<K, V> ApplyOutcome<K, V> {
         match self {
             Self::TooLarge { size, .. } => Some(*size),
             Self::Rejected | Self::Undecodable | Self::Put { .. } | Self::Tombstoned { .. } => None,
+            #[cfg(feature = "spill")]
+            Self::Unreadable => None,
         }
     }
 
-    /// The key a write landed on; `None` for a rejected, refused or
-    /// undecodable write, which changed nothing and has nothing to fan out.
+    /// Whether the write met a stored record that cannot be read.
+    #[cfg_attr(
+        not(feature = "spill"),
+        allow(
+            clippy::unused_self,
+            reason = "no outcome is unreadable without a tier"
+        )
+    )]
+    pub(crate) const fn is_unreadable(&self) -> bool {
+        #[cfg(feature = "spill")]
+        {
+            matches!(self, Self::Unreadable)
+        }
+        #[cfg(not(feature = "spill"))]
+        {
+            false
+        }
+    }
+
+    /// The key a write landed on; `None` for a rejected, refused, undecodable
+    /// or unreadable write, which changed nothing and has nothing to fan out.
     pub(crate) fn key(&self) -> Option<&K> {
         match self {
+            #[cfg(feature = "spill")]
+            Self::Unreadable => None,
             Self::Rejected | Self::TooLarge { .. } | Self::Undecodable => None,
             Self::Put { key, .. } | Self::Tombstoned { key, .. } => Some(key),
         }
     }
 
-    /// The version the write landed at; `None` for a rejected, refused or
-    /// undecodable write.
+    /// The version the write landed at; `None` for a rejected, refused,
+    /// undecodable or unreadable write.
     pub(crate) fn version(&self) -> Option<Hlc> {
         match self {
+            #[cfg(feature = "spill")]
+            Self::Unreadable => None,
             Self::Rejected | Self::TooLarge { .. } | Self::Undecodable => None,
             Self::Put { version, .. } | Self::Tombstoned { version, .. } => Some(*version),
         }

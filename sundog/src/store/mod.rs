@@ -783,6 +783,10 @@ where
     /// on staleness. An invalidation, which never evicts, applies throughout.
     #[cfg(feature = "spill")]
     inbound_held: AtomicBool,
+    /// Whether a write refused because the stored record cannot be read has
+    /// been logged at `warn`: the first one is, the rest at `debug`.
+    #[cfg(feature = "spill")]
+    unreadable_warned: AtomicBool,
 }
 
 /// [`Shard::with_spill`]'s read-side counterpart to the tier itself: the

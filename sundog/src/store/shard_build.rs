@@ -229,6 +229,8 @@ where
             spill_read: OnceLock::new(),
             #[cfg(feature = "spill")]
             inbound_held: AtomicBool::new(false),
+            #[cfg(feature = "spill")]
+            unreadable_warned: AtomicBool::new(false),
         }
     }
 

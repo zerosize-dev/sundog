@@ -295,7 +295,58 @@ where
     /// unless this node's copy is newer, missing, or already asked about.
     /// The hinter judged the entry due, so the reload is not judged again on
     /// this node's clock.
-    pub(crate) fn take_refresh_hint(&self, key_bytes: &Bytes, ver: Hlc) {
+    /// A version only the record behind a cold row holds is read on a
+    /// blocking thread.
+    pub(super) async fn take_refresh_hint(&self, key_bytes: &Bytes, ver: Hlc) {
+        if self.refresh.is_none() {
+            return;
+        }
+        let hash = engine::hash_key_bytes(key_bytes.as_ref());
+        let held = self
+            .lifetime_off_thread(key_bytes, hash, self.now_ms())
+            .await;
+        self.queue_refresh_hint(key_bytes, hash, ver, held);
+    }
+
+    /// The version and expiry of the key's live entry
+    /// ([`Engine::lifetime_of`](engine::Engine::lifetime_of)), read on a
+    /// blocking thread where only the record behind a cold row can answer.
+    #[cfg_attr(
+        not(feature = "spill"),
+        allow(
+            clippy::unused_async,
+            clippy::unused_async_trait_impl,
+            reason = "the spill build reads the disk here"
+        )
+    )]
+    async fn lifetime_off_thread(
+        &self,
+        key_bytes: &Bytes,
+        hash: u64,
+        now_ms: u64,
+    ) -> Option<(Hlc, Option<u64>)> {
+        #[cfg(feature = "spill")]
+        if self.engine.needs_cold_read(key_bytes, hash) {
+            let engine = std::sync::Arc::clone(&self.engine);
+            let key_bytes = key_bytes.clone();
+            return tokio::task::spawn_blocking(move || {
+                engine.lifetime_of(&key_bytes, hash, now_ms)
+            })
+            .await
+            .unwrap_or(None);
+        }
+        self.engine.lifetime_of(key_bytes, hash, now_ms)
+    }
+
+    /// Queues the reload a hint at `ver` asks for, given `held`, the version
+    /// and expiry of this node's copy.
+    fn queue_refresh_hint(
+        &self,
+        key_bytes: &Bytes,
+        hash: u64,
+        ver: Hlc,
+        held: Option<(Hlc, Option<u64>)>,
+    ) {
         let Some(refresh) = &self.refresh else {
             return;
         };
@@ -305,9 +356,8 @@ where
         let Ok(key) = postcard::from_bytes::<K>(key_bytes) else {
             return;
         };
-        let hash = engine::hash_key_bytes(key_bytes.as_ref());
         let now_ms = self.now_ms();
-        let Some((held, _)) = self.engine.lifetime_of(key_bytes, hash, now_ms) else {
+        let Some((held, _)) = held else {
             return;
         };
         if held > ver || !refresh.claim(key_bytes, hash, held, now_ms) {
@@ -364,8 +414,9 @@ where
         let mut items = Vec::with_capacity(requests.len());
         for request in requests {
             let hash = engine::hash_key_bytes(request.key_bytes.as_ref());
-            let Some((held, expires_at_ms)) =
-                self.engine.lifetime_of(&request.key_bytes, hash, now_ms)
+            let Some((held, expires_at_ms)) = self
+                .lifetime_off_thread(&request.key_bytes, hash, now_ms)
+                .await
             else {
                 continue;
             };
@@ -407,16 +458,22 @@ where
             .collect();
         match self.call_loader(keys).await {
             Ok(mut values) => {
+                let mut ahead = self
+                    .read_ahead(items.iter().map(|(request, ..)| &request.key_bytes))
+                    .await;
                 for (request, hash, versions, inflight, guard) in items {
                     if let Some(value) = values.remove(&request.key) {
-                        if self.store_reloaded(
-                            &request.key,
-                            &request.key_bytes,
-                            hash,
-                            versions,
-                            &inflight,
-                            Fill::loaded(value),
-                        ) {
+                        let stored = self.with_read_ahead(&mut ahead, || {
+                            self.store_reloaded(
+                                &request.key,
+                                &request.key_bytes,
+                                hash,
+                                versions,
+                                &inflight,
+                                Fill::loaded(value),
+                            )
+                        });
+                        if stored {
                             tally.loaded += 1;
                         } else {
                             // The version is not asked about again unless a
@@ -728,18 +785,19 @@ mod tests {
             wall_ms: held.wall_ms - 1,
             ..held
         };
-        s.take_refresh_hint(&key_bytes, older);
+        s.take_refresh_hint(&key_bytes, older).await;
         assert!(
             requests.try_recv().is_err(),
             "a hint about an older version than the copy here is stale"
         );
-        s.take_refresh_hint(&key_bytes, held);
+        s.take_refresh_hint(&key_bytes, held).await;
         let request = requests.try_recv().expect("the hint queues a reload");
         assert!(request.hinted);
         assert_eq!(request.ver, held);
-        s.take_refresh_hint(&key_bytes, held);
+        s.take_refresh_hint(&key_bytes, held).await;
         assert!(requests.try_recv().is_err(), "one request per version");
-        s.take_refresh_hint(&encode_key(&2u32).expect("encodes"), held);
+        s.take_refresh_hint(&encode_key(&2u32).expect("encodes"), held)
+            .await;
         assert!(
             requests.try_recv().is_err(),
             "a key not held here is not reloaded"
@@ -1011,7 +1069,7 @@ mod tests {
         // The hinter read the entry past its refresh point; this node's
         // clock is still seconds short of it.
         clock.store(T0 + 1_000, Ordering::SeqCst);
-        s.take_refresh_hint(&key_bytes, held);
+        s.take_refresh_hint(&key_bytes, held).await;
         let request = requests.try_recv().expect("the hint queues a reload");
         assert!(request.hinted);
 
@@ -1233,5 +1291,52 @@ mod tests {
             .expect("the dropped pass released the key");
         s.engine.abandon_inflight(&key_bytes, hash, &freed);
         assert_eq!(s.get(&1).await, Some("a".to_string()));
+    }
+
+    #[cfg(feature = "spill")]
+    #[tokio::test]
+    async fn a_recheck_of_a_cold_key_reads_off_the_runtime_thread() {
+        let dir = std::env::temp_dir().join(format!(
+            "sundog-refresh-cold-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id(),
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = crate::store::spill::SpillConfig::new(&dir, 1 << 20)
+            .region_bytes(4096)
+            .fingerprint_index(true);
+        let s = Shard::<u32, String>::new(
+            SmolStr::new("refresh-cold"),
+            Mode::Local,
+            NodeId::from(1),
+            0,
+            None,
+            None,
+        )
+        .with_spill(&cfg)
+        .expect("tier opens");
+        s.insert(1, "v".to_string()).await.expect("insert");
+        let key_bytes = encode_key(&1u32).expect("encodes");
+        let hash = engine::hash_key_bytes(key_bytes.as_ref());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while s.engine.debug_cold_rows(hash).is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the key gets its cold row");
+        let _ = s.engine.debug_take_read_threads();
+
+        let held = s.lifetime_off_thread(&key_bytes, hash, s.now_ms()).await;
+
+        assert!(held.is_some());
+        let reads = s.engine.debug_take_read_threads();
+        assert_eq!(reads.len(), 1);
+        assert_ne!(reads[0], std::thread::current().id());
+        let absent = encode_key(&2u32).expect("encodes");
+        let hash = engine::hash_key_bytes(absent.as_ref());
+        assert_eq!(s.lifetime_off_thread(&absent, hash, s.now_ms()).await, None);
+        assert_eq!(s.engine.debug_take_read_threads(), Vec::new());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

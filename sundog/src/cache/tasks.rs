@@ -196,7 +196,7 @@ where
             () = cancel.cancelled() => return,
             () = shard.merge_wake_notified() => {}
             () = tokio::time::sleep(sleep_for) => {
-                shard.flush_due_pending_merges(now_ms());
+                shard.flush_due_pending_merges_off_thread(now_ms()).await;
             }
         }
     }

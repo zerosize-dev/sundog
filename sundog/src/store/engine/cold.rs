@@ -13,14 +13,20 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+#[cfg(test)]
+use bytes::Bytes;
 use hashbrown::HashTable;
 use parking_lot::RwLock;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+#[cfg(test)]
+use crate::hlc::Hlc;
 use crate::store::entry_fingerprint;
 use crate::store::spill::SpillLoc;
 
+#[cfg(test)]
+use super::cold_read::ColdRead;
 use super::expiry::{LONG_TTL, NEVER_EXPIRES, encode_expiry};
 use super::keys::{digest_slot, hasher_for, part_index_from_hash, stripe_index_from_hash};
 use super::record::record_key;
@@ -143,11 +149,24 @@ pub(super) struct ColdStore {
     /// What a test runs between a read and its recheck.
     #[cfg(test)]
     probe_hook: parking_lot::Mutex<Option<ProbeHook>>,
+    /// Test-only: the records an engine with no tier reads, by place.
+    #[cfg(test)]
+    records: parking_lot::Mutex<HashMap<SpillLoc, (Bytes, Hlc)>>,
+    /// Test-only: the thread of each record read.
+    #[cfg(test)]
+    read_threads: parking_lot::Mutex<Vec<std::thread::ThreadId>>,
+    /// What a test runs before each record read.
+    #[cfg(test)]
+    read_hook: parking_lot::Mutex<Option<ReadHook>>,
 }
 
 /// A test's hook into a cold read, told whether the stripe lock is held.
 #[cfg(test)]
 pub(super) type ProbeHook = Box<dyn FnMut(bool) + Send>;
+
+/// A test's hook into each record read.
+#[cfg(test)]
+pub(super) type ReadHook = Box<dyn FnMut() + Send>;
 
 impl ColdStore {
     /// An empty store over `region_count` regions.
@@ -159,6 +178,12 @@ impl ColdStore {
             policy: RwLock::new(policy),
             #[cfg(test)]
             probe_hook: parking_lot::Mutex::new(None),
+            #[cfg(test)]
+            records: parking_lot::Mutex::default(),
+            #[cfg(test)]
+            read_threads: parking_lot::Mutex::default(),
+            #[cfg(test)]
+            read_hook: parking_lot::Mutex::new(None),
         }
     }
 
@@ -281,6 +306,51 @@ impl ColdStore {
             .row(r)
             .last_access_ms
             .store(stamp, Ordering::Relaxed);
+    }
+
+    /// Test-only: files the record `read_for` answers with at `loc` on an
+    /// engine with no tier.
+    #[cfg(test)]
+    pub(super) fn file_record(&self, loc: SpillLoc, key: Bytes, ver: Hlc) {
+        self.records.lock().insert(loc, (key, ver));
+    }
+
+    /// Test-only: the record [`ColdStore::file_record`] filed at `loc`, with
+    /// no value bytes.
+    #[cfg(test)]
+    pub(super) fn filed_record(&self, loc: SpillLoc) -> Option<ColdRead> {
+        self.records
+            .lock()
+            .get(&loc)
+            .map(|(key, ver)| ColdRead::Record {
+                key: key.clone(),
+                ver: *ver,
+                encoded: None,
+            })
+    }
+
+    /// Test-only: records the thread a record is read on and runs the read
+    /// hook.
+    #[cfg(test)]
+    pub(super) fn note_read(&self) {
+        self.read_threads.lock().push(std::thread::current().id());
+        let taken = self.read_hook.lock().take();
+        if let Some(mut hook) = taken {
+            hook();
+            self.read_hook.lock().get_or_insert(hook);
+        }
+    }
+
+    /// Test-only: makes `hook` run before each record read.
+    #[cfg(test)]
+    pub(super) fn set_read_hook(&self, hook: ReadHook) {
+        *self.read_hook.lock() = Some(hook);
+    }
+
+    /// Test-only: the threads records have been read on since the last call.
+    #[cfg(test)]
+    pub(super) fn take_read_threads(&self) -> Vec<std::thread::ThreadId> {
+        std::mem::take(&mut *self.read_threads.lock())
     }
 
     /// Test-only: makes `hook` run between each off-lock read of a cold row

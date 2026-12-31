@@ -13,7 +13,7 @@ use crate::store::crdt::{PnCounter, PnCounterResolver, WriterId};
 use crate::store::forward_ledger::{
     Awaited, FORWARD_RECORD_OVERHEAD, RESEND_POLL, forward_deadline,
 };
-use crate::store::shard_forward::sort_group_answers;
+use crate::store::shard_forward::{sort_group_answers, unread_entries};
 use crate::store::test_support::Gauges;
 use crate::wire;
 
@@ -1366,4 +1366,16 @@ async fn a_resend_into_a_part_still_pulling_is_stored_until_its_delete_arrives()
     assert_eq!(s.get(&key).await, None);
     assert_eq!(resent(&s, &put).await, answers(&[put.ver], &[]));
     assert_eq!(s.get(&key).await, None, "the delete outranks the resend");
+}
+
+#[test]
+fn every_entry_of_a_key_with_an_unread_record_is_unread() {
+    let entry =
+        |key: &'static str, wall_ms| (hlc(wall_ms, 1), Bytes::from_static(key.as_bytes()), true);
+    let noted = [entry("a", 1), entry("b", 2), entry("a", 3)];
+    assert_eq!(
+        unread_entries(&noted, &[false, false, true]),
+        [true, false, true]
+    );
+    assert_eq!(unread_entries(&noted, &[false; 3]), [false; 3]);
 }

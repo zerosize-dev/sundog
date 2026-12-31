@@ -10,12 +10,22 @@ use tracing_subscriber::layer::SubscriberExt as _;
 
 use super::*;
 use crate::store::shard_serve::{keys_without_record, read_for_snapshot};
+use crate::store::spill::SpillReadAt;
 use crate::verdict::CopyRead;
 
 /// A `Mode::Replicated` shard over a fresh tier, holding `1 => "one"` and
 /// `2 => "two"` with exactly one of them spilled, and the spilled one.
 async fn replicated_with_one_spilled(label: &str) -> (Shard<u32, String>, u32, String, PathBuf) {
     let (shard, dir) = spill_shard_in(label, "unreadable", Mode::Replicated, 1);
+    let (shard, key, value) = with_one_spilled(shard).await;
+    (shard, key, value, dir)
+}
+
+/// [`replicated_with_one_spilled`] with the fingerprint index off.
+async fn classic_replicated_with_one_spilled(
+    label: &str,
+) -> (Shard<u32, String>, u32, String, PathBuf) {
+    let (shard, dir) = classic_spill_shard_in(label, "unreadable", Mode::Replicated, 1);
     let (shard, key, value) = with_one_spilled(shard).await;
     (shard, key, value, dir)
 }
@@ -304,7 +314,7 @@ async fn a_spilled_record_past_the_end_of_a_region_cut_short_drops_the_entry() {
 
 /// The fields of each warning this thread logs, one string an event.
 #[derive(Clone, Default)]
-struct Warnings(Arc<Mutex<Vec<String>>>);
+pub(super) struct Warnings(pub(super) Arc<Mutex<Vec<String>>>);
 
 impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
     fn on_event(
@@ -368,7 +378,7 @@ async fn a_spilled_record_behind_an_io_error_is_kept_for_the_next_read() {
     let recorder = DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
     let _guard = metrics::set_default_local_recorder(&recorder);
-    let (shard, key, value, dir) = replicated_with_one_spilled("io-error").await;
+    let (shard, key, value, dir) = classic_replicated_with_one_spilled("io-error").await;
     let tier = Arc::clone(shard.engine.spill().expect("a tier"));
     tier.fail_reads(true);
     let digests_before = shard.engine.digests();
@@ -597,12 +607,39 @@ where
     V: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
 {
     let kb = key_bytes(&key);
-    shard
-        .engine
-        .spilled_loc(kb.as_ref(), engine::hash_key_bytes(&kb), shard.now_ms())
-        .spilled()
-        .expect("the key is spilled")
-        .0
+    let hash = engine::hash_key_bytes(&kb);
+    match shard.engine.spilled_loc(kb.as_ref(), hash, shard.now_ms()) {
+        engine::SpilledLookup::Spilled(ver, _) => ver,
+        // Under the fingerprint index the version is in the record alone.
+        engine::SpilledLookup::Cold(hits) => {
+            let tier = shard.engine.spill().expect("a tier");
+            match tier.read_record(hits[0].loc).expect("the record reads") {
+                SpillReadAt::Found(record) => record.ver,
+                other => panic!("no record at the row: {other:?}"),
+            }
+        }
+        other => panic!("the key is spilled: {other:?}"),
+    }
+}
+
+/// Asserts that `key` is still spilled at `ver`, with no disk read: by the
+/// version in RAM, or under the fingerprint index by the row's fingerprint.
+fn assert_still_spilled_at<V>(shard: &Shard<u32, V>, key: u32, ver: Hlc)
+where
+    V: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+{
+    let kb = key_bytes(&key);
+    let hash = engine::hash_key_bytes(&kb);
+    let rows = shard.engine.debug_cold_rows(hash);
+    if rows.is_empty() {
+        assert_eq!(spilled_ver(shard, key), ver, "the entry is as it was");
+    } else {
+        let fingerprint = crate::store::entry_fingerprint(&kb, ver);
+        assert!(
+            rows.iter().any(|row| row.fingerprint == fingerprint),
+            "the entry is as it was"
+        );
+    }
 }
 
 /// A peer's record of `key` holding `value`, one millisecond older than
@@ -648,8 +685,8 @@ async fn a_peer_write_below_a_spilled_record_that_fails_its_checksum_drops_it_an
     );
     let (shard, dir) = spill_shard_in("checksum-conflict", "unreadable", Mode::Replicated, 1);
     let (shard, key, value) = with_one_spilled(shard.with_resolver(Arc::new(ReadsValues))).await;
-    corrupt_on_disk(&dir, &value);
     let ver = spilled_ver(&shard, key);
+    corrupt_on_disk(&dir, &value);
     let _ = snapshotter.snapshot();
 
     ShardOps::apply_remote_batch(&shard, vec![older_record(key, "older", ver)]).await;
@@ -704,7 +741,7 @@ async fn get_for_fetch_finds_a_key_whose_record_rotates_out_on_every_round_unrea
     let recorder = DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
     let _guard = metrics::set_default_local_recorder(&recorder);
-    let (shard, key, value, dir) = replicated_with_one_spilled("rotates-every-round").await;
+    let (shard, key, value, dir) = classic_replicated_with_one_spilled("rotates-every-round").await;
     let key_bytes = encode_key(&key).expect("key encodes");
     let tier = Arc::clone(shard.engine.spill().expect("a tier"));
     let one_look = u64::from(crate::store::shard_spill::SPILL_READ_ROUNDS);
@@ -856,7 +893,7 @@ async fn get_for_fetch_reports_a_key_it_keeps_failing_to_read_and_keeps_the_entr
     let recorder = DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
     let _guard = metrics::set_default_local_recorder(&recorder);
-    let (shard, key, value, dir) = replicated_with_one_spilled("fetch-failing").await;
+    let (shard, key, value, dir) = classic_replicated_with_one_spilled("fetch-failing").await;
     let tier = Arc::clone(shard.engine.spill().expect("a tier"));
     tier.fail_reads(true);
     let _ = snapshotter.snapshot();
@@ -988,7 +1025,7 @@ async fn read_many_takes_a_second_look_where_get_many_takes_one() {
     let recorder = DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
     let _guard = metrics::set_default_local_recorder(&recorder);
-    let (shard, key, value, dir) = replicated_with_one_spilled("many-twice").await;
+    let (shard, key, value, dir) = classic_replicated_with_one_spilled("many-twice").await;
     let resident = if key == 1 { 2 } else { 1 };
     let resident_value = shard.get_sync(&resident).expect("resident");
     let tier = Arc::clone(shard.engine.spill().expect("a tier"));
@@ -1116,8 +1153,8 @@ async fn a_conflict_read_that_drops_a_damaged_record_marks_the_part() {
     let (shard, residency, _views) = attach_two_owners(shard.with_resolver(Arc::new(ReadsValues)));
     let (shard, key, value) = with_one_spilled(shard).await;
     let part = PartId::of_key(&key_bytes(&key));
-    corrupt_on_disk(&dir, &value);
     let ver = spilled_ver(&shard, key);
+    corrupt_on_disk(&dir, &value);
 
     ShardOps::apply_remote_batch(&shard, vec![older_record(key, "older", ver)]).await;
     assert!(shard.is_cold_part(part));
@@ -1274,7 +1311,7 @@ async fn a_rearm_of_a_spilled_entry_behind_an_io_error_is_unreadable_and_writes_
     let recorder = DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
     let _guard = metrics::set_default_local_recorder(&recorder);
-    let (shard, key, value, dir) = replicated_with_one_spilled("rearm-io-error").await;
+    let (shard, key, value, dir) = classic_replicated_with_one_spilled("rearm-io-error").await;
     let queue = shard.fan_out_queue();
     let _ = queue.drain();
     let ver = spilled_ver(&shard, key);
@@ -1292,7 +1329,7 @@ async fn a_rearm_of_a_spilled_entry_behind_an_io_error_is_unreadable_and_writes_
     assert_eq!(reads(&snapshotter), counts(&[("io_error", 2)]), "two looks");
     assert_eq!(hits_and_misses(&snapshotter), (0, 0));
     assert_eq!(every_rearm(&shard, key).await, [false; 3]);
-    assert_eq!(spilled_ver(&shard, key), ver, "the entry is as it was");
+    assert_still_spilled_at(&shard, key, ver);
     assert_eq!(queue.len(), 0, "nothing fans out");
     assert_eq!(shard.ttl_of(&key), Some(Ttl::Never));
 
@@ -1454,7 +1491,7 @@ async fn a_rearm_of_a_key_that_lapses_between_its_two_looks_is_absent() {
 
 #[tokio::test]
 async fn a_rearm_whose_record_rotates_out_every_round_is_unreadable() {
-    let (shard, key, value, dir) = replicated_with_one_spilled("rearm-rotates").await;
+    let (shard, key, value, dir) = classic_replicated_with_one_spilled("rearm-rotates").await;
     let tier = Arc::clone(shard.engine.spill().expect("a tier"));
     tier.rotate_reads(true);
 
@@ -1547,7 +1584,7 @@ async fn a_rearm_that_finds_the_key_resident_on_every_round_is_unreadable() {
 
 #[tokio::test]
 async fn a_rearm_from_an_older_record_writes_nothing_over_an_unreadable_entry_or_a_tombstone() {
-    let (shard, key, value, dir) = replicated_with_one_spilled("rearm-older").await;
+    let (shard, key, value, dir) = classic_replicated_with_one_spilled("rearm-older").await;
     let queue = shard.fan_out_queue();
     let _ = queue.drain();
     let ver = spilled_ver(&shard, key);
@@ -1563,7 +1600,7 @@ async fn a_rearm_from_an_older_record_writes_nothing_over_an_unreadable_entry_or
             .expect("rearm"),
         "the newer entry supersedes the re-arm"
     );
-    assert_eq!(spilled_ver(&shard, key), ver);
+    assert_still_spilled_at(&shard, key, ver);
     assert_eq!(queue.len(), 0);
     tier.fail_reads(false);
     assert_eq!(shard.get(&key).await, Some(value));
