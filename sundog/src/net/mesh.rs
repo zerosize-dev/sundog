@@ -389,10 +389,6 @@ impl Mesh {
     /// # Panics
     ///
     /// Panics if the peer-table lock is poisoned.
-    #[cfg_attr(
-        any(not(test), feature = "sim"),
-        expect(dead_code, reason = "only the unit tests send on spare room")
-    )]
     pub(crate) fn send_if_spare(&self, peer: NodeId, msg: Msg) -> bool {
         let table = self
             .inner

@@ -912,3 +912,58 @@ fn a_resend_survives_the_backlog_dedupe() {
         ]
     );
 }
+
+/// The gauges and the acked counter reach the handles registered at the first
+/// retain: a later retain or answer looks nothing up in the registry, whatever
+/// recorder is installed by then.
+#[tokio::test]
+async fn the_ledger_registers_its_metrics_once() {
+    let first = DebuggingRecorder::new();
+    let later = DebuggingRecorder::new();
+    let clock = TestClock::at(START_MS);
+    let (s, view, _tx) = non_owner(&clock);
+    let keys = unowned_keys(&view, 2);
+    let guard = metrics::set_default_local_recorder(&first);
+    s.insert(keys[0], "a".into()).await.expect("insert");
+    drop(guard);
+
+    let guard = metrics::set_default_local_recorder(&later);
+    s.insert(keys[1], "b".into()).await.expect("insert");
+    let vers: Vec<Hlc> = queued(&s).0.iter().map(|rec| rec.ver).collect();
+    let two = NodeId::from(2);
+    s.mark_forwards_sent(vec![(vers[0], Awaited::Owners(vec![two]))], 1);
+    ShardOps::forward_answered(&s, two, answers(&vers[..1], &[]));
+    drop(guard);
+
+    let (totals, gauges) = readings(&first);
+    assert_eq!(counted(&totals, "sundog_forward_acked_total", None), 1);
+    assert_eq!(gauges.0, Some(1.0));
+    assert_eq!(
+        readings(&later).1,
+        (None, None),
+        "nothing is registered again"
+    );
+}
+
+/// A shard that never retains a record registers no forward ledger series.
+#[tokio::test]
+async fn a_shard_that_retains_nothing_has_no_forward_series() {
+    let recorder = DebuggingRecorder::new();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let clock = TestClock::at(START_MS);
+    let (s, view, _tx) = non_owner(&clock);
+    s.insert(owned_key(&view), "a".into())
+        .await
+        .expect("insert");
+    s.mark_forwards_sent(Vec::new(), 1);
+    ShardOps::close_forward_ledger(&s);
+    let series: Vec<String> = recorder
+        .snapshotter()
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .map(|(key, ..)| key.key().name().to_owned())
+        .filter(|name| name.starts_with("sundog_forward_"))
+        .collect();
+    assert_eq!(series, Vec::<String>::new());
+}

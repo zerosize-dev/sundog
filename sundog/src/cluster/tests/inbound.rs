@@ -4,6 +4,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures::SinkExt as _;
+use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
 use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
@@ -15,7 +16,8 @@ use crate::cluster::inbound::inbound_loop;
 use crate::cluster::turns::TURN_RECORDS;
 use crate::hlc::Hlc;
 use crate::net::test_support::{BucketPullHandler, peer_at};
-use crate::wire::{Msg, WireRecord};
+use crate::store::{Awaited, FanOutItem, Mode, PartId, Shard, encode_key};
+use crate::wire::{ForwardAckId, Msg, WireRecord};
 use bytes::Bytes;
 
 /// One apply call a [`ViewShard`] received, with its record count.
@@ -66,6 +68,9 @@ impl ShardOps for ViewShard {
             .expect("fixture mutex is never poisoned")
             .push(Applied::Forwarded(recs.len()));
         Box::pin(async {})
+    }
+    fn fresh_resends(&self, recs: Vec<WireRecord>) -> (Vec<WireRecord>, Vec<Hlc>) {
+        (Vec::new(), recs.into_iter().map(|rec| rec.ver).collect())
     }
     fn invalidate(&self, key: Bytes, _ver: Hlc) -> futures::future::BoxFuture<'_, ()> {
         self.note_tick();
@@ -1021,6 +1026,37 @@ async fn messages_for_an_unknown_cache_count_toward_a_turn() {
     );
 }
 
+/// The records of a resend that are too stale to apply count toward the turn:
+/// a turn of them between two invalidations puts a yield between the two.
+#[tokio::test]
+async fn stale_resent_records_count_toward_a_turn() {
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let probe = spawn_probe(&ticks);
+    let resend = InboundMsg {
+        from: NodeId::from(2),
+        msg: Msg::ForwardResend {
+            cache: SmolStr::new("users"),
+            view_hash: 0,
+            hops: 1,
+            recs: (0..TURN_RECORDS)
+                .map(|n| wire_record_for_u32(u32::try_from(n).expect("small")))
+                .collect(),
+        },
+    };
+    let messages = vec![
+        keyed_message("users", 0, false),
+        resend,
+        keyed_message("users", 1, false),
+    ];
+    let (_, seen) = probed_burst(messages, &ticks).await;
+    probe.abort();
+    assert_eq!(seen.len(), 2);
+    assert!(
+        seen[1] > seen[0],
+        "no yield across a turn of stale resent records"
+    );
+}
+
 /// A forward run counts the records their writer kept as well as the held
 /// ones: half of each fill a turn, so the run applies before the next
 /// forward joins it. Node 2 owns every part of the two-node view, so a
@@ -1180,4 +1216,388 @@ fn same_run_joins_only_the_same_cache_and_the_same_kind() {
         !same_run(None, &users, true),
         "nothing pending, nothing to join"
     );
+}
+
+/// Node 1's real Distributed shard over a three-node, two-owner view, its
+/// inbound loop, and node 2's mesh, which receives what node 1 sends it.
+struct AckRig {
+    shard: Arc<Shard<u32, String>>,
+    view: Arc<OwnershipView>,
+    tx: mpsc::Sender<InboundMsg>,
+    peer_rx: mpsc::Receiver<InboundMsg>,
+    mesh: Mesh,
+    peer_mesh: Mesh,
+    activity: Arc<InboundActivity>,
+    cancel: CancellationToken,
+    task: JoinHandle<()>,
+}
+
+impl AckRig {
+    /// The node the inbound loop runs on.
+    const SELF: u64 = 1;
+    /// The node that sends it frames and receives its acks.
+    const PEER: u64 = 2;
+
+    /// The shard, both meshes and the running loop.
+    async fn start() -> Self {
+        let (node, peer) = (NodeId::from(Self::SELF), NodeId::from(Self::PEER));
+        let view = Arc::new(OwnershipView::compute(
+            node,
+            vec![node, peer, NodeId::from(3)],
+            std::num::NonZeroU8::new(2).expect("nonzero"),
+        ));
+        let (tracker, view_tx) = crate::ownership::OwnershipTracker::seed(
+            node,
+            &[],
+            &HashMap::new(),
+            &SmolStr::new("users"),
+            std::num::NonZeroU8::new(2).expect("nonzero"),
+        );
+        view_tx.send(Arc::clone(&view)).expect("receiver alive");
+        let shard = Arc::new(
+            Shard::<u32, String>::new(
+                SmolStr::new("users"),
+                Mode::distributed(),
+                node,
+                u64::MAX,
+                None,
+                None,
+            )
+            .with_tombstone_ttl(Duration::from_secs(600))
+            .with_max_clock_skew(Some(Duration::from_secs(1)))
+            .with_ownership(tracker, Arc::new(crate::ownership::ResidencySet::new())),
+        );
+        let shards: ShardRegistry = Arc::new(RwLock::new(HashMap::new()));
+        shards.write().expect("lock").insert(
+            SmolStr::new("users"),
+            Arc::clone(&shard) as Arc<dyn ShardOps>,
+        );
+        let (mesh, _unused) = Self::mesh(node).await;
+        let (peer_mesh, peer_rx) = Self::mesh(peer).await;
+        mesh.update_peers(vec![peer_at(peer, peer_mesh.local_addr())]);
+        let (tx, rx) = mpsc::channel(64);
+        let cancel = CancellationToken::new();
+        let activity = Arc::new(InboundActivity::default());
+        let task = tokio::spawn(inbound_loop(
+            shards,
+            Arc::clone(&activity),
+            mesh.clone(),
+            node,
+            rx,
+            cancel.clone(),
+        ));
+        Self {
+            shard,
+            view,
+            tx,
+            peer_rx,
+            mesh,
+            peer_mesh,
+            activity,
+            cancel,
+            task,
+        }
+    }
+
+    /// A loopback mesh for `node` and the messages it receives.
+    async fn mesh(node: NodeId) -> (Mesh, mpsc::Receiver<InboundMsg>) {
+        Mesh::spawn(
+            "127.0.0.1:0".parse().expect("valid loopback addr"),
+            node,
+            1,
+            &ClusterConfig::default(),
+            Arc::new(BucketPullHandler::default()),
+        )
+        .await
+        .expect("bind loopback")
+    }
+
+    /// A key node 1 owns, with node 2 as its other owner or not.
+    fn key(&self, peer_owns: bool) -> u32 {
+        (0..1_000_000u32)
+            .find(|key| {
+                let part = PartId::of_key(&encode_key(key).expect("encodes"));
+                self.view.owns(part)
+                    && self
+                        .view
+                        .owners_of(part)
+                        .contains(&NodeId::from(Self::PEER))
+                        == peer_owns
+            })
+            .expect("a key with that owner set")
+    }
+
+    /// Hands the loop `msg` as node 2's.
+    async fn send(&self, msg: Msg) {
+        self.tx
+            .send(InboundMsg {
+                from: NodeId::from(Self::PEER),
+                msg,
+            })
+            .await
+            .expect("inbound open");
+    }
+
+    /// The next `ForwardAck` node 2 receives, as its two lists.
+    async fn next_ack(&mut self) -> (Vec<ForwardAckId>, Vec<ForwardAckId>) {
+        let received = tokio::time::timeout(Duration::from_secs(10), self.peer_rx.recv())
+            .await
+            .expect("an ack arrives")
+            .expect("the mesh is up");
+        match received.msg {
+            Msg::ForwardAck {
+                cache,
+                acks,
+                refused,
+            } => {
+                assert_eq!(cache, "users");
+                (acks, refused)
+            }
+            other => panic!("expected a forward ack, got {other:?}"),
+        }
+    }
+
+    /// Ends the loop and both meshes.
+    async fn stop(self) {
+        self.cancel.cancel();
+        self.task.await.expect("the loop did not panic");
+        self.mesh.shutdown().await;
+        self.peer_mesh.shutdown().await;
+    }
+}
+
+/// A record of `key` that node 2 wrote `age` ago.
+fn written_by_peer(key: u32, age: Duration) -> WireRecord {
+    let age = u64::try_from(age.as_millis()).expect("fits");
+    WireRecord {
+        key: encode_key(&key).expect("encodes"),
+        value: Some(Bytes::from(
+            postcard::to_stdvec("v").expect("a str encodes"),
+        )),
+        ver: Hlc {
+            wall_ms: crate::store::now_ms() - age,
+            logical: key,
+            node: NodeId::from(AckRig::PEER),
+        },
+        expires_at_ms: None,
+    }
+}
+
+/// The id an ack carries for `rec`.
+fn ack_id(rec: &WireRecord) -> ForwardAckId {
+    ForwardAckId {
+        wall_ms: rec.ver.wall_ms,
+        logical: rec.ver.logical,
+    }
+}
+
+/// Of a run of forwards, only the records whose writer may have kept no copy
+/// are answered: a record its writer sent under this view while owning its
+/// part is kept by the writer, and gets no ack.
+#[tokio::test]
+async fn a_forward_run_acks_the_writer_for_held_records_only() {
+    let mut rig = AckRig::start().await;
+    let kept = written_by_peer(rig.key(true), Duration::ZERO);
+    let held = written_by_peer(rig.key(false), Duration::ZERO);
+    rig.send(Msg::ForwardBatch {
+        cache: SmolStr::new("users"),
+        view_hash: rig.view.view_hash(),
+        hops: 0,
+        recs: vec![kept.clone(), held.clone()],
+    })
+    .await;
+
+    assert_eq!(rig.next_ack().await, (vec![ack_id(&held)], Vec::new()));
+    assert_eq!(rig.shard.get(&rig.key(true)).await.as_deref(), Some("v"));
+    rig.stop().await;
+}
+
+/// Every record of a resend is answered, the one its writer owns included,
+/// and one too old to apply is answered as refused.
+#[tokio::test]
+async fn a_resend_is_answered_whether_or_not_the_writer_kept_it() {
+    let mut rig = AckRig::start().await;
+    let owned_by_writer = written_by_peer(rig.key(true), Duration::ZERO);
+    let other = written_by_peer(rig.key(false), Duration::ZERO);
+    let stale = written_by_peer(rig.key(false) + 1_000_000, Duration::from_hours(1));
+    rig.send(Msg::ForwardResend {
+        cache: SmolStr::new("users"),
+        view_hash: rig.view.view_hash(),
+        hops: 0,
+        recs: vec![owned_by_writer.clone(), stale.clone(), other.clone()],
+    })
+    .await;
+
+    assert_eq!(rig.next_ack().await, (Vec::new(), vec![ack_id(&stale)]));
+    let (mut acks, refused) = rig.next_ack().await;
+    acks.sort_unstable_by_key(|id| id.logical);
+    let mut expected = vec![ack_id(&owned_by_writer), ack_id(&other)];
+    expected.sort_unstable_by_key(|id| id.logical);
+    assert_eq!((acks, refused), (expected, Vec::new()));
+    assert!(
+        rig.activity
+            .recent(NodeId::from(AckRig::PEER), Duration::from_secs(60)),
+        "a resend counts as its sender streaming records here"
+    );
+    rig.stop().await;
+}
+
+/// A writer that speaks no protocol with acknowledgements is sent none.
+#[tokio::test]
+async fn a_writer_on_an_older_protocol_gets_no_ack() {
+    let mut rig = AckRig::start().await;
+    let addr = rig.peer_mesh.local_addr();
+    let mut old = peer_at(NodeId::from(AckRig::PEER), addr);
+    old.protocol = crate::wire::PROTOCOL_FORWARD_ACK - 1;
+    rig.mesh.update_peers(vec![old]);
+    let batch = |rec: WireRecord, view_hash| Msg::ForwardBatch {
+        cache: SmolStr::new("users"),
+        view_hash,
+        hops: 0,
+        recs: vec![rec],
+    };
+    let first = written_by_peer(rig.key(false), Duration::from_secs(1));
+    rig.send(batch(first, rig.view.view_hash())).await;
+    wait_until(Duration::from_secs(10), "the first applies", async || {
+        rig.shard.get(&rig.key(false)).await.is_some()
+    })
+    .await;
+
+    rig.mesh
+        .update_peers(vec![peer_at(NodeId::from(AckRig::PEER), addr)]);
+    let second = written_by_peer(rig.key(false), Duration::ZERO);
+    rig.send(batch(second.clone(), rig.view.view_hash())).await;
+
+    assert_eq!(
+        rig.next_ack().await,
+        (vec![ack_id(&second)], Vec::new()),
+        "the first ack the writer gets is the second record's"
+    );
+    rig.stop().await;
+}
+
+/// Every `sundog_forward_acked_total` and `sundog_forward_unconfirmed_total`
+/// series that counted something since the last snapshot, by name and
+/// `reason` label.
+fn forwards_left(snapshotter: &Snapshotter) -> Vec<(String, Option<String>, u64)> {
+    let mut left: Vec<_> = snapshotter
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .filter_map(|(key, .., value)| {
+            let name = key.key().name();
+            let counted = matches!(
+                name,
+                "sundog_forward_acked_total" | "sundog_forward_unconfirmed_total"
+            );
+            let reason = key
+                .key()
+                .labels()
+                .find(|label| label.key() == "reason")
+                .map(|label| label.value().to_owned());
+            match value {
+                DebugValue::Counter(n) if counted && n > 0 => Some((name.to_owned(), reason, n)),
+                _ => None,
+            }
+        })
+        .collect();
+    left.sort_unstable();
+    left
+}
+
+/// Has node 1 forward a write of `key`, marks it sent to node 2, and answers
+/// the record's id.
+async fn forwarded_to_peer(rig: &AckRig, key: u32) -> ForwardAckId {
+    rig.shard.insert(key, "w".into()).await.expect("forwarded");
+    let ver = rig
+        .shard
+        .fan_out_queue()
+        .drain()
+        .into_iter()
+        .find_map(|item| match item {
+            FanOutItem::Forward(rec) => Some(rec.ver),
+            _ => None,
+        })
+        .expect("a forward is queued");
+    rig.shard.mark_forwards_sent(
+        vec![(ver, Awaited::Owners(vec![NodeId::from(AckRig::PEER)]))],
+        rig.view.view_hash(),
+    );
+    ForwardAckId {
+        wall_ms: ver.wall_ms,
+        logical: ver.logical,
+    }
+}
+
+/// An ack releases a record this node retains once its sender is the owner
+/// awaited, and an ack from another node does not. A record settled counts as
+/// acked, and one refused as unconfirmed.
+#[tokio::test]
+async fn an_ack_answers_for_its_sender() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let rig = AckRig::start().await;
+    let key = (0..1_000_000u32)
+        .find(|key| {
+            !rig.view
+                .owns(PartId::of_key(&encode_key(key).expect("encodes")))
+        })
+        .expect("a key node 1 does not own");
+    let id = forwarded_to_peer(&rig, key).await;
+    let ack = || Msg::ForwardAck {
+        cache: SmolStr::new("users"),
+        acks: vec![id],
+        refused: Vec::new(),
+    };
+
+    rig.tx
+        .send(InboundMsg {
+            from: NodeId::from(3),
+            msg: ack(),
+        })
+        .await
+        .expect("inbound open");
+    rig.tx
+        .send(invalidate_of(NodeId::from(3), b"marker"))
+        .await
+        .expect("inbound open");
+    wait_until(Duration::from_secs(10), "the loop drains", async || {
+        rig.tx.capacity() == rig.tx.max_capacity()
+    })
+    .await;
+    assert_eq!(rig.shard.forwards_retained().0, 1, "node 3 is not awaited");
+
+    rig.send(ack()).await;
+    wait_until(Duration::from_secs(10), "the record leaves", async || {
+        rig.shard.forwards_retained().0 == 0
+    })
+    .await;
+    assert_eq!(
+        forwards_left(&snapshotter),
+        vec![("sundog_forward_acked_total".to_owned(), None, 1)]
+    );
+
+    let refused = forwarded_to_peer(&rig, key).await;
+    rig.send(Msg::ForwardAck {
+        cache: SmolStr::new("users"),
+        acks: Vec::new(),
+        refused: vec![refused],
+    })
+    .await;
+    wait_until(
+        Duration::from_secs(10),
+        "the refused record leaves",
+        async || rig.shard.forwards_retained().0 == 0,
+    )
+    .await;
+    assert_eq!(
+        forwards_left(&snapshotter),
+        vec![(
+            "sundog_forward_unconfirmed_total".to_owned(),
+            Some("refused".to_owned()),
+            1
+        )]
+    );
+    rig.stop().await;
 }

@@ -33,7 +33,6 @@ use super::{Event, ShardOps};
 use super::{FanOutItem, SimFanOut};
 #[cfg(doc)]
 use crate::error::CacheError;
-#[cfg(feature = "spill")]
 use std::sync::OnceLock;
 
 /// Boxes a remembered [`SharedWeigher`] into a fresh [`Weigher`] for
@@ -182,7 +181,7 @@ where
                 FORWARD_LEDGER_MAX_BYTES,
             )),
             forward_wake: Notify::new(),
-            forward_published: AtomicBool::new(false),
+            forward_metrics: OnceLock::new(),
             ignored_forward_warned_ms: AtomicU64::new(u64::MAX),
             merge_refused_warned_ms: AtomicU64::new(u64::MAX),
             sync_skips,

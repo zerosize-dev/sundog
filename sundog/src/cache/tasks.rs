@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::cluster::Cluster;
+use crate::cluster::forward_ack::acknowledge;
 use crate::store::{ForwardAnswers, Mode, PartId, Shard, ShardOps, now_ms};
 
 use super::load::refresh_task;
@@ -122,9 +123,20 @@ pub(super) async fn spawn_cache_tasks<K, V>(
         );
     }
     if matches!(mode, Mode::Distributed { .. }) && shard.holds_skewed_forwards() {
+        let (acks_over, cache) = (cluster.clone(), name.clone());
+        let answered = Arc::clone(shard) as Arc<dyn ShardOps>;
+        let on_answers = move |answers: ForwardAnswers| {
+            acknowledge(
+                acks_over.mesh(),
+                acks_over.node_id(),
+                &cache,
+                answered.as_ref(),
+                &answers,
+            );
+        };
         cluster.spawn_tracked_in(
             tasks,
-            skew_hold_task(Arc::clone(shard), |_| {}, cancel.clone()),
+            skew_hold_task(Arc::clone(shard), on_answers, cancel.clone()),
         );
     }
     if let Some(requests) = shard.take_refresh_requests() {

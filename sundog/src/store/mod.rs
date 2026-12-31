@@ -7,7 +7,6 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash;
-#[cfg(feature = "spill")]
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
@@ -94,6 +93,7 @@ pub(crate) use fan_out::{
     FanOutItem, FanOutQueue, FanOutRecords, ReadThroughRoute, newest_per_backlog, newest_per_key,
 };
 use fan_out::{fan_out_ships_values, partition_writes};
+pub(crate) use forward_ledger::Awaited;
 pub use load::{DEFAULT_MAX_BATCH_KEYS, LoadError, Loader};
 pub(crate) use load::{Fill, FillExpiry, LoadServe, Sourced};
 pub use part::PartId;
@@ -525,6 +525,33 @@ impl MergeWindowMetrics {
     }
 }
 
+/// A shard's `sundog_forward_retained{cache}`,
+/// `sundog_forward_retained_bytes{cache}` and
+/// `sundog_forward_acked_total{cache}` handles, which every retained write and
+/// every answer reach, created once.
+struct ForwardMetrics {
+    /// Records retained.
+    retained: metrics::Gauge,
+    /// Bytes the retained records cost.
+    retained_bytes: metrics::Gauge,
+    /// Records that left because every awaited node settled them.
+    acked: metrics::Counter,
+}
+
+impl ForwardMetrics {
+    /// Registers `cache`'s handles with the installed recorder.
+    fn new(cache: &str) -> Self {
+        Self {
+            retained: metrics::gauge!("sundog_forward_retained", "cache" => cache.to_string()),
+            retained_bytes: metrics::gauge!(
+                "sundog_forward_retained_bytes",
+                "cache" => cache.to_string()
+            ),
+            acked: metrics::counter!("sundog_forward_acked_total", "cache" => cache.to_string()),
+        }
+    }
+}
+
 /// A typed named cache: an `engine::Engine` of `K -> V` plus the
 /// version-and-conflict machinery that backs [`ShardOps`]. The typed `Cache<K,
 /// V>` handle users hold (`crate::cache`) wraps `Arc<Shard<K, V>>`.
@@ -593,9 +620,10 @@ where
     /// Notified when a record enters an empty ledger, so the resend task
     /// stops parking (mirrors `skew_wake`).
     forward_wake: Notify,
-    /// Whether the ledger has published `sundog_forward_retained{cache}` and
-    /// its bytes twin: the close zeroes only gauges that exist.
-    forward_published: AtomicBool,
+    /// The ledger's metric handles, registered when the ledger first
+    /// publishes: a shard that never retains a record gets no series, and the
+    /// close zeroes only gauges that exist.
+    forward_metrics: OnceLock<ForwardMetrics>,
     /// The clock reading of the last warning about forwarded tombstones
     /// ignored as lapsed, `u64::MAX` before the first; see `shard_ignored.rs`.
     ignored_forward_warned_ms: AtomicU64,

@@ -18,7 +18,6 @@
 use std::collections::HashSet;
 use std::future::Future;
 use std::hash::Hash;
-use std::sync::atomic::Ordering;
 use std::sync::{MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -32,7 +31,7 @@ use super::forward_ledger::{
     resend_is_fresh,
 };
 use super::shard_skew::gauge_value;
-use super::{FanOutItem, ForwardAnswers, Shard};
+use super::{FanOutItem, ForwardAnswers, ForwardMetrics, Shard};
 use crate::hlc::Hlc;
 use crate::node::NodeId;
 use crate::wire::WireRecord;
@@ -179,11 +178,10 @@ where
     /// Records that each record of `sent` went out under `view_hash`, to be
     /// answered by the nodes named beside it. An [`Awaited::Release`] record
     /// leaves at once, uncounted.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "only the unit tests report a send")
-    )]
     pub(crate) fn mark_forwards_sent(&self, sent: Vec<(Hlc, Awaited)>, view_hash: u64) {
+        if sent.is_empty() {
+            return;
+        }
         let now = Instant::now();
         let mut left = Left::default();
         {
@@ -305,7 +303,7 @@ where
             let Some(left) = ledger.close() else {
                 return;
             };
-            if self.forward_published.load(Ordering::Relaxed) {
+            if self.forward_metrics.get().is_some() {
                 self.publish_forward_ledger(&ledger);
             }
             left
@@ -320,20 +318,25 @@ where
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The ledger's metric handles, registered on first use.
+    fn forward_metrics(&self) -> &ForwardMetrics {
+        self.forward_metrics
+            .get_or_init(|| ForwardMetrics::new(&self.name))
+    }
+
     /// Publishes `sundog_forward_retained{cache}` and
     /// `sundog_forward_retained_bytes{cache}` from `ledger`.
     fn publish_forward_ledger(&self, ledger: &ForwardLedger) {
-        self.forward_published.store(true, Ordering::Relaxed);
-        metrics::gauge!("sundog_forward_retained", "cache" => self.name.to_string())
-            .set(gauge_value(ledger.len()));
-        metrics::gauge!("sundog_forward_retained_bytes", "cache" => self.name.to_string())
-            .set(gauge_value(ledger.bytes()));
+        let metrics = self.forward_metrics();
+        metrics.retained.set(gauge_value(ledger.len()));
+        metrics.retained_bytes.set(gauge_value(ledger.bytes()));
     }
 
     /// Counts the records that left because every awaited node answered.
     fn count_forwards_left(&self, left: Left) {
         if left.acked > 0 {
-            metrics::counter!("sundog_forward_acked_total", "cache" => self.name.to_string())
+            self.forward_metrics()
+                .acked
                 .increment(u64::try_from(left.acked).unwrap_or(u64::MAX));
         }
         self.count_unconfirmed("refused", left.refused);

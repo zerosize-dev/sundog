@@ -6,7 +6,7 @@ use super::*;
 /// refuses a stamp in, `LEAD_MS - SKEW_MS`, is ten seconds, so a forward that
 /// a loaded runner delivers seconds late still arrives inside it and is held
 /// rather than applied at once.
-const LEAD_MS: u64 = 11_000;
+pub(super) const LEAD_MS: u64 = 11_000;
 
 /// The owners' `max_clock_skew`: a stamp `LEAD_MS` ahead is `LEAD_MS - SKEW_MS`
 /// past the bound.
@@ -18,21 +18,38 @@ const CONVERGE_BUDGET: Duration = Duration::from_secs(30);
 
 /// Three `Mode::Distributed` nodes whose `max_clock_skew` is `SKEW_MS`, the
 /// third with a clock `LEAD_MS` ahead of the other two.
-struct SkewRig {
-    nodes: [Cluster; 3],
+pub(super) struct SkewRig {
+    pub(super) nodes: [Cluster; 3],
     /// The first two nodes' caches, the owners of every key `writer` does not own.
-    owners: [Cache<u32, String>; 2],
+    pub(super) owners: [Cache<u32, String>; 2],
     /// The third node's cache, the writer with the fast clock.
-    writer: Cache<u32, String>,
+    pub(super) writer: Cache<u32, String>,
 }
 
 impl SkewRig {
-    async fn open(name: &'static str) -> Self {
+    pub(super) async fn open(name: &'static str) -> Self {
+        Self::open_with(name, [0, 0, LEAD_MS], steady_config().tombstone_ttl).await
+    }
+
+    /// [`SkewRig::open`] with each node's clock `leads` milliseconds ahead of
+    /// the system's, in node order, and a tombstone TTL that outlives every
+    /// test, so no record ages out under one.
+    pub(super) async fn open_leading(name: &'static str, leads: [u64; 3]) -> Self {
+        Self::open_with(name, leads, Duration::from_secs(600)).await
+    }
+
+    async fn open_with(name: &'static str, leads: [u64; 3], tombstone_ttl: Duration) -> Self {
         // Steady views: a test that sends one forward, or closes one owner,
         // loses it when a peer the failure detector marks down for a moment
         // leaves the sender's peer table or the receiver's view.
-        let config =
-            || steady_config().with(|c| c.max_clock_skew = Some(Duration::from_millis(SKEW_MS)));
+        let config = || {
+            steady_config().with(|c| {
+                c.max_clock_skew = Some(Duration::from_millis(SKEW_MS));
+                c.tombstone_ttl = tombstone_ttl;
+            })
+        };
+        let clock =
+            |lead: u64| -> Arc<dyn Fn() -> u64 + Send + Sync> { Arc::new(move || now_ms() + lead) };
         let a = Cluster::builder(name)
             .seeds(std::iter::empty())
             .config(config())
@@ -42,6 +59,7 @@ impl SkewRig {
         let cache_a = a
             .cache::<u32, String>(name)
             .mode(Mode::distributed())
+            .clock(clock(leads[0]))
             .open()
             .await
             .expect("a opens");
@@ -55,6 +73,7 @@ impl SkewRig {
         let cache_b = b
             .cache::<u32, String>(name)
             .mode(Mode::distributed())
+            .clock(clock(leads[1]))
             .open()
             .await
             .expect("b opens");
@@ -68,7 +87,7 @@ impl SkewRig {
         let cache_c = c
             .cache::<u32, String>(name)
             .mode(Mode::distributed())
-            .clock(Arc::new(|| now_ms() + LEAD_MS))
+            .clock(clock(leads[2]))
             .open()
             .await
             .expect("c opens");
@@ -95,7 +114,7 @@ impl SkewRig {
     }
 
     /// `count` keys the writer does not own, each owned by the other two nodes.
-    fn keys_the_writer_does_not_own(&self, count: usize) -> Vec<u32> {
+    pub(super) fn keys_the_writer_does_not_own(&self, count: usize) -> Vec<u32> {
         let writer = self.nodes[2].node_id();
         let keys: Vec<u32> = (0..10_000u32)
             .filter(|key| !self.writer.owners_of(key).contains(&writer))
@@ -114,7 +133,7 @@ impl SkewRig {
 
     /// Waits until both owners read `expected` for `key`, a wait that may
     /// span the whole refusal window.
-    async fn owners_converge_on(&self, key: u32, expected: Option<&str>) {
+    pub(super) async fn owners_converge_on(&self, key: u32, expected: Option<&str>) {
         wait_until(
             CONVERGE_BUDGET,
             "both owners read the forwarded write once their clocks are within the bound",
@@ -128,7 +147,7 @@ impl SkewRig {
         .await;
     }
 
-    async fn shutdown(self) {
+    pub(super) async fn shutdown(self) {
         let Self {
             nodes: [a, b, c],
             owners: [cache_a, cache_b],
