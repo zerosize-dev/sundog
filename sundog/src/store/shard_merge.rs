@@ -844,7 +844,52 @@ where
     /// tombstone forwarded for it would delete the owners' copy. A copy of such
     /// a key the node still stores, mid disown-grace, is listed with the stored
     /// keys and tombstoned.
-    pub(super) fn keys_to_clear(&self) -> Vec<K> {
+    ///
+    /// Also returns how many cold rows of the fingerprint layout could not be
+    /// read, whose keys are not listed. That layout reads the stored keys off
+    /// disk, on a blocking thread.
+    #[cfg_attr(
+        not(feature = "spill"),
+        allow(
+            clippy::unused_async,
+            reason = "only the fingerprint layout reads keys off the runtime thread"
+        )
+    )]
+    pub(super) async fn keys_to_clear(&self) -> (Vec<K>, u64) {
+        let pending_keys = self.settle_pending_merges_for_clear();
+        let pending: HashSet<K> = pending_keys.iter().cloned().collect();
+        let mut keys = pending_keys;
+        let (stored, unread) = self.stored_keys_to_clear().await;
+        keys.extend(stored.into_iter().filter(|key| !pending.contains(key)));
+        (keys, unread)
+    }
+
+    /// The keys this node stores, and how many cold rows could not be read.
+    #[cfg_attr(
+        not(feature = "spill"),
+        allow(
+            clippy::unused_async,
+            reason = "only the fingerprint layout reads keys off the runtime thread"
+        )
+    )]
+    async fn stored_keys_to_clear(&self) -> (Vec<K>, u64) {
+        #[cfg(feature = "spill")]
+        if self.engine.is_cold_layout() {
+            let engine = Arc::clone(&self.engine);
+            let now_ms = self.now_ms();
+            // A listing that does not finish panics: an empty one would have
+            // `clear` report a delete that did not happen.
+            return tokio::task::spawn_blocking(move || engine.keys_counting(now_ms))
+                .await
+                .unwrap_or_else(|err| std::panic::resume_unwind(err.into_panic()));
+        }
+        (self.keys(), 0)
+    }
+
+    /// The first half of [`Shard::keys_to_clear`]: returns the keys with a
+    /// pending fold that `clear` tombstones, and applies the folds it
+    /// forwards.
+    fn settle_pending_merges_for_clear(&self) -> Vec<K> {
         let mut keys = Vec::new();
         let mut forwarded = Vec::new();
         let clearing = self
@@ -871,8 +916,6 @@ where
             self.flush_one_pending_merge(key, entry);
         }
         drop(clearing);
-        let pending: HashSet<K> = keys.iter().cloned().collect();
-        keys.extend(self.keys().into_iter().filter(|key| !pending.contains(key)));
         keys
     }
 

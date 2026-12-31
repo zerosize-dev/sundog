@@ -144,11 +144,11 @@ jobs:
       - name: cargo test (spill,prometheus features)
         run: cargo test --package sundog --features spill,prometheus
       # The spill suites with every tier keeping a fingerprint for a spilled
-      # entry. Each skipped test lists, serves or replays spilled records,
-      # which that layout does not do.
+      # entry. Each skipped test serves or replays spilled records, which that
+      # layout does not do.
       - name: cargo test (spill-fingerprint-default feature)
         run: >-
-          cargo test --package sundog --features spill,prometheus,spill-fingerprint-default --lib -- store::tests::spill_reads store::engine::tests::spill_payload store::tests::spill_lifecycle store::tests::ttl store::engine::tests::expiry_tombstone
+          cargo test --package sundog --features spill,prometheus,spill-fingerprint-default --lib -- store::tests store::engine::tests::spill_payload store::engine::tests::expiry_tombstone
           --skip store::tests::spill_lifecycle::a_checkpointed_close_dropped_at_its_first_wait_is_waited_for_by_the_next_call
           --skip store::tests::spill_lifecycle::a_checkpointed_close_dropped_in_a_blocking_stage_is_not_run_twice
           --skip store::tests::spill_lifecycle::a_checkpointed_close_replays_every_live_entry_and_never_a_tombstoned_key
@@ -165,7 +165,6 @@ jobs:
           --skip store::tests::spill_lifecycle::invalidation_mode_opens_cold_and_local_mode_opens_warm
           --skip store::tests::spill_lifecycle::overlapping_checkpointed_closes_checkpoint_once
           --skip store::tests::spill_lifecycle::spill_gauges_count_the_entries_a_warm_reopen_replays
-          --skip store::tests::spill_reads::clear_tombstones_a_spilled_key
           --skip store::tests::spill_reads::every_disk_read_is_counted_and_timed_once
           --skip store::tests::spill_reads::fan_out::a_spilled_written_key_fans_out_its_record_read_from_disk
           --skip store::tests::spill_reads::snapshot_chunks_folds_in_the_spilled_value_from_disk_without_promoting_it

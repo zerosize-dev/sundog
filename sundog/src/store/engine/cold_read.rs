@@ -12,6 +12,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::Hash;
+use std::io;
 
 use bytes::Bytes;
 use serde::Serialize;
@@ -158,13 +159,37 @@ pub(super) fn verify_record(hit: &ColdHit, key: &[u8], ver: Hlc) -> bool {
 }
 
 /// Reads and verifies the record of `hit`. With `decode`, a value that does
-/// not decode as `V` is [`Unreadable::Undecodable`]. Blocking.
+/// not decode as `V` is [`Unreadable::Undecodable`]. A read that fails with an
+/// I/O error is logged. Blocking.
 pub(crate) fn read_cold_blocking<V: DeserializeOwned>(
     tier: &SpillTier,
     hit: &ColdHit,
     decode: bool,
 ) -> ColdRead {
-    match tier.read_record_with_key(hit.loc) {
+    let (read, err) = read_cold_quiet::<V>(tier, hit, decode);
+    if let Some(err) = err {
+        log_failed_read(tier, &err);
+    }
+    read
+}
+
+/// Logs one failed positional read of a cold row's record.
+fn log_failed_read(tier: &SpillTier, err: &io::Error) {
+    tracing::warn!(
+        cache = %tier.cache_name(),
+        error = %err,
+        "sundog spill: positional read failed"
+    );
+}
+
+/// [`read_cold_blocking`] that logs nothing and hands back the I/O error of a
+/// [`ColdRead::Failed`], for a caller that reports many reads at once.
+fn read_cold_quiet<V: DeserializeOwned>(
+    tier: &SpillTier,
+    hit: &ColdHit,
+    decode: bool,
+) -> (ColdRead, Option<io::Error>) {
+    let read = match tier.read_record_with_key(hit.loc) {
         Ok(SpillReadKeyed::Found(key, record)) => {
             if !verify_record(hit, &key, record.ver) {
                 ColdRead::Damaged(Unreadable::Damaged)
@@ -180,15 +205,9 @@ pub(crate) fn read_cold_blocking<V: DeserializeOwned>(
         }
         Ok(SpillReadKeyed::Rotated) => ColdRead::Rotated,
         Ok(SpillReadKeyed::Corrupt) => ColdRead::Damaged(Unreadable::Damaged),
-        Err(err) => {
-            tracing::warn!(
-                cache = %tier.cache_name(),
-                error = %err,
-                "sundog spill: positional read failed"
-            );
-            ColdRead::Failed
-        }
-    }
+        Err(err) => return (ColdRead::Failed, Some(err)),
+    };
+    (read, None)
 }
 
 /// What `read`, a candidate row's record, says about `key_bytes`. Pure; unit
@@ -235,18 +254,32 @@ where
         if let Some(read) = ahead {
             return read;
         }
+        let (read, err) = self.read_record_for(hit, decode);
+        if let (Some(err), Some(tier)) = (err, self.spill()) {
+            log_failed_read(tier, &err);
+        }
+        read
+    }
+
+    /// The disk read of [`Engine::read_for`], with the I/O error of a failed
+    /// one returned and not logged. Blocking.
+    pub(super) fn read_record_for(
+        &self,
+        hit: &ColdHit,
+        decode: bool,
+    ) -> (ColdRead, Option<io::Error>) {
         #[cfg(test)]
         if let Some(cold) = self.cold.get() {
             cold.note_read();
         }
         if let Some(tier) = self.spill() {
-            return read_cold_blocking::<V>(tier, hit, decode);
+            return read_cold_quiet::<V>(tier, hit, decode);
         }
         #[cfg(test)]
         if let Some(read) = self.cold.get().and_then(|cold| cold.filed_record(hit.loc)) {
-            return read;
+            return (read, None);
         }
-        ColdRead::Failed
+        (ColdRead::Failed, None)
     }
 
     /// Reads `hits` in turn, up to the first that holds `key_bytes`.

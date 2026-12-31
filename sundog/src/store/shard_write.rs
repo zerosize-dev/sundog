@@ -1132,9 +1132,37 @@ where
     ///
     /// # Errors
     ///
-    /// As [`Shard::remove_many`].
+    /// As [`Shard::remove_many`]. With the spill tier's fingerprint index on,
+    /// also `CacheError::SpillUnreadable` when the records naming some spilled
+    /// keys cannot be read: every key that can be read is tombstoned, and
+    /// those entries stay.
     pub async fn clear(&self) -> Result<(), CacheError> {
-        self.remove_many(self.keys_to_clear()).await
+        let (keys, unread) = self.keys_to_clear().await;
+        self.remove_many(keys).await?;
+        self.cleared(unread)
+    }
+
+    /// The answer of a `clear` that removed every key it listed and could not
+    /// read `unread` spilled entries.
+    #[cfg_attr(
+        not(feature = "spill"),
+        allow(
+            clippy::unused_self,
+            clippy::unnecessary_wraps,
+            reason = "only the fingerprint layout leaves a key unread"
+        )
+    )]
+    fn cleared(&self, unread: u64) -> Result<(), CacheError> {
+        #[cfg(feature = "spill")]
+        if unread > 0 {
+            return Err(CacheError::SpillUnreadable {
+                cache: self.name.clone(),
+                keys: unread,
+            });
+        }
+        #[cfg(not(feature = "spill"))]
+        let _ = unread;
+        Ok(())
     }
 
     /// Drops the local copy of `key` without writing a tombstone or fanning

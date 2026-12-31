@@ -347,8 +347,13 @@ where
     }
 
     /// Every live, unexpired, non-idle key. O(entries): a full pass over every
-    /// stripe.
+    /// stripe. In the fingerprint layout the key of each cold row is read off
+    /// disk on the calling thread ([`Engine::keys_counting`]).
     pub(crate) fn keys(&self, now_ms: u64) -> Vec<K> {
+        #[cfg(feature = "spill")]
+        if self.is_cold_layout() {
+            return self.keys_counting(now_ms).0;
+        }
         let mut out = Vec::new();
         for stripe_lock in &self.stripes {
             let stripe = stripe_lock.read();
@@ -368,6 +373,11 @@ where
     /// [`Engine::keys`] one stripe at a time: each stripe's live keys are
     /// cloned under its read lock, then `f` runs on them with no lock held.
     pub(crate) fn for_each_key(&self, now_ms: u64, mut f: impl FnMut(K)) {
+        #[cfg(feature = "spill")]
+        if self.is_cold_layout() {
+            self.for_each_stripe_keys(now_ms, |keys| keys.into_iter().for_each(&mut f));
+            return;
+        }
         for stripe_lock in &self.stripes {
             let stripe_keys: Vec<K> = {
                 let stripe = stripe_lock.read();

@@ -215,6 +215,18 @@ pub enum CacheError {
         #[source]
         source: io::Error,
     },
+    /// `clear` could not read the records that name some spilled keys, with
+    /// the spill tier's fingerprint index on. Every key it could read is
+    /// removed; these entries stay, and a later `clear` removes them once
+    /// their records read.
+    #[cfg(feature = "spill")]
+    #[error("cache {cache:?} could not read {keys} spilled entries, which clear did not remove")]
+    SpillUnreadable {
+        /// The cache's name.
+        cache: SmolStr,
+        /// How many spilled entries could not be read.
+        keys: u64,
+    },
     /// The cache is opened as [`crate::store::Mode::Distributed`] with
     /// `owners` under 2: a single owner is a lost bucket the instant it
     /// leaves.
@@ -385,6 +397,19 @@ mod tests {
             cache: SmolStr::new("prices"),
         };
         assert!(err.to_string().contains("prices"));
+    }
+
+    #[cfg(feature = "spill")]
+    #[test]
+    fn spill_unreadable_message_names_the_cache_and_the_entry_count() {
+        let err = CacheError::SpillUnreadable {
+            cache: SmolStr::new("prices"),
+            keys: 3,
+        };
+        assert_eq!(
+            err.to_string(),
+            "cache \"prices\" could not read 3 spilled entries, which clear did not remove"
+        );
     }
 
     #[test]

@@ -1512,7 +1512,10 @@ where
     ///
     /// # Errors
     ///
-    /// As [`Cache::remove_many`].
+    /// As [`Cache::remove_many`]. With the spill tier's fingerprint index on,
+    /// also `CacheError::SpillUnreadable` when the records naming some spilled
+    /// keys cannot be read: every key that can be read is tombstoned, and
+    /// those entries stay.
     pub async fn clear(&self) -> Result<(), CacheError> {
         self.shard.clear().await
     }

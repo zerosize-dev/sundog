@@ -8,6 +8,7 @@ use crate::store::PartId;
 use crate::store::spill::{SpillReadAt, Unreadable};
 
 mod cold;
+mod cold_list;
 mod cold_read;
 mod flush_slots;
 mod held_only;

@@ -259,3 +259,32 @@ fn collect_parts_ignores_out_of_range_bucket_or_part() {
         }]
     );
 }
+
+#[test]
+fn parts_by_bucket_gathers_in_range_parts_ascending_and_once() {
+    let part = |bucket, part| BucketPart { bucket, part };
+    let past_bucket = u16::try_from(BUCKET_COUNT).expect("fits");
+    let past_part = u8::try_from(PART_COUNT).expect("fits");
+
+    let by_bucket = crate::store::engine::serve::parts_by_bucket(&[
+        part(2, 5),
+        part(1, 3),
+        part(2, 1),
+        part(2, 5),
+        part(past_bucket, 0),
+        part(3, past_part),
+    ]);
+
+    assert_eq!(
+        by_bucket.into_iter().collect::<Vec<_>>(),
+        [(1, vec![3]), (2, vec![1, 5])]
+    );
+}
+
+#[test]
+fn part_slots_places_each_named_part_and_no_other() {
+    let slots = crate::store::engine::serve::part_slots(&[1, 5]);
+    assert_eq!((slots[1], slots[5]), (0, 1));
+    assert_eq!(slots[0], usize::MAX);
+    assert_eq!(slots.iter().filter(|&&slot| slot != usize::MAX).count(), 2);
+}

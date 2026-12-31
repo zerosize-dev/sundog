@@ -582,12 +582,12 @@ where
     }
 
     /// The residency-gated backfill shared by `entries_for_buckets` and `entries_for_parts`.
-    fn resident_backfill<T: Ord + Copy>(
+    fn resident_backfill<T: Ord + Copy, R: Default>(
         &self,
         wanted: Vec<T>,
         is_resident: impl Fn(&(Arc<OwnershipView>, Arc<ResidencySet>), T) -> bool,
-        query: impl FnOnce(Vec<T>) -> Vec<(T, Vec<KeyVersion>)>,
-    ) -> Vec<(T, Vec<KeyVersion>)> {
+        query: impl FnOnce(Vec<T>) -> Vec<(T, R)>,
+    ) -> Vec<(T, R)> {
         let wanted = Self::dedup_sorted(wanted);
         match self.residency_check() {
             Some(residency) => {
@@ -595,7 +595,7 @@ where
                     .into_iter()
                     .partition(|&t| is_resident(&residency, t));
                 let mut entries = query(resident);
-                entries.extend(unresident.into_iter().map(|t| (t, Vec::new())));
+                entries.extend(unresident.into_iter().map(|t| (t, R::default())));
                 entries.sort_unstable_by_key(|&(t, _)| t);
                 entries
             }
@@ -998,6 +998,18 @@ where
         {
             return Box::pin(async { Vec::new() });
         }
+        #[cfg(feature = "spill")]
+        if self.engine.is_cold_layout() {
+            let now = self.now_ms();
+            let listed = self.engine.collect_buckets_cold(&[bucket], now);
+            return Box::pin(async move {
+                self.list_cold_buckets(listed, now)
+                    .await
+                    .pop()
+                    .map(|(_, entries)| entries)
+                    .unwrap_or_default()
+            });
+        }
         let entries = self
             .engine
             .collect_buckets(&[bucket], self.now_ms())
@@ -1010,6 +1022,26 @@ where
     fn entries_for_buckets(&self, buckets: Vec<u16>) -> BoxFuture<'_, BucketEntries> {
         // Every requested bucket exactly once, ascending, so the initiator
         // learns to push even for buckets this peer holds nothing in.
+        #[cfg(feature = "spill")]
+        if self.engine.is_cold_layout() {
+            let now = self.now_ms();
+            let listed = self.resident_backfill(
+                buckets,
+                |residency, bucket| Self::is_resident_bucket(residency, bucket),
+                |resident| {
+                    self.engine
+                        .collect_buckets_cold(&resident, now)
+                        .into_iter()
+                        .map(|(bucket, entries, rows)| (bucket, (entries, rows)))
+                        .collect()
+                },
+            );
+            let listed = listed
+                .into_iter()
+                .map(|(bucket, (entries, rows))| (bucket, entries, rows))
+                .collect();
+            return Box::pin(self.list_cold_buckets(listed, now));
+        }
         let entries = self.resident_backfill(
             buckets,
             |residency, bucket| Self::is_resident_bucket(residency, bucket),
@@ -1051,6 +1083,26 @@ where
     }
 
     fn entries_for_parts(&self, parts: Vec<BucketPart>) -> BoxFuture<'_, PartEntries> {
+        #[cfg(feature = "spill")]
+        if self.engine.is_cold_layout() {
+            let now = self.now_ms();
+            let listed = self.resident_backfill(
+                parts,
+                |residency, part: BucketPart| Self::is_resident_part(residency, PartId::from(part)),
+                |resident| {
+                    self.engine
+                        .collect_parts_cold(&resident, now)
+                        .into_iter()
+                        .map(|(part, entries, rows)| (part, (entries, rows)))
+                        .collect()
+                },
+            );
+            let listed = listed
+                .into_iter()
+                .map(|(part, (entries, rows))| (part, entries, rows))
+                .collect();
+            return Box::pin(self.list_cold_parts(listed, now));
+        }
         let entries = self.resident_backfill(
             parts,
             |residency, part: BucketPart| Self::is_resident_part(residency, PartId::from(part)),

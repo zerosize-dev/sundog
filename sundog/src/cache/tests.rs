@@ -37,6 +37,8 @@ mod rearm_unreadable;
 mod rules;
 #[cfg(feature = "spill")]
 mod spill_gate;
+#[cfg(all(feature = "spill", not(feature = "sim")))]
+mod spill_keys;
 #[cfg(feature = "spill")]
 mod spill_unreadable;
 mod stale_close;

@@ -81,6 +81,8 @@ mod checkpoint;
 #[cfg(feature = "spill")]
 mod cold;
 #[cfg(feature = "spill")]
+mod cold_list;
+#[cfg(feature = "spill")]
 mod cold_read;
 #[cfg(test)]
 mod debug;
@@ -117,6 +119,8 @@ pub(crate) use self::apply::{ApplyScope, Arrival};
 pub(crate) use self::checkpoint::CheckpointFinalizeCounts;
 #[cfg(feature = "spill")]
 pub(crate) use self::cold::{ColdHit, ColdPolicy};
+#[cfg(feature = "spill")]
+pub(crate) use self::cold_list::{ListedPass, Unread};
 #[cfg(feature = "spill")]
 pub(crate) use self::cold_read::{
     Candidate, ColdRead, ColdReads, LockedRead, judge_candidate, read_cold_blocking,

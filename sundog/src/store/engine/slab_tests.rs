@@ -402,3 +402,20 @@ fn slab_with_same_stripe_keys_finds_removes_and_shrinks_consistently() {
         );
     }
 }
+
+#[cfg(feature = "spill")]
+#[test]
+fn slab_iter_hash_yields_every_entry_filed_under_the_hash() {
+    let mut slab: Slab<u32, Vec<u8>> = Slab::new();
+    let hash = hash_of(7);
+    slab.insert_unique(hash, live_for(7, b"v7"), hasher_for);
+    // A second key filed under the same hash, as a colliding one is.
+    slab.insert_unique(hash, live_for(8, b"v8"), hasher_for);
+    let mut keys: Vec<u32> = slab
+        .iter_hash(hash)
+        .map(|live| decode_key(record_key(&live.record)))
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, [7, 8]);
+    assert_eq!(Slab::<u32, Vec<u8>>::new().iter_hash(hash).count(), 0);
+}

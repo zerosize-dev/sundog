@@ -104,6 +104,16 @@ impl<K, V> Slab<K, V> {
         Some(&self.entries[slot as usize])
     }
 
+    /// The live entries filed under `hash`'s place in the index: every one
+    /// whose key hashes to `hash`, and possibly others, which the caller
+    /// tells apart by key.
+    #[cfg(feature = "spill")]
+    pub(super) fn iter_hash(&self, hash: u64) -> impl Iterator<Item = &Live<K, V>> {
+        self.index
+            .iter_hash(index_hash(hash))
+            .map(|&slot| &self.entries[slot as usize])
+    }
+
     /// [`Slab::find`]'s mutable counterpart.
     pub(super) fn find_mut(
         &mut self,
