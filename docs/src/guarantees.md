@@ -112,8 +112,9 @@ the system clock passes the tombstone's stamp.
 
 ### Forwarded writes
 
-A `Distributed` node that writes a key it does not own stamps the write, sends
-it to the part's owners and retains a copy in memory. An owner answers the
+A `Distributed` node that writes a key it does not own stamps the write and
+queues it for the part's owners. When it takes the write from that queue,
+before it sends it, it retains a copy in memory. An owner answers the
 record as applied, stored or outranked by what it has, or as refused, never to
 be stored however often it arrives: bytes that do not decode, a merge past
 `max_frame`, or a resend too old to apply. The record leaves the writer once

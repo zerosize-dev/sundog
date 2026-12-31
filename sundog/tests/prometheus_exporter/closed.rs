@@ -134,12 +134,15 @@ pub(crate) async fn closed_cache_reports_no_forward_ledger_gauges(metrics_addr: 
         .insert(keys[0], "unanswered".to_string())
         .await
         .expect("the write is taken");
-    let body = scrape_metrics(metrics_addr).await.expect("scrape");
-    assert_eq!(
-        scraped_metric_value(&body, "sundog_forward_retained", &[("cache", NAME)]),
-        Some(1.0),
-        "the ledger holds the record; body:\n{body}"
-    );
+    // The ledger holds the record once the fan-out has taken it.
+    await_cache_gauge(
+        metrics_addr,
+        "sundog_forward_retained",
+        NAME,
+        1.0,
+        Duration::from_secs(30),
+    )
+    .await;
     rig.writer_cache.clone().close().await;
     let body = scrape_metrics(metrics_addr).await.expect("scrape");
     for metric in ["sundog_forward_retained", "sundog_forward_retained_bytes"] {

@@ -328,7 +328,7 @@ where
     }
 
     /// Hands `redirected`, records for a part this node's view does not own,
-    /// to the fan-out as forwards, each detached from the frame it came in
+    /// to the fan-out as relays, each detached from the frame it came in
     /// ([`WireRecord::detached`]), which send them on to the part's current
     /// owners; `why` names the reason in the log. Counted in
     /// `sundog_forwarded_writes_total`. A refusal means the cache is closing:
@@ -351,7 +351,7 @@ where
         let _ = self.fan_out.extend(
             redirected
                 .into_iter()
-                .map(|rec| FanOutItem::Forward(rec.detached())),
+                .map(|rec| FanOutItem::Relay(rec.detached())),
         );
     }
 
@@ -886,7 +886,9 @@ where
     }
 
     fn forwards_unacked_in_flight(&self) -> bool {
-        self.forwards_awaiting_first_ack()
+        // The queue first: a record moves from it to the ledger, so this order
+        // misses none on the way.
+        self.retains_forwards() && (!self.fan_out.is_idle() || self.forwards_awaiting_first_ack())
     }
 
     fn close_forward_ledger(&self) {

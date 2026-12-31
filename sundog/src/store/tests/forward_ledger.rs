@@ -43,18 +43,19 @@ fn retained_bytes(key: u32, value: Option<&str>) -> usize {
     key_bytes(&key).len() + value_len + FORWARD_RECORD_OVERHEAD
 }
 
-/// The records a shard queued, forwards and resends apart.
+/// The records a shard queued, forwards and resends apart, after it retains the
+/// forwards as its fan-out task would.
 fn queued<V>(s: &Shard<u32, V>) -> (Vec<WireRecord>, Vec<WireRecord>)
 where
     V: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
 {
     let mut forwards = Vec::new();
     let mut resends = Vec::new();
-    for item in s.fan_out_queue().drain() {
+    for item in s.take_and_retain_for_test() {
         match item {
             FanOutItem::Forward(rec) => forwards.push(rec),
             FanOutItem::Resend(rec) => resends.push(rec),
-            FanOutItem::Applied(..) | FanOutItem::HandOff(..) => {}
+            FanOutItem::Applied(..) | FanOutItem::Relay(_) | FanOutItem::HandOff(..) => {}
         }
     }
     (forwards, resends)
@@ -150,6 +151,7 @@ async fn a_non_owner_insert_remove_and_their_batches_retain_each_record() {
     s.remove_many([keys[4], keys[5]])
         .await
         .expect("remove_many");
+    let (forwards, resends) = queued(&s);
 
     let bytes = retained_bytes(keys[0], Some("one"))
         + retained_bytes(keys[1], None)
@@ -158,7 +160,6 @@ async fn a_non_owner_insert_remove_and_their_batches_retain_each_record() {
         + retained_bytes(keys[4], None)
         + retained_bytes(keys[5], None);
     assert_eq!(s.forwards_retained(), (6, bytes));
-    let (forwards, resends) = queued(&s);
     assert_eq!((forwards.len(), resends.len()), (6, 0));
     assert_eq!(
         gauges.get("sundog_forward_retained", Some("test")),
@@ -181,6 +182,11 @@ async fn an_owner_write_retains_nothing() {
         .expect("insert_many");
     s.remove(&key).await.expect("remove");
     s.remove_many([key]).await.expect("remove_many");
+    assert_eq!(
+        queued(&s).0,
+        Vec::<WireRecord>::new(),
+        "nothing is forwarded"
+    );
     assert_eq!(s.forwards_retained(), (0, 0));
 }
 
@@ -200,7 +206,7 @@ async fn a_non_owners_rearm_is_forwarded_and_not_retained() {
     assert_eq!(s.forwards_retained(), (0, 0));
 }
 
-/// The sim's drain reports a resend as the forward it travels as.
+/// The sim's drain reports a resend and a relay as the forward they travel as.
 #[cfg(feature = "sim")]
 #[test]
 fn the_sim_drain_reports_a_resend_as_a_forward() {
@@ -208,6 +214,9 @@ fn the_sim_drain_reports_a_resend_as_a_forward() {
     let (s, ..) = non_owner(&clock);
     let rec = forward(1, "again", 0);
     assert!(s.fan_out_queue().push(FanOutItem::Resend(rec.clone())));
+    let drained = s.drain_fan_out_for_sim();
+    assert!(matches!(drained.as_slice(), [SimFanOut::Forward(got)] if *got == rec));
+    assert!(s.fan_out_queue().push(FanOutItem::Relay(rec.clone())));
     let drained = s.drain_fan_out_for_sim();
     assert!(matches!(drained.as_slice(), [SimFanOut::Forward(got)] if *got == rec));
 }
@@ -223,8 +232,8 @@ async fn a_writer_without_max_clock_skew_retains_nothing() {
         .await
         .expect("insert_many");
     s.remove(&keys[2]).await.expect("remove");
-    assert_eq!(s.forwards_retained(), (0, 0));
     assert_eq!(queued(&s).0.len(), 3, "the writes are still forwarded");
+    assert_eq!(s.forwards_retained(), (0, 0));
 }
 
 #[tokio::test]
@@ -233,6 +242,7 @@ async fn a_sealed_queue_retains_nothing_new_and_keeps_older_records() {
     let (s, view, _tx) = non_owner(&clock);
     let keys = unowned_keys(&view, 2);
     s.insert(keys[0], "kept".into()).await.expect("insert");
+    assert_eq!(queued(&s).0.len(), 1);
     let retained = (1, retained_bytes(keys[0], Some("kept")));
     s.fan_out_queue().seal();
 
@@ -244,6 +254,7 @@ async fn a_sealed_queue_retains_nothing_new_and_keeps_older_records() {
             .await
     ));
     assert!(closed(s.remove_many([keys[0]]).await));
+    assert_eq!(queued(&s).0, Vec::<WireRecord>::new(), "nothing was queued");
     assert_eq!(s.forwards_retained(), retained);
 }
 
@@ -254,6 +265,7 @@ async fn a_later_write_of_a_key_supersedes_only_when_versions_settle_it() {
     let key = unowned_keys(&view, 1)[0];
     s.insert(key, "a".into()).await.expect("insert");
     s.insert(key, "bb".into()).await.expect("insert");
+    assert_eq!(queued(&s).0.len(), 2);
     assert_eq!(s.forwards_retained(), (1, retained_bytes(key, Some("bb"))));
 
     let (s, view, _tx, _residency) = skew_shard::<u32>(&clock);
@@ -261,8 +273,10 @@ async fn a_later_write_of_a_key_supersedes_only_when_versions_settle_it() {
     let key = unowned_keys(&view, 1)[0];
     s.insert(key, 1).await.expect("insert");
     s.insert(key, 2).await.expect("insert");
+    queued(&s);
     assert_eq!(s.forwards_retained().0, 2, "both contributions count");
     s.remove(&key).await.expect("remove");
+    queued(&s);
     assert_eq!(s.forwards_retained().0, 1, "a tombstone beats both");
 }
 
@@ -278,8 +292,8 @@ async fn a_full_ledger_forwards_unretained_and_counts_it() {
     s.insert_many([(keys[1], "b".to_string()), (keys[2], "c".to_string())])
         .await
         .expect("insert_many");
-    assert_eq!(s.forwards_retained().0, 1);
     assert_eq!(queued(&s).0.len(), 3);
+    assert_eq!(s.forwards_retained().0, 1);
     assert_eq!(
         counted(
             &counters(&recorder),
@@ -593,11 +607,13 @@ async fn the_forward_wait_and_wake_follow_the_ledger() {
     let keys = unowned_keys(&view, 2);
     assert_eq!(s.next_forward_wait(), None);
     s.insert(keys[0], "one".into()).await.expect("insert");
+    queued(&s);
     tokio::time::timeout(Duration::from_secs(1), s.forward_wake_notified())
         .await
         .expect("the first record wakes the waiter");
     assert_eq!(s.next_forward_wait(), Some(RESEND_POLL));
     s.insert(keys[1], "two".into()).await.expect("insert");
+    queued(&s);
     let second = tokio::time::timeout(Duration::from_millis(20), s.forward_wake_notified()).await;
     assert!(second.is_err(), "a ledger that holds a record wakes nobody");
 }
@@ -649,8 +665,8 @@ async fn a_coalesced_merge_fold_is_retained_once() {
     s.merge(key, 2).await.expect("merge");
     assert_eq!(s.forwards_retained(), (0, 0), "the fold is pending");
     s.flush_all_pending_merges();
-    assert_eq!(s.forwards_retained().0, 1);
     assert_eq!(queued(&s).0.len(), 1);
+    assert_eq!(s.forwards_retained().0, 1);
 }
 
 /// A resolver whose merged value is a slice of a buffer it keeps.
@@ -717,6 +733,7 @@ async fn closing_the_ledger_counts_what_is_left_once() {
         2
     );
     s.insert(keys[2], "c".into()).await.expect("insert");
+    queued(&s);
     assert_eq!(s.forwards_retained(), (0, 0), "a closed ledger takes none");
 }
 
@@ -736,6 +753,7 @@ async fn dropping_an_old_handle_leaves_a_reopened_caches_gauges() {
 
     let (reopened, ..) = non_owner(&clock);
     reopened.insert(keys[1], "b".into()).await.expect("insert");
+    queued(&reopened);
     drop(old);
     assert_eq!(
         gauges.get("sundog_forward_retained", Some("test")),
@@ -925,11 +943,12 @@ async fn the_ledger_registers_its_metrics_once() {
     let keys = unowned_keys(&view, 2);
     let guard = metrics::set_default_local_recorder(&first);
     s.insert(keys[0], "a".into()).await.expect("insert");
+    let mut vers: Vec<Hlc> = queued(&s).0.iter().map(|rec| rec.ver).collect();
     drop(guard);
 
     let guard = metrics::set_default_local_recorder(&later);
     s.insert(keys[1], "b".into()).await.expect("insert");
-    let vers: Vec<Hlc> = queued(&s).0.iter().map(|rec| rec.ver).collect();
+    vers.extend(queued(&s).0.iter().map(|rec| rec.ver));
     let two = NodeId::from(2);
     s.mark_forwards_sent(vec![(vers[0], Awaited::Owners(vec![two]))], 1);
     ShardOps::forward_answered(&s, two, answers(&vers[..1], &[]));
@@ -955,6 +974,7 @@ async fn a_shard_that_retains_nothing_has_no_forward_series() {
     s.insert(owned_key(&view), "a".into())
         .await
         .expect("insert");
+    queued(&s);
     s.mark_forwards_sent(Vec::new(), 1);
     ShardOps::close_forward_ledger(&s);
     let series: Vec<String> = recorder
@@ -966,4 +986,228 @@ async fn a_shard_that_retains_nothing_has_no_forward_series() {
         .filter(|name| name.starts_with("sundog_forward_"))
         .collect();
     assert_eq!(series, Vec::<String>::new());
+}
+
+/// Runs `work` while another thread holds `s`'s ledger lock, and panics if it
+/// does not return until the lock is free.
+fn returns_while_the_ledger_is_held<V>(s: &Shard<u32, V>, work: impl FnOnce() + Send)
+where
+    V: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+{
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let _ledger = s.hold_forward_ledger();
+            locked_tx.send(()).expect("the test waits");
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().expect("the lock is taken");
+        scope.spawn(move || {
+            work();
+            let _ = done_tx.send(());
+        });
+        let returned = done_rx.recv_timeout(Duration::from_secs(10));
+        drop(release_tx);
+        returned.expect("the work returns with the ledger lock held");
+    });
+}
+
+#[test]
+fn a_forwarded_write_takes_no_ledger_lock() {
+    let clock = TestClock::at(START_MS);
+    let (s, view, _tx) = non_owner(&clock);
+    let keys = unowned_keys(&view, 4);
+    returns_while_the_ledger_is_held(&s, || {
+        s.insert_sync(keys[0], "a".into()).expect("insert");
+        s.remove_sync(&keys[1]).expect("remove");
+        futures::executor::block_on(
+            s.insert_many([(keys[2], "b".to_string()), (keys[3], "c".to_string())]),
+        )
+        .expect("insert_many");
+    });
+    assert_eq!(queued(&s).0.len(), 4);
+    assert_eq!(s.forwards_retained().0, 4);
+}
+
+#[test]
+fn retain_forwards_retains_only_what_this_node_stamped() {
+    let clock = TestClock::at(START_MS);
+    let (s, view, _tx) = non_owner(&clock);
+    let keys = unowned_keys(&view, 6);
+    let own = |key: u32| wire_record(key, "v", hlc(START_MS + u64::from(key % 7), 1));
+    let rearm = WireRecord {
+        ver: Hlc {
+            node: NodeId::merge_derived(1),
+            ..own(keys[1]).ver
+        },
+        ..own(keys[1])
+    };
+    let items: Vec<FanOutItem<u32>> = vec![
+        FanOutItem::Forward(own(keys[0])),
+        FanOutItem::Forward(rearm),
+        FanOutItem::Forward(wire_record(keys[2], "v", hlc(START_MS, 99))),
+        FanOutItem::Relay(own(keys[3])),
+        FanOutItem::Resend(own(keys[4])),
+        FanOutItem::HandOff(own(keys[5]), tokio::time::Instant::now()),
+        FanOutItem::Applied(keys[0], hlc(START_MS, 1)),
+    ];
+    s.retain_forwards(&items);
+    assert_eq!(
+        s.forwards_retained(),
+        (1, retained_bytes(keys[0], Some("v")))
+    );
+
+    let unbounded = non_owner(&clock).0.with_max_clock_skew(None);
+    let replicated = Shard::<u32, String>::new(
+        SmolStr::new("test"),
+        Mode::Replicated,
+        NodeId::from(1),
+        u64::MAX,
+        None,
+        None,
+    )
+    .with_max_clock_skew(Some(Duration::from_secs(1)));
+    for none in [&unbounded, &replicated] {
+        returns_while_the_ledger_is_held(none, || none.retain_forwards(&items));
+        assert_eq!(none.forwards_retained(), (0, 0));
+    }
+}
+
+#[tokio::test]
+async fn retain_forwards_leaves_a_version_already_held_alone() {
+    let clock = TestClock::at(START_MS);
+    let (s, view, _tx) = non_owner(&clock);
+    let key = unowned_keys(&view, 1)[0];
+    let rec = wire_record(key, "first", hlc(START_MS, 1));
+    let two = NodeId::from(2);
+    s.retain_forwards(&[FanOutItem::Forward(rec.clone())]);
+    ShardOps::forward_answered(&s, two, answers(&[rec.ver], &[]));
+    assert_eq!(s.forwards_retained().0, 1, "not sent yet");
+
+    let again = wire_record(key, "a longer value", rec.ver);
+    s.retain_forwards(&[FanOutItem::Forward(again)]);
+    assert_eq!(
+        s.forwards_retained(),
+        (1, retained_bytes(key, Some("first")))
+    );
+    s.mark_forwards_sent(vec![(rec.ver, Awaited::Owners(vec![two]))], 1);
+    assert_eq!(s.forwards_retained(), (0, 0), "the answer stands");
+}
+
+#[tokio::test]
+async fn a_relayed_record_is_never_retained() {
+    let clock = TestClock::at(START_MS);
+    let (s, view, _tx) = non_owner(&clock);
+    let key = unowned_keys(&view, 1)[0];
+    let rec = wire_record(key, "mine", hlc(START_MS, 1));
+    s.redirect_to_owners(vec![rec.clone()], "a test");
+    assert_eq!(
+        s.take_and_retain_for_test(),
+        vec![FanOutItem::Relay(rec.clone())]
+    );
+    assert_eq!(s.forwards_retained(), (0, 0));
+
+    s.retain_forwards(&[FanOutItem::Forward(rec.clone())]);
+    assert_eq!(s.forwards_retained().0, 1);
+    s.mark_forwards_sent(vec![(rec.ver, Awaited::Release)], 1);
+    s.redirect_to_owners(vec![rec], "a test");
+    assert_eq!(s.take_and_retain_for_test().len(), 1);
+    assert_eq!(s.forwards_retained(), (0, 0), "released, and relayed");
+}
+
+#[tokio::test]
+async fn two_writes_of_a_key_in_one_backlog_retain_the_newer() {
+    let clock = TestClock::at(START_MS);
+    let (s, view, _tx) = non_owner(&clock);
+    let key = unowned_keys(&view, 1)[0];
+    s.insert(key, "a".into()).await.expect("insert");
+    s.insert(key, "newer".into()).await.expect("insert");
+    let (forwards, _) = queued(&s);
+    assert_eq!(forwards.len(), 2, "both are sent");
+    assert_eq!(
+        s.forwards_retained(),
+        (1, retained_bytes(key, Some("newer")))
+    );
+    s.mark_forwards_sent(vec![(forwards[1].ver, Awaited::Release)], 1);
+    assert_eq!(s.forwards_retained(), (0, 0), "the newer one was held");
+
+    let (s, view, _tx, _residency) = skew_shard::<u32>(&clock);
+    let s = s.with_resolver(Arc::new(SumResolver));
+    let key = unowned_keys(&view, 1)[0];
+    s.insert(key, 1).await.expect("insert");
+    s.insert(key, 2).await.expect("insert");
+    assert_eq!(queued(&s).0.len(), 2);
+    assert_eq!(s.forwards_retained().0, 2, "a merge needs both");
+}
+
+#[tokio::test]
+async fn the_linger_waits_for_a_backlog_the_fan_out_has_not_retained() {
+    let clock = TestClock::at(START_MS);
+    let (s, view, _tx) = non_owner(&clock);
+    let key = unowned_keys(&view, 1)[0];
+    let unacked = ShardOps::forwards_unacked_in_flight;
+    assert!(!unacked(&s));
+    s.insert(key, "queued".into()).await.expect("insert");
+    assert!(unacked(&s), "the queue holds a forward");
+
+    let queue = s.fan_out_queue();
+    let backlog = queue.take_backlog();
+    assert_eq!(s.forwards_retained(), (0, 0));
+    assert!(unacked(&s), "a taken backlog is not retained yet");
+    s.retain_forwards(backlog.items());
+    let items = backlog.into_items();
+    assert!(unacked(&s), "the ledger awaits a first answer");
+    let [FanOutItem::Forward(rec)] = items.as_slice() else {
+        panic!("one forward: {items:?}");
+    };
+    let two = NodeId::from(2);
+    s.mark_forwards_sent(vec![(rec.ver, Awaited::Owners(vec![two]))], 1);
+    ShardOps::forward_answered(&s, two, answers(&[rec.ver], &[]));
+    assert!(!unacked(&s), "answered");
+
+    let unbounded = non_owner(&clock).0.with_max_clock_skew(None);
+    unbounded
+        .insert(key, "queued".into())
+        .await
+        .expect("insert");
+    assert!(!unbounded.fan_out_queue().is_idle());
+    assert!(!unacked(&unbounded), "nothing is retained to wait for");
+}
+
+#[tokio::test]
+async fn a_forward_still_queued_at_close_counts_as_the_fan_out_would() {
+    let recorder = DebuggingRecorder::new();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let clock = TestClock::at(START_MS);
+    let (s, view, _tx) = non_owner(&clock);
+    let keys = unowned_keys(&view, 4);
+    for &key in &keys {
+        s.insert(key, "v".into()).await.expect("insert");
+    }
+    s.insert(keys[3], "newer".into()).await.expect("insert");
+    ShardOps::close_forward_ledger(&s);
+    assert_eq!(s.forwards_retained(), (0, 0));
+    let totals = counters(&recorder);
+    assert_eq!(
+        counted(&totals, "sundog_forward_unconfirmed_total", Some("closed")),
+        4
+    );
+    assert_eq!(counted(&totals, "sundog_forward_unretained_total", None), 0);
+    assert_eq!(queued(&s).0.len(), 5, "the queue keeps its items");
+
+    let (s, view, _tx) = non_owner(&clock);
+    let keys = unowned_keys(&view, 3);
+    s.set_forward_ledger_caps(2, 1024);
+    for &key in &keys {
+        s.insert(key, "v".into()).await.expect("insert");
+    }
+    ShardOps::close_forward_ledger(&s);
+    let totals = counters(&recorder);
+    assert_eq!(
+        counted(&totals, "sundog_forward_unconfirmed_total", Some("closed")),
+        2
+    );
+    assert_eq!(counted(&totals, "sundog_forward_unretained_total", None), 1);
 }

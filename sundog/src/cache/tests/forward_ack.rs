@@ -7,7 +7,9 @@ use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
 
 use super::forwarding_skew::{LEAD_MS, SkewRig};
 use super::*;
+use crate::cluster::fan_out::fan_out_batch;
 use crate::cluster::test_support::feed_mesh_by_hand;
+use crate::store::FanOutItem;
 
 /// Every `sundog_forward_` counter of `cache` that counted something, summed
 /// by name. A snapshot reads the counters out, so each reading holds what was
@@ -39,6 +41,55 @@ pub(super) fn settled_counters(snapshotter: &Snapshotter, cache: &str) -> BTreeM
     counted
 }
 
+/// Waits until `cache` has counted `records` acked, and answers every
+/// `sundog_forward_` counter it counted by then except the resends. A record
+/// counts as acked only if it was retained, so an empty ledger after this is
+/// one the records have left.
+pub(super) async fn acked_reaches(
+    snapshotter: &Snapshotter,
+    cache: &str,
+    records: u64,
+) -> BTreeMap<String, u64> {
+    let mut counted = BTreeMap::new();
+    wait_until(
+        Duration::from_secs(30),
+        "the records are acked",
+        async || {
+            for (name, n) in settled_counters(snapshotter, cache) {
+                *counted.entry(name).or_default() += n;
+            }
+            counted.get("sundog_forward_acked_total") >= Some(&records)
+        },
+    )
+    .await;
+    counted
+}
+
+/// The last value of `cache`'s `sundog_forward_retained` gauge, `None` for a
+/// series that does not exist, after checking that nothing was counted since
+/// the reading before.
+fn retained_gauge(snapshotter: &Snapshotter, cache: &str) -> Option<f64> {
+    let mut retained = None;
+    for (key, .., value) in snapshotter.snapshot().into_vec() {
+        let name = key.key().name();
+        let of_cache = key
+            .key()
+            .labels()
+            .any(|label| label.key() == "cache" && label.value() == cache);
+        if !of_cache || !name.starts_with("sundog_forward_") {
+            continue;
+        }
+        match value {
+            DebugValue::Counter(n) => assert_eq!(n, 0, "{name} counted"),
+            DebugValue::Gauge(v) if name == "sundog_forward_retained" => {
+                retained = Some(v.into_inner());
+            }
+            DebugValue::Gauge(_) | DebugValue::Histogram(_) => {}
+        }
+    }
+    retained
+}
+
 /// Waits until `shard` retains no forwarded record.
 pub(super) async fn ledger_empties<V>(shard: &Arc<Shard<u32, V>>)
 where
@@ -67,16 +118,17 @@ async fn both_owners_answering_empties_the_writers_ledger() {
         .insert_many(keys.iter().map(|&key| (key, format!("v{key}"))))
         .await
         .expect("insert_many returns Ok");
-    assert_eq!(rig.writer.shard.forwards_retained().0, 3);
+    let counted = acked_reaches(&snapshotter, name, 3).await;
     ledger_empties(&rig.writer.shard).await;
 
     for &key in &keys {
         rig.owners_converge_on(key, Some(&format!("v{key}"))).await;
     }
     assert_eq!(
-        settled_counters(&snapshotter, name),
+        counted,
         BTreeMap::from([("sundog_forward_acked_total".to_owned(), 3)])
     );
+    assert_eq!(settled_counters(&snapshotter, name), BTreeMap::new());
     rig.shutdown().await;
 }
 
@@ -145,6 +197,81 @@ async fn a_held_forward_is_answered_only_once_it_applies() {
     rig.shutdown().await;
 }
 
+/// The fan-out task takes a write from the queue, retains it and sends it, so
+/// an owner's answer finds it: the ledger empties and each record counts as
+/// acked, one at a time and in a batch.
+#[tokio::test]
+async fn an_ack_finds_the_record_the_fan_out_took() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let name = "cache-it-forward-ack-found";
+    let rig = SkewRig::open_leading(name, [0, 0, 0]).await;
+    let keys = rig.keys_the_writer_does_not_own(4);
+
+    rig.writer
+        .insert(keys[0], "one".into())
+        .await
+        .expect("insert returns Ok");
+    assert_eq!(
+        acked_reaches(&snapshotter, name, 1).await,
+        BTreeMap::from([("sundog_forward_acked_total".to_owned(), 1)])
+    );
+    ledger_empties(&rig.writer.shard).await;
+
+    rig.writer
+        .insert_many(keys[1..].iter().map(|&key| (key, "more".to_string())))
+        .await
+        .expect("insert_many returns Ok");
+    assert_eq!(
+        acked_reaches(&snapshotter, name, 3).await,
+        BTreeMap::from([("sundog_forward_acked_total".to_owned(), 3)])
+    );
+    ledger_empties(&rig.writer.shard).await;
+    assert_eq!(settled_counters(&snapshotter, name), BTreeMap::new());
+    rig.shutdown().await;
+}
+
+/// A record relayed for another node travels to the owners as a forward does,
+/// and the relaying node keeps no copy of it, one it stamped itself included.
+#[tokio::test]
+async fn a_relayed_record_is_sent_and_not_retained() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let name = "cache-it-forward-ack-relay";
+    let rig = SkewRig::open_leading(name, [0, 0, 0]).await;
+    let key = rig.keys_the_writer_does_not_own(1)[0];
+    let rec = crate::wire::WireRecord {
+        key: encode_key(&key).expect("u32 encodes"),
+        value: Some(
+            postcard::to_stdvec(&"relayed".to_string())
+                .expect("encodes")
+                .into(),
+        ),
+        ver: crate::hlc::Hlc {
+            wall_ms: now_ms(),
+            logical: 0,
+            node: rig.nodes[2].node_id(),
+        },
+        expires_at_ms: None,
+    };
+
+    fan_out_batch(
+        &rig.writer.shard,
+        &rig.nodes[2],
+        &SmolStr::new(name),
+        Mode::distributed(),
+        vec![FanOutItem::Relay(rec)],
+    )
+    .await;
+
+    rig.owners_converge_on(key, Some("relayed")).await;
+    assert_eq!(rig.writer.shard.forwards_retained(), (0, 0));
+    assert_eq!(forward_counters(&snapshotter, name), BTreeMap::new());
+    rig.shutdown().await;
+}
+
 /// Owners that speak no protocol with acknowledgements never answer, so the
 /// writer releases the record once its frames are out, counted nowhere.
 #[tokio::test]
@@ -165,15 +292,20 @@ async fn a_record_whose_owners_all_speak_protocol_10_is_released_uncounted() {
         .insert(key, "skewed".into())
         .await
         .expect("insert returns Ok");
-    assert_eq!(rig.writer.shard.forwards_retained().0, 1);
-    ledger_empties(&rig.writer.shard).await;
+    wait_until(
+        Duration::from_secs(30),
+        "the writer releases the record it sent",
+        async || retained_gauge(&snapshotter, name) == Some(0.0),
+    )
+    .await;
+    assert_eq!(rig.writer.shard.forwards_retained(), (0, 0));
 
     assert!(
         rig.owners
             .iter()
             .all(|cache| cache.shard.forwards_retained() == (0, 0))
     );
-    assert_eq!(forward_counters(&snapshotter, name), BTreeMap::new());
     rig.owners_converge_on(key, Some("skewed")).await;
+    assert_eq!(forward_counters(&snapshotter, name), BTreeMap::new());
     rig.shutdown().await;
 }

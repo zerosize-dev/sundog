@@ -180,8 +180,9 @@ pub trait ShardOps: Send + Sync {
         let _ = (from, answers);
     }
 
-    /// Whether an answer to a record this shard forwarded once is still to be
-    /// expected, which a close waits for. Default: `false`.
+    /// Whether a forwarded write of this shard is still on its way to a first
+    /// answer: queued and not yet retained, or sent once and unanswered. A
+    /// close waits for it. Default: `false`.
     fn forwards_unacked_in_flight(&self) -> bool {
         false
     }

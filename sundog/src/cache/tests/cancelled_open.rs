@@ -596,13 +596,32 @@ async fn a_guard_dropped_with_no_runtime_closes_the_forward_ledger() {
     );
     let (_cancel, _tasks, guard) = register_shard(&cluster, &shard).await;
     shard.insert(1, "one".to_string()).await.expect("forwarded");
-    assert_eq!(shard.forwards_retained().0, 1);
+    assert_eq!(shard.forwards_retained(), (0, 0), "no task has taken it");
 
-    std::thread::spawn(move || drop(guard))
-        .join()
-        .expect("the drop does not panic");
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    std::thread::spawn(move || {
+        metrics::with_local_recorder(&recorder, || drop(guard));
+    })
+    .join()
+    .expect("the drop does not panic");
 
     assert_eq!(shard.forwards_retained(), (0, 0));
+    let closed: Vec<u64> = snapshotter
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .filter(|(key, ..)| key.key().name() == "sundog_forward_unconfirmed_total")
+        .map(|(.., value)| match value {
+            metrics_util::debugging::DebugValue::Counter(n) => n,
+            other => panic!("a counter, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        closed,
+        [1],
+        "the queued forward counts as the ledger closes"
+    );
     cluster.shutdown().await;
 }
 

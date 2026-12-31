@@ -360,7 +360,7 @@ async fn a_held_record_for_a_part_the_view_no_longer_owns_is_forwarded_on_releas
     assert!(
         matches!(
             items.as_slice(),
-            [FanOutItem::Forward(rec)] if rec.key == key_bytes(&key)
+            [FanOutItem::Relay(rec)] if rec.key == key_bytes(&key)
         ),
         "the record goes to the part's current owners: {items:?}"
     );
@@ -386,7 +386,7 @@ async fn a_forward_redirected_by_a_releasing_owner_is_held_by_the_new_owner() {
         "the releasing owner holds nothing"
     );
     let redirected = match releasing.fan_out_queue().drain().as_slice() {
-        [FanOutItem::Forward(rec)] => rec.clone(),
+        [FanOutItem::Relay(rec)] => rec.clone(),
         other => panic!("one redirected forward expected: {other:?}"),
     };
 

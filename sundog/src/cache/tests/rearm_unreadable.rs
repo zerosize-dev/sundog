@@ -48,9 +48,10 @@ fn queued(cache: &Cache<u32, String>) -> Vec<u32> {
         .into_iter()
         .map(|item| match item {
             FanOutItem::Applied(key, _) => key,
-            FanOutItem::Forward(rec) | FanOutItem::Resend(rec) | FanOutItem::HandOff(rec, _) => {
-                postcard::from_bytes(&rec.key).expect("u32 decodes")
-            }
+            FanOutItem::Forward(rec)
+            | FanOutItem::Relay(rec)
+            | FanOutItem::Resend(rec)
+            | FanOutItem::HandOff(rec, _) => postcard::from_bytes(&rec.key).expect("u32 decodes"),
         })
         .collect()
 }

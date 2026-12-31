@@ -1108,7 +1108,12 @@ async fn closing_a_cache_or_shutting_down_closes_its_forward_ledger() {
             .await
             .expect("the writer forwards");
         let shard = Arc::clone(&rig.writer.shard);
-        assert_eq!(shard.forwards_retained().0, 1);
+        wait_until(
+            Duration::from_secs(10),
+            "the writer retains it",
+            async || shard.forwards_retained().0 == 1,
+        )
+        .await;
 
         let SkewRig {
             nodes,

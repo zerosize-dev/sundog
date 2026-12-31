@@ -9,7 +9,7 @@
 use std::future::Future;
 
 /// The records a backlog loop handles between two yields to the runtime.
-pub(super) const TURN_RECORDS: usize = 1024;
+pub(crate) const TURN_RECORDS: usize = 1024;
 
 /// The work a backlog loop has done since it last yielded, in records.
 #[derive(Debug)]

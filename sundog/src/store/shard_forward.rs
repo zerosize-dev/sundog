@@ -12,8 +12,14 @@
 //! its answer to the node in the record's version, and a re-arm forwards under
 //! a merge-derived id that names no member.
 //!
-//! The ledger lock sits above the fan-out queue's locks. A push made under it
-//! takes them, and nothing under the queue takes the ledger.
+//! A local write takes no ledger lock: it queues the record for the fan-out,
+//! which retains it when it takes it from the queue, before it sends it
+//! ([`Shard::retain_forwards`]). A [`FanOutItem::Relay`] is another node's
+//! record, or one already retained, and is never retained.
+//!
+//! The ledger lock sits above the fan-out queue's locks. A resend push and a
+//! close's read of the pending items, both made under it, take them, and
+//! nothing under the queue takes the ledger.
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -70,49 +76,42 @@ where
     K: Hash + Eq + Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
     V: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
 {
-    /// Queues `rec` for the fan-out as a forward and, if an owner's answer can
-    /// name it ([`Shard::retains`]), retains a copy of it until its owners
-    /// answer. `false` once the queue is sealed or closed, with the ledger
-    /// unchanged. The copy shares `rec`'s key and value buffers, which are
-    /// allocations of their own.
-    pub(super) fn queue_forward(&self, rec: WireRecord) -> bool {
-        if !self.retains(&rec) {
-            return self.fan_out.push(FanOutItem::Forward(rec));
-        }
-        let kept = rec.clone();
-        // The push and the retain are one step under this lock: a drain that
-        // takes the item at once finds the record retained.
-        let mut ledger = self.lock_forward_ledger();
-        if !self.fan_out.push(FanOutItem::Forward(rec)) {
-            return false;
-        }
-        self.retain_forwarded(&mut ledger, [kept]);
-        true
-    }
-
-    /// [`Shard::queue_forward`] for many records, queued in one step.
-    pub(super) fn queue_forwards(&self, recs: Vec<WireRecord>) -> bool {
-        let kept: Vec<WireRecord> = recs
-            .iter()
-            .filter(|rec| self.retains(rec))
-            .cloned()
-            .collect();
-        let items = recs.into_iter().map(FanOutItem::Forward);
-        if kept.is_empty() {
-            return self.fan_out.extend(items);
+    /// Retains a copy of each [`FanOutItem::Forward`] record of `items` an
+    /// owner's answer can name ([`Shard::retains`]), under one hold of the
+    /// ledger lock, until its owners answer. The fan-out calls this on what it
+    /// takes from the queue before it sends any of it. A shard that retains
+    /// nothing takes no lock. Each copy shares its record's key and value
+    /// buffers, which are allocations of their own.
+    pub(crate) fn retain_forwards(&self, items: &[FanOutItem<K>]) {
+        let mut forwards = self.retained_forwards(items).peekable();
+        if forwards.peek().is_none() {
+            return;
         }
         let mut ledger = self.lock_forward_ledger();
-        if !self.fan_out.extend(items) {
-            return false;
-        }
-        self.retain_forwarded(&mut ledger, kept);
-        true
+        self.retain_forwarded(&mut ledger, forwards);
     }
 
-    /// Whether the ledger takes `rec`: this shard bounds clock skew, and the
+    /// The copies the ledger takes of `items`.
+    fn retained_forwards<'a>(
+        &'a self,
+        items: &'a [FanOutItem<K>],
+    ) -> impl Iterator<Item = WireRecord> + 'a {
+        items.iter().filter_map(|item| match item {
+            FanOutItem::Forward(rec) if self.retains(rec) => Some(rec.clone()),
+            _ => None,
+        })
+    }
+
+    /// Whether this shard retains forwards at all: it is `Mode::Distributed`,
+    /// so it tracks ownership, and it bounds clock skew.
+    pub(super) fn retains_forwards(&self) -> bool {
+        self.ownership.is_some() && self.max_clock_skew_ms.is_some()
+    }
+
+    /// Whether the ledger takes `rec`: this shard retains forwards, and the
     /// record's version names this node.
     fn retains(&self, rec: &WireRecord) -> bool {
-        self.max_clock_skew_ms.is_some() && rec.ver.node == self.node
+        self.retains_forwards() && rec.ver.node == self.node
     }
 
     /// Retains each of `recs` in `ledger`. A record that does not fit goes out
@@ -281,13 +280,22 @@ where
             .awaiting_first_ack(Instant::now())
     }
 
-    /// Closes the ledger. The first close counts every record left as
+    /// Closes the ledger, after it takes the forwards still queued for the
+    /// fan-out as [`Shard::retain_forwards`] would, so each counts as the
+    /// fan-out would have counted it. A caller that also closes the fan-out
+    /// queue, which drops them, calls this first. The first close counts every
+    /// record left as
     /// `sundog_forward_unconfirmed_total{reason="closed"}` and zeroes the
     /// gauges; a later one does nothing, so the drop of an old handle leaves a
     /// reopened cache's gauges alone.
     pub(super) fn close_forward_ledger_inner(&self) {
         let left = {
             let mut ledger = self.lock_forward_ledger();
+            if self.retains_forwards() {
+                self.fan_out.with_pending(|items| {
+                    self.retain_forwarded(&mut ledger, self.retained_forwards(items));
+                });
+            }
             let Some(left) = ledger.close() else {
                 return;
             };
@@ -347,6 +355,22 @@ where
     pub(crate) fn forwards_retained(&self) -> (usize, usize) {
         let ledger = self.lock_forward_ledger();
         (ledger.len(), ledger.bytes())
+    }
+
+    /// Test-only: what the fan-out task does with a backlog before it sends
+    /// any of it, for a shard no such task drains: takes the queued items,
+    /// retains the forwards among them and returns them all.
+    #[cfg(test)]
+    pub(crate) fn take_and_retain_for_test(&self) -> Vec<FanOutItem<K>> {
+        let items = self.fan_out.drain();
+        self.retain_forwards(&items);
+        items
+    }
+
+    /// Test-only: holds the ledger lock until the returned guard drops.
+    #[cfg(test)]
+    pub(super) fn hold_forward_ledger(&self) -> impl Drop + '_ {
+        self.lock_forward_ledger()
     }
 
     /// Test-only: replaces the ledger with an empty one of these caps.

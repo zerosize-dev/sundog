@@ -236,10 +236,10 @@ async fn apply_remote_batch_forwards_a_record_for_a_releasing_bucket_on_instead_
     let queued = s.fan_out_queue().drain();
     assert_eq!(
         queued,
-        vec![FanOutItem::Forward(rec)],
+        vec![FanOutItem::Relay(rec)],
         "the record is queued for the bucket's current owners"
     );
-    let [FanOutItem::Forward(queued)] = queued.as_slice() else {
+    let [FanOutItem::Relay(queued)] = queued.as_slice() else {
         unreachable!("checked above");
     };
     let within = |bytes: &Bytes| frame.as_ptr_range().contains(&bytes.as_ptr());
@@ -722,9 +722,10 @@ async fn a_distributed_insert_at_the_frame_cap_forwards_and_one_byte_over_is_ref
     let recs: Vec<_> = forwarded
         .into_iter()
         .filter_map(|item| match item {
-            FanOutItem::Forward(rec) | FanOutItem::Resend(rec) | FanOutItem::HandOff(rec, _) => {
-                Some(rec)
-            }
+            FanOutItem::Forward(rec)
+            | FanOutItem::Relay(rec)
+            | FanOutItem::Resend(rec)
+            | FanOutItem::HandOff(rec, _) => Some(rec),
             FanOutItem::Applied(..) => None,
         })
         .collect();

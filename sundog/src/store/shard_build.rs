@@ -487,6 +487,7 @@ where
             .map(|item| match item {
                 FanOutItem::Applied(key, _) => SimFanOut::Applied(key),
                 FanOutItem::Forward(rec)
+                | FanOutItem::Relay(rec)
                 | FanOutItem::Resend(rec)
                 | FanOutItem::HandOff(rec, _) => SimFanOut::Forward(rec),
             })

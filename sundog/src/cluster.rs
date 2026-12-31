@@ -24,7 +24,7 @@ pub(crate) mod rebalance;
 pub(crate) mod state_transfer;
 #[cfg(all(test, not(feature = "sim")))]
 pub(crate) mod test_support;
-mod turns;
+pub(crate) mod turns;
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -656,8 +656,8 @@ impl Cluster {
     /// does, with the same bounded wait for an owner that its view names and
     /// that is missing from the peer table, and the same count, an upper
     /// bound on the loss, of those no owner takes. It then waits up to 1 s,
-    /// once for all caches together, for the answers to the records just
-    /// forwarded.
+    /// once for all caches together, for the forwarded writes the fan-out has
+    /// not taken yet and for the answers to first sends.
     /// A node with [`Mode::Distributed`] caches then reconciles the parts it
     /// owns, folds included, with each live co-owner, retrying a round that
     /// fails or answers `Stale` within that co-owner's share of

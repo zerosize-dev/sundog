@@ -1,22 +1,33 @@
 //! A `Distributed` fan-out toward owners that stay live in gossip but take nothing ends at `fan_out_stall_timeout`.
 
 use super::*;
+use crate::cluster::turns::TURN_RECORDS;
 use crate::net::MsgClass;
 use crate::wire::{Msg, WireRecord};
 
 /// `a`'s `fan_out_stall_timeout` in these tests.
 const STALL_TIMEOUT: Duration = Duration::from_millis(300);
 
+/// [`owners_that_take_nothing_after`] with `a`'s `fan_out_stall_timeout` at
+/// [`STALL_TIMEOUT`].
+async fn owners_that_take_nothing(
+    name: &'static str,
+) -> (Cluster, Cache<u32, String>, u32, [crate::node::NodeId; 2]) {
+    owners_that_take_nothing_after(name, STALL_TIMEOUT).await
+}
+
 /// Three `Distributed` nodes where `b` and `c`, the owners of the key
 /// returned, crashed: `a`'s failure detector never drops them, so they stay
 /// live there while every redial of their data plane fails, and `a`'s
 /// one-slot outboxes toward them are full and no longer drained.
-async fn owners_that_take_nothing(
+async fn owners_that_take_nothing_after(
     name: &'static str,
+    stall_timeout: Duration,
 ) -> (Cluster, Cache<u32, String>, u32, [crate::node::NodeId; 2]) {
     let a_config = ClusterConfig {
         outbox_capacity: 1,
-        fan_out_stall_timeout: STALL_TIMEOUT,
+        fan_out_stall_timeout: stall_timeout,
+        max_clock_skew: Some(Duration::from_secs(1)),
         phi_threshold: 1_000.0,
         ..loopback_config()
     };
@@ -141,4 +152,44 @@ async fn shutdown_completes_while_the_owners_of_queued_writes_take_nothing() {
     tokio::time::timeout(Duration::from_secs(30), a.shutdown())
         .await
         .expect("shutdown completes with the owners still taking nothing");
+}
+
+/// The fan-out task retains every forward of a backlog before it sends any of
+/// it: with more owned writes queued ahead of the forwards than one turn
+/// holds, and the first turn's sends blocked on owners that take nothing, the
+/// forwards are all retained.
+#[tokio::test]
+async fn a_backlog_is_retained_before_any_of_it_is_sent() {
+    let stall = Duration::from_secs(15);
+    let (a, cache_a, _key, _owners) =
+        owners_that_take_nothing_after("cache-it-fan-out-stall-retain", stall).await;
+    let me = a.node_id();
+    let owns = |key: &u32| cache_a.owners_of(key).contains(&me);
+    let owned: Vec<u32> = (0..100_000u32)
+        .filter(|key| owns(key))
+        .take(TURN_RECORDS + 1)
+        .collect();
+    let forwarded: Vec<u32> = (0..100_000u32).filter(|key| !owns(key)).take(8).collect();
+
+    let started = tokio::time::Instant::now();
+    // No await, so the whole backlog is queued before the task takes it.
+    for &key in owned.iter().chain(&forwarded) {
+        cache_a
+            .shard
+            .insert_sync(key, "v".to_string())
+            .expect("insert");
+    }
+    wait_until(
+        stall,
+        "every forward of the backlog is retained",
+        async || cache_a.shard.forwards_retained().0 == forwarded.len(),
+    )
+    .await;
+    assert!(
+        started.elapsed() < stall,
+        "the first turn is still sending: {:?}",
+        started.elapsed()
+    );
+
+    a.crash().await;
 }

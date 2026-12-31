@@ -299,7 +299,8 @@ release without acknowledgements is in the cluster, wait for
 `sundog_clock_skew_held` to read 0 before stopping a node for an upgrade or a
 rollback: the hand-off of its held forwards goes to owners that may be older
 and drop it, and no older writer retains them. Between nodes that acknowledge,
-wait for `sundog_forward_retained` to read 0 on the node before stopping it.
+wait for both `sundog_fan_out_backlog` and `sundog_forward_retained` to read 0
+on the node before stopping it.
 No other write is affected: `Replicated` writes, anti-entropy pushes and
 transfers to an older node keep the sender's copy.
 

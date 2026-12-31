@@ -418,9 +418,10 @@ where
 /// The seal applies the folds still pending in a merge-coalesce window first,
 /// so they join that backlog, then hands it the forwards held for clock skew,
 /// so the other owners take them over. Before the tasks are cancelled it waits
-/// up to [`FORWARD_CLOSE_LINGER`] for the answers to the records it has just
-/// forwarded ([`linger_for_acks`]). The forward ledger closes once no task
-/// runs, and the name is freed last, after the spill tier has closed.
+/// up to [`FORWARD_CLOSE_LINGER`] for the forwarded writes the fan-out has not
+/// taken yet and for the answers to first sends ([`linger_for_acks`]). The
+/// forward ledger closes once no task runs and before the fan-out queue
+/// closes, and the name is freed last, after the spill tier has closed.
 pub(super) async fn tear_down<K, V>(
     cluster: &Cluster,
     shard: &Arc<Shard<K, V>>,
@@ -460,15 +461,17 @@ where
     V: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
 {
     /// Frees the name without waiting for anything: cancels the tasks, closes
-    /// the fan-out queue, the forward ledger and the spill tier without a
+    /// the forward ledger, the fan-out queue and the spill tier without a
     /// checkpoint, and removes
     /// the cache from the cluster. For a drop that has no runtime to run
     /// [`tear_down`] on, and for an `open` that fails before it starts a task.
     /// The name is free when this returns.
     fn release(&self) {
         self.cancel.cancel();
-        self.shard.fan_out_queue().close();
+        // The ledger first: it counts the forwards the queue still holds,
+        // which closing the queue drops.
         self.shard.close_forward_ledger();
+        self.shard.fan_out_queue().close();
         self.shard.close_spill();
         self.cluster.forget_cache(self.shard.name(), &self.shard);
     }

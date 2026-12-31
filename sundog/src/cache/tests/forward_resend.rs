@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use metrics_util::debugging::DebuggingRecorder;
+use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 
 use super::forward_ack::{forward_counters, ledger_empties, settled_counters};
 use super::forwarding_skew::{LEAD_MS, LONG_TTL, SkewRig};
@@ -201,7 +201,12 @@ async fn a_resend_after_the_writer_became_an_owner_applies_locally_and_waits_for
         .insert(key, "kept".into())
         .await
         .expect("insert returns Ok");
-    assert_eq!(rig.writer.shard.forwards_retained().0, 1);
+    wait_until(
+        Duration::from_secs(10),
+        "the writer retains it",
+        async || rig.writer.shard.forwards_retained().0 == 1,
+    )
+    .await;
     assert_eq!(rig.writer.get(&key).await, None, "a non-owner stores none");
 
     let SkewRig {
@@ -326,6 +331,9 @@ async fn close_waits_for_acks_in_flight_and_not_for_held_records() {
 /// A shutdown waits one linger for all its caches together, not one each.
 #[tokio::test]
 async fn a_shutdown_waits_once_for_all_caches() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
     let name = "cache-it-resend-shutdown-once";
     let cluster = Cluster::builder(name)
         .seeds(std::iter::empty())
@@ -344,23 +352,47 @@ async fn a_shutdown_waits_once_for_all_caches() {
         .collect();
     for (shard, key) in &shards {
         shard.insert(*key, "v".into()).await.expect("forwarded");
+        shard.take_and_retain_for_test();
         assert_eq!(shard.forwards_retained().0, 1);
     }
 
     let started = tokio::time::Instant::now();
-    let shutdown = tokio::spawn(cluster.shutdown());
-    wait_until(Duration::from_secs(10), "both ledgers close", async || {
-        shards
-            .iter()
-            .all(|(shard, _)| shard.forwards_retained() == (0, 0))
-    })
-    .await;
+    cluster.shutdown().await;
     let took = started.elapsed();
     assert!(
         took >= FORWARD_CLOSE_LINGER && took < FORWARD_CLOSE_LINGER * 19 / 10,
         "one linger for both caches: {took:?}"
     );
-    shutdown.await.expect("the shutdown does not panic");
+    for (shard, _) in &shards {
+        assert_eq!(shard.forwards_retained(), (0, 0));
+    }
+    // One snapshot, since a reading takes the counters of every cache out.
+    let mut closed: Vec<(String, u64)> = snapshotter
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .filter(|(key, ..)| key.key().name() == "sundog_forward_unconfirmed_total")
+        .map(|(key, .., value)| {
+            let cache = key
+                .key()
+                .labels()
+                .find(|label| label.key() == "cache")
+                .map(|label| label.value().to_owned())
+                .expect("a cache label");
+            match value {
+                DebugValue::Counter(n) => (cache, n),
+                other => panic!("a counter, got {other:?}"),
+            }
+        })
+        .collect();
+    closed.sort_unstable();
+    assert_eq!(
+        closed,
+        [
+            ("resend-once-a".to_owned(), 1),
+            ("resend-once-b".to_owned(), 1)
+        ]
+    );
 }
 
 /// The resend task wakes for the first retained record, queues a resend of
@@ -373,7 +405,7 @@ async fn the_ledger_task_ends_on_cancel() {
     // The task parks on an empty ledger before the record enters it.
     tokio::time::sleep(Duration::from_millis(50)).await;
     shard.insert(key, "v".into()).await.expect("forwarded");
-    let forwards = shard.fan_out_queue().drain();
+    let forwards = shard.take_and_retain_for_test();
     let sent: Vec<_> = forwards
         .iter()
         .map(|item| match item {

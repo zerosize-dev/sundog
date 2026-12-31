@@ -41,8 +41,8 @@ All notable changes to this project are documented in this file. Format follows
 - **Wire protocol 11.** A node sends acknowledgements and resends only to
   peers of protocol 11 or later, and a writer does not wait for older owners,
   so a release interoperates with the one before it.
-- **`Cache::close` and `Cluster::shutdown` wait up to 1 s** for the answers to
-  forwarded records just sent.
+- **`Cache::close` and `Cluster::shutdown` wait up to 1 s** for forwarded
+  writes still queued and for the answers to forwarded records just sent.
 - **CI runs on Linux runners only.** `ci.yml` has no job on a macOS or
   Windows runner. The removed `os-matrix` job ran the workspace suite, the
   simulation suite and the `spill` suite on both. GitHub cancels a job that

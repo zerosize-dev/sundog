@@ -247,7 +247,10 @@ pub(crate) async fn forward_crash_pin(metrics_addr: SocketAddr) {
         .await
         .expect("the batch is taken");
     let labels = [("cache", NAME)];
-    let body = scrape_metrics(metrics_addr).await.expect("scrape");
+    let (_, body) = await_value(metrics_addr, "sundog_forward_retained", &labels, |v| {
+        v >= 3.0
+    })
+    .await;
     assert_eq!(
         scraped_metric_value(&body, "sundog_forward_retained", &labels),
         Some(3.0),
@@ -357,7 +360,16 @@ pub(crate) async fn forward_full_pin(metrics_addr: SocketAddr) {
     }
     assert!(retained < WRITES, "the cap refuses some of the writes");
     let labels = [("cache", NAME)];
-    let body = scrape_metrics(metrics_addr).await.expect("scrape");
+    // Every write the ledger does not hold counts, so the count reaches its
+    // value once the fan-out has taken them all.
+    let unretained = as_value(WRITES - retained);
+    let (_, body) = await_value(
+        metrics_addr,
+        "sundog_forward_unretained_total",
+        &labels,
+        |v| v >= unretained,
+    )
+    .await;
     for (metric, want) in [
         ("sundog_forward_unretained_total", WRITES - retained),
         ("sundog_forward_retained", retained),

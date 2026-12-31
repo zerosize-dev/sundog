@@ -30,7 +30,7 @@ use self::owner_send::{
     FrameKind, OwnerFrame, frames_by_owner, hand_off_wait, lost_writes, owner_wait, send_to_owner,
 };
 use super::forward_ack::{acknowledge, awaited_owners, takes_resends};
-use super::turns::in_turns;
+use super::turns::{TURN_RECORDS, in_turns};
 use super::{Cluster, group_in_order};
 use crate::hlc::Hlc;
 use crate::net::{
@@ -39,8 +39,8 @@ use crate::net::{
 use crate::node::NodeId;
 use crate::ownership::OwnershipView;
 use crate::store::{
-    Awaited, FanOutItem, FanOutQueue, FanOutRecords, ForwardAnswers, Mode, PartId, Shard, ShardOps,
-    encode_key, newest_per_backlog, newest_per_key,
+    Awaited, Backlog, FanOutItem, FanOutQueue, FanOutRecords, ForwardAnswers, Mode, PartId, Shard,
+    ShardOps, encode_key, newest_per_backlog, newest_per_key,
 };
 use crate::wire::{self, Msg, WireRecord};
 
@@ -57,7 +57,9 @@ use crate::wire::{self, Msg, WireRecord};
 /// [`turns`](super::turns)). See [`FanOutQueue`] for why nothing drops for
 /// arriving too fast.
 ///
-/// [`TURN_RECORDS`]: super::turns::TURN_RECORDS
+/// Before any of a backlog is sent, its forwards are retained
+/// ([`retain_backlog`]), so no owner answers for a record the ledger has not
+/// seen.
 pub(crate) async fn fan_out_task<K, V>(
     shard: Arc<Shard<K, V>>,
     cluster: Cluster,
@@ -75,20 +77,43 @@ pub(crate) async fn fan_out_task<K, V>(
         // forwarded, before this task ends. Cancellation is observed between
         // backlogs, and one last drain covers what arrived after the final
         // wake-up.
-        let items = tokio::select! {
+        let backlog = tokio::select! {
             biased;
             () = cancel.cancelled() => break,
-            () = queue.wait_nonempty() => queue.drain(),
+            () = queue.wait_nonempty() => queue.take_backlog(),
         };
+        let items = retain_backlog(&shard, backlog).await;
         in_turns(newest_per_backlog(items), |turn| {
             fan_out_batch(&shard, &cluster, &cache_name, mode, turn)
         })
         .await;
     }
-    in_turns(newest_per_backlog(queue.drain()), |turn| {
+    let items = retain_backlog(&shard, queue.take_backlog()).await;
+    in_turns(newest_per_backlog(items), |turn| {
         fan_out_batch(&shard, &cluster, &cache_name, mode, turn)
     })
     .await;
+}
+
+/// Retains the forwards of a whole taken backlog
+/// ([`Shard::retain_forwards`]) before any of it is sent, [`TURN_RECORDS`]
+/// items per hold of the ledger lock with a yield between holds, then gives
+/// the items out. The queue is not idle until the last of them is retained.
+async fn retain_backlog<K, V>(
+    shard: &Shard<K, V>,
+    backlog: Backlog<'_, FanOutItem<K>>,
+) -> Vec<FanOutItem<K>>
+where
+    K: Hash + Eq + Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+    V: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+{
+    for (i, chunk) in backlog.items().chunks(TURN_RECORDS).enumerate() {
+        if i > 0 {
+            tokio::task::yield_now().await;
+        }
+        shard.retain_forwards(chunk);
+    }
+    backlog.into_items()
 }
 
 /// One [`group_by_owner_set`] group: `records`, all sharing `owners` as
@@ -620,7 +645,7 @@ pub(crate) async fn fan_out_batch<K, V>(
     for item in notified {
         match item {
             FanOutItem::Applied(key, ver) => applied.push((key, ver)),
-            FanOutItem::Forward(rec) => forwarded.push(rec),
+            FanOutItem::Forward(rec) | FanOutItem::Relay(rec) => forwarded.push(rec),
             FanOutItem::Resend(rec) => resent.push(rec),
             FanOutItem::HandOff(rec, at) => {
                 handed.push(rec);

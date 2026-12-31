@@ -15,8 +15,8 @@ use crate::node::NodeId;
 use crate::store::{Awaited, ForwardAnswers, ShardOps};
 use crate::wire::{self, FORWARD_ACK_BATCH, ForwardAckId, Msg};
 
-/// The longest a closing cache or cluster waits for the answers to the records
-/// it has just forwarded.
+/// The longest a closing cache or cluster waits for the forwarded writes its
+/// fan-out has not taken yet and for the answers to first sends.
 pub(crate) const FORWARD_CLOSE_LINGER: Duration = Duration::from_secs(1);
 
 /// How often the wait for those answers looks at the shards.
@@ -150,7 +150,8 @@ pub(crate) fn acknowledge(
     }
 }
 
-/// Waits while any of `shards` expects the answer to a first send
+/// Waits while any of `shards` has forwarded writes its fan-out has not taken
+/// yet or expects the answer to a first send
 /// ([`ShardOps::forwards_unacked_in_flight`]), at most `budget` over all of
 /// them together.
 pub(crate) async fn linger_for_acks(shards: &[Arc<dyn ShardOps>], budget: Duration) {
@@ -278,11 +279,11 @@ mod tests {
         (Arc::new(shard), keys)
     }
 
-    /// The versions of the forwards `shard` has queued.
+    /// The versions of the forwards `shard` has queued, retained as its fan-out
+    /// task would retain them.
     fn queued(shard: &Shard<u32, String>) -> Vec<Hlc> {
         shard
-            .fan_out_queue()
-            .drain()
+            .take_and_retain_for_test()
             .iter()
             .filter_map(|item| match item {
                 FanOutItem::Forward(rec) => Some(rec.ver),

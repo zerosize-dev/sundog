@@ -1558,10 +1558,11 @@ where
     /// since an owner that received the same forward from the writer holds
     /// its own copy.
     ///
-    /// A `Mode::Distributed` close waits up to 1 s for the owners' answers to
-    /// records it has sent for the first time and not heard of. It does not
-    /// wait for a record sent longer ago, such as one an owner holds for clock
-    /// skew. The records still retained then are given up, counted in
+    /// A `Mode::Distributed` close waits up to 1 s for the forwarded writes its
+    /// fan-out has not taken yet and for the owners' answers to records it has
+    /// sent for the first time and not heard of. It does not wait for a record
+    /// sent longer ago, such as one an owner holds for clock skew. The records
+    /// still retained then are given up, counted in
     /// `sundog_forward_unconfirmed_total{cache, reason="closed"}`.
     ///
     /// Closing is idempotent: a close from another clone, or from

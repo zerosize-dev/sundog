@@ -526,7 +526,10 @@ fn queued_writes(shard: &Shard<u32, PnCounter>) -> Vec<(u32, Hlc)> {
             .into_iter()
             .map(|item| match item {
                 FanOutItem::Applied(key, ver) => (key, ver),
-                FanOutItem::Forward(_) | FanOutItem::Resend(_) | FanOutItem::HandOff(..) => {
+                FanOutItem::Forward(_)
+                | FanOutItem::Relay(_)
+                | FanOutItem::Resend(_)
+                | FanOutItem::HandOff(..) => {
                     unreachable!("a local write queues as applied")
                 }
             })
@@ -1318,12 +1321,12 @@ mod acknowledging {
             .find(|key| !wide.owns(PartId::of_key(&encode_key(key).expect("encodes"))))
             .expect("a key this node does not own");
         shard.insert(key, "v".into()).await.expect("forwarded");
+        let items = shard.take_and_retain_for_test();
         assert_eq!(shard.forwards_retained().0, 1);
         view_tx
             .send(Arc::new(OwnershipView::compute(me, vec![me], k)))
             .expect("receiver alive");
 
-        let items = shard.fan_out_queue().drain();
         fan_out_batch(&shard, &cluster, &name, Mode::distributed(), items).await;
 
         assert_eq!(shard.get(&key).await.as_deref(), Some("v"));
@@ -1339,6 +1342,57 @@ mod acknowledging {
             })
             .sum();
         assert_eq!(acked, 1);
+        cluster.shutdown().await;
+    }
+
+    /// A forward still queued when the task is cancelled is retained by the
+    /// final drain before it is sent.
+    #[tokio::test]
+    async fn the_final_drain_retains_the_forwards_it_takes() {
+        let name = SmolStr::new("cluster-it-fan-out-final-drain");
+        let cluster = Cluster::builder(name.as_str())
+            .seeds(std::iter::empty())
+            .config(loopback_config())
+            .build()
+            .await
+            .expect("cluster builds");
+        let me = cluster.node_id();
+        let k = NonZeroU8::new(2).expect("nonzero");
+        let (tracker, view_tx) =
+            OwnershipTracker::seed(me, &[], &std::collections::HashMap::new(), &name, k);
+        let view = Arc::new(OwnershipView::compute(
+            me,
+            vec![me, NodeId::from(77), NodeId::from(78)],
+            k,
+        ));
+        view_tx.send(Arc::clone(&view)).expect("receiver alive");
+        let shard = Arc::new(
+            Shard::<u32, String>::new(name.clone(), Mode::distributed(), me, u64::MAX, None, None)
+                .with_max_clock_skew(Some(Duration::from_secs(1)))
+                .with_ownership(tracker, Arc::new(ResidencySet::new())),
+        );
+        let keys = (0u32..100_000)
+            .filter(|key| !view.owns(PartId::of_key(&encode_key(key).expect("encodes"))))
+            .take(3);
+        for key in keys {
+            shard.insert(key, "v".into()).await.expect("forwarded");
+        }
+        assert_eq!(shard.forwards_retained().0, 0, "nothing has taken them");
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        fan_out_task(
+            Arc::clone(&shard),
+            cluster.clone(),
+            shard.fan_out_queue(),
+            name,
+            Mode::distributed(),
+            cancel,
+        )
+        .await;
+
+        assert_eq!(shard.fan_out_queue().len(), 0);
+        assert_eq!(shard.forwards_retained().0, 3);
         cluster.shutdown().await;
     }
 
@@ -1489,8 +1543,7 @@ mod acknowledging {
                 .expect("a key this node does not own");
             shard.insert(key, "v".into()).await.expect("forwarded");
             let resends: Vec<FanOutItem<u32>> = shard
-                .fan_out_queue()
-                .drain()
+                .take_and_retain_for_test()
                 .into_iter()
                 .map(|item| match item {
                     FanOutItem::Forward(rec) => FanOutItem::Resend(rec),
@@ -1570,7 +1623,7 @@ mod acknowledging {
                 .find(|key| !wide.owns(PartId::of_key(&encode_key(key).expect("encodes"))))
                 .expect("a key this node does not own");
             shard.insert(key, "v".into()).await.expect("forwarded");
-            let ver = match shard.fan_out_queue().drain().as_slice() {
+            let ver = match shard.take_and_retain_for_test().as_slice() {
                 [FanOutItem::Forward(rec)] => rec.ver,
                 other => panic!("one forward, got {other:?}"),
             };

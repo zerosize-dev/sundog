@@ -1558,8 +1558,7 @@ async fn forwarded_to_peer(rig: &AckRig, key: u32) -> ForwardAckId {
     rig.shard.insert(key, "w".into()).await.expect("forwarded");
     let ver = rig
         .shard
-        .fan_out_queue()
-        .drain()
+        .take_and_retain_for_test()
         .into_iter()
         .find_map(|item| match item {
             FanOutItem::Forward(rec) => Some(rec.ver),
