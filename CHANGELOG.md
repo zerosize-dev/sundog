@@ -10,7 +10,7 @@ All notable changes to this project are documented in this file. Format follows
 - **Forwarded writes are acknowledged and resent.** A `Mode::Distributed` node
   that writes a key it does not own retains a copy in memory, at most 65,536
   records and 32 MiB per shard, counting each record's key, value and 128 bytes,
-  until every owner of the part it sent the record to has applied or refused
+  until every owner of the part it sent the record to has settled or refused
   it. It sends an unanswered record again when its ownership view changes, or
   after a backoff of 2 s doubling to 60 s. A receiver applies a resend only
   within `tombstone_ttl` less twice `max_clock_skew` of the record's stamp, and
@@ -26,7 +26,8 @@ All notable changes to this project are documented in this file. Format follows
   `sundog_forward_resends_total{cache}`,
   `sundog_forward_unconfirmed_total{cache, reason}`,
   `sundog_forward_unretained_total{cache}` and
-  `sundog_forward_stale_dropped_total{cache}`.
+  `sundog_forward_stale_dropped_total{cache}`. `sundog_fan_out_backlog{cache}`
+  counts a backlog the fan-out has taken until it is retained.
 - **The bench measures moka and embedded Olric.** `sundog-bench` has two more
   in-process targets: `moka`, a `moka::sync::Cache` with no capacity bound,
   and `olric-embedded`, one Olric node embedded in the Go program in

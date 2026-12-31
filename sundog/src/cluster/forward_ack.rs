@@ -62,6 +62,13 @@ pub(super) fn acks_by_writer(answers: &ForwardAnswers) -> Vec<WriterAcks> {
     groups
 }
 
+/// Whether a [`Msg::ForwardAck`] of `acks` settled ids and `refused` refused
+/// ones holds at most [`FORWARD_ACK_BATCH`] ids, the most a receiver takes.
+/// Pure; unit tested directly.
+pub(super) const fn ack_frame_fits(acks: usize, refused: usize) -> bool {
+    acks.saturating_add(refused) <= FORWARD_ACK_BATCH
+}
+
 /// The answers a [`Msg::ForwardAck`] of `acks` and `refused` gives for the
 /// records `writer` stamped. Pure; unit tested directly.
 pub(super) fn answers_of(
@@ -232,6 +239,22 @@ mod tests {
             vec![(FORWARD_ACK_BATCH, 0), (0, 3)],
             "a frame holds at most FORWARD_ACK_BATCH ids of both lists"
         );
+    }
+
+    /// A frame fits while its two lists together hold at most the batch bound,
+    /// and a sum past `usize::MAX` does not wrap into range.
+    #[test]
+    fn an_ack_frame_fits_up_to_the_batch_bound() {
+        assert!(ack_frame_fits(0, 0));
+        assert!(ack_frame_fits(FORWARD_ACK_BATCH, 0));
+        assert!(ack_frame_fits(0, FORWARD_ACK_BATCH));
+        assert!(ack_frame_fits(FORWARD_ACK_BATCH - 1, 1));
+        assert!(!ack_frame_fits(FORWARD_ACK_BATCH, 1));
+        assert!(!ack_frame_fits(1, FORWARD_ACK_BATCH));
+        assert!(!ack_frame_fits(FORWARD_ACK_BATCH + 1, 0));
+        assert!(!ack_frame_fits(0, FORWARD_ACK_BATCH + 1));
+        assert!(!ack_frame_fits(usize::MAX, 1));
+        assert!(!ack_frame_fits(1, usize::MAX));
     }
 
     /// The ids of a frame name versions the writer stamped, each list kept

@@ -11,7 +11,7 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::forward_ack::{acknowledge, answers_of};
+use super::forward_ack::{ack_frame_fits, acknowledge, answers_of};
 use super::turns::{TurnBudget, run_fills_turn};
 use super::{InboundActivity, ShardRegistry, ShardRegistryExt, fan_out};
 use crate::net::{InboundMsg, Mesh, OutFrame, batch_forward};
@@ -286,7 +286,9 @@ fn route_forward(
 /// held records go back to their writers ([`acknowledge`]). A `ForwardResend`
 /// joins a forward run with every record held, after the records too stale to
 /// apply ([`ShardOps::fresh_resends`]) are answered as refused. A
-/// `ForwardAck` is the sender's answer for records this node forwarded. A
+/// `ForwardAck` is the sender's answer for records this node forwarded; one
+/// that holds more than [`FORWARD_ACK_BATCH`](crate::wire::FORWARD_ACK_BATCH)
+/// ids is dropped whole (see [`ack_frame_fits`]). A
 /// `ForwardBatch`
 /// under a stale view hash is handed to the [`Reforwarder`], which sends it
 /// on to its records' current owners from a lane per peer, then applied like
@@ -429,12 +431,23 @@ pub(super) async fn inbound_loop(
                     acks,
                     refused,
                 } => {
+                    let ids = acks.len().saturating_add(refused.len());
+                    if !ack_frame_fits(acks.len(), refused.len()) {
+                        tracing::debug!(
+                            %cache,
+                            %from,
+                            ids,
+                            "forward ack over the batch bound; dropped"
+                        );
+                        turn.spend(1).await;
+                        continue;
+                    }
                     if let Some(shard) = burst_shard(&mut shard_cache, &shards, &cache) {
                         shard.forward_answered(from, answers_of(self_node, &acks, &refused));
                     } else {
                         tracing::trace!(%cache, %from, "forward ack for unknown cache; dropped");
                     }
-                    turn.spend(acks.len() + refused.len()).await;
+                    turn.spend(ids).await;
                 }
                 Msg::Invalidate { cache, key, ver } => {
                     if let Some(run) = pending.take() {

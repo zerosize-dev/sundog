@@ -1211,3 +1211,159 @@ async fn a_forward_still_queued_at_close_counts_as_the_fan_out_would() {
     );
     assert_eq!(counted(&totals, "sundog_forward_unretained_total", None), 1);
 }
+
+/// A record of node 99's `value` for `key`, a counter contribution stamped
+/// `lead_ms` past [`START_MS`].
+fn contribution(key: u32, value: &PnCounter, lead_ms: u64) -> WireRecord {
+    WireRecord {
+        key: key_bytes(&key),
+        value: Some(Bytes::from(postcard::to_stdvec(value).expect("encodes"))),
+        ver: hlc(START_MS + lead_ms, 99),
+        expires_at_ms: None,
+    }
+}
+
+/// Applies `rec` as an owner applies a resend, and answers what it says of it.
+async fn resent<V>(s: &Shard<u32, V>, rec: &WireRecord) -> ForwardAnswers
+where
+    V: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+{
+    let (fresh, stale) = ShardOps::fresh_resends(s, vec![rec.clone()]);
+    assert_eq!(stale, Vec::<Hlc>::new(), "within the freshness window");
+    ShardOps::apply_forward_run_settling(s, fresh, Vec::new()).await
+}
+
+/// Sweeps `s` with `clock` past `deadline_ms`, which leaves `key` absent.
+async fn expire_and_sweep<V>(s: &Shard<u32, V>, clock: &TestClock, key: u32, deadline_ms: u64)
+where
+    V: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+{
+    clock.set(deadline_ms + 100);
+    ShardOps::run_pending_tasks(s).await;
+    assert!(s.get(&key).await.is_none(), "the entry expired");
+}
+
+/// A merging cache keeps no tombstone for an expired entry, so a resent
+/// contribution finds nothing stored and starts a value again, with the resent
+/// record's own expiry.
+#[tokio::test]
+async fn a_resent_contribution_starts_a_value_again_once_its_entry_has_expired() {
+    let clock = TestClock::at(START_MS);
+    let (s, view, _tx, _residency) = skew_shard::<PnCounter>(&clock);
+    let s = s
+        .with_resolver(Arc::new(PnCounterResolver))
+        .with_tombstone_ttl(TOMBSTONE_TTL);
+    let key = owned_key(&view);
+    let five = contribution(
+        key,
+        &PnCounter::local_delta(WriterId::new(NodeId::from(99), 1), 5),
+        0,
+    );
+    ShardOps::apply_forward_run_settling(&s, vec![five.clone()], Vec::new()).await;
+    let one = WireRecord {
+        expires_at_ms: Some(START_MS + 100),
+        ..contribution(
+            key,
+            &PnCounter::local_delta(WriterId::new(NodeId::from(98), 1), 1),
+            1,
+        )
+    };
+    ShardOps::apply_forward_run_settling(&s, vec![one], Vec::new()).await;
+    assert_eq!(s.get(&key).await.map(|c| c.value()), Some(6));
+
+    expire_and_sweep(&s, &clock, key, START_MS + 100).await;
+    assert_eq!(s.tombstone_count(), 0);
+
+    assert_eq!(resent(&s, &five).await, answers(&[five.ver], &[]));
+    assert_eq!(s.get(&key).await.map(|c| c.value()), Some(5));
+    assert_eq!(s.ttl_of(&key), Some(Ttl::Never));
+}
+
+/// Under a resolver that orders by version alone, the expiry tombstone carries
+/// the newer put's version, so the older resent put loses to it and is
+/// answered settled.
+#[tokio::test]
+async fn a_resent_put_stays_out_once_its_key_has_expired() {
+    let clock = TestClock::at(START_MS);
+    let (s, view, _tx) = non_owner(&clock);
+    let key = owned_key(&view);
+    let first = forward(key, "first", 0);
+    let newer = WireRecord {
+        expires_at_ms: Some(START_MS + 100),
+        ..forward(key, "newer", 10)
+    };
+    ShardOps::apply_forward_run_settling(&s, vec![first.clone()], Vec::new()).await;
+    ShardOps::apply_forward_run_settling(&s, vec![newer], Vec::new()).await;
+
+    expire_and_sweep(&s, &clock, key, START_MS + 100).await;
+    assert_eq!(s.tombstone_count(), 1, "the expiry tombstone");
+
+    assert_eq!(resent(&s, &first).await, answers(&[first.ver], &[]));
+    assert_eq!(s.get(&key).await, None);
+}
+
+/// A resolver that reads values: the greater value bytes win, whatever the
+/// versions.
+#[derive(Debug, Clone, Copy, Default)]
+struct GreaterValueResolver;
+
+impl ConflictResolver for GreaterValueResolver {
+    fn winner(&self, _key: &[u8], a: RecordView<'_>, b: RecordView<'_>) -> Winner {
+        if a.value >= b.value {
+            Winner::A
+        } else {
+            Winner::B
+        }
+    }
+}
+
+/// Under a resolver that reads values, the expired winner can carry a lower
+/// version than a record it outranked, and that record resent is newer than
+/// the expiry tombstone, so it is stored.
+#[tokio::test]
+async fn a_resent_put_above_an_expired_winners_version_is_stored_again() {
+    let clock = TestClock::at(START_MS);
+    let (s, view, _tx) = non_owner(&clock);
+    let s = s.with_resolver(Arc::new(GreaterValueResolver));
+    let key = owned_key(&view);
+    let winner = WireRecord {
+        expires_at_ms: Some(START_MS + 100),
+        ..forward(key, "zz", 0)
+    };
+    let outranked = forward(key, "aa", 10);
+    ShardOps::apply_forward_run_settling(&s, vec![winner], Vec::new()).await;
+    ShardOps::apply_forward_run_settling(&s, vec![outranked.clone()], Vec::new()).await;
+    assert_eq!(s.get(&key).await.as_deref(), Some("zz"));
+
+    expire_and_sweep(&s, &clock, key, START_MS + 100).await;
+    assert_eq!(s.tombstone_count(), 1, "the expiry tombstone");
+
+    assert_eq!(resent(&s, &outranked).await, answers(&[outranked.ver], &[]));
+    assert_eq!(s.get(&key).await.as_deref(), Some("aa"));
+}
+
+/// An owner applies a resend into a part it has not finished pulling, and
+/// serves it until the delete made since arrives, which then outranks it.
+#[tokio::test]
+async fn a_resend_into_a_part_still_pulling_is_stored_until_its_delete_arrives() {
+    let clock = TestClock::at(START_MS);
+    let (s, view, _tx, residency) = skew_shard::<String>(&clock);
+    let s = s.with_tombstone_ttl(TOMBSTONE_TTL);
+    let key = owned_key(&view);
+    let part = PartId::of_key(&key_bytes(&key));
+    residency.mark_cold(&[part]);
+    assert!(ShardOps::is_cold_part(&s, part));
+
+    let put = forward(key, "resent", 0);
+    assert_eq!(resent(&s, &put).await, answers(&[put.ver], &[]));
+    assert_eq!(s.get(&key).await.as_deref(), Some("resent"));
+
+    let delete = WireRecord {
+        value: None,
+        ..forward(key, "", 10)
+    };
+    ShardOps::apply_remote(&s, delete).await;
+    assert_eq!(s.get(&key).await, None);
+    assert_eq!(resent(&s, &put).await, answers(&[put.ver], &[]));
+    assert_eq!(s.get(&key).await, None, "the delete outranks the resend");
+}

@@ -114,20 +114,25 @@ the system clock passes the tombstone's stamp.
 
 A `Distributed` node that writes a key it does not own stamps the write and
 queues it for the part's owners. When it takes the write from that queue,
-before it sends it, it retains a copy in memory. An owner answers the
-record as applied, stored or outranked by what it has, or as refused, never to
-be stored however often it arrives: bytes that do not decode, a merge past
-`max_frame`, or a resend too old to apply. The record leaves the writer once
-every owner of the part it was last sent to has answered. An owner says
-nothing of a record it holds for clock skew until it applies it, and nothing
-of one it drops for a passing cause, such as a full hold, a part it does not
-own or a cache it has not opened or is closing. A newer write of the key from
-the same writer replaces the retained copy when it is a delete, or when the
-resolver orders records by version alone. The writer sends an unanswered
-record again: when its ownership view changes, a second or more after the last
-send, and otherwise after 2 s, a wait that doubles up to 60 s. An answer that
-is lost costs a resend, and a resend of a record an owner already has changes
-nothing: under a merging resolver `merge` is idempotent.
+before it sends it, it retains a copy in memory. An owner answers the record
+as settled, meaning applied, stored or outranked by what it has, or as
+refused, never to be stored however often it arrives: bytes that do not
+decode, a merge past `max_frame`, or a resend too old to apply. A delete that
+arrives as a first send, whether forwarded, relayed, handed off or held,
+already past its tombstone retention is answered as settled even where the
+owner ignores it, which `sundog_tombstones_ignored_total{cache}` counts on the
+owner; a resent delete that old is refused as stale. The record leaves the
+writer once every owner of the part it was last sent to has answered. An owner
+says nothing of a record it holds for clock skew until it applies it, and
+nothing of one it drops for a passing cause, such as a full hold, a part it
+does not own or a cache it has not opened or is closing. A newer write of the
+key from the same writer replaces the retained copy when it is a delete, or
+when the resolver orders records by version alone. The writer sends an
+unanswered record again: when its ownership view changes, a second or more
+after the last send, and otherwise after 2 s, a wait that doubles up to 60 s.
+An answer that is lost costs a resend. A resend changes nothing while the
+owner still holds what it applied: a record ties with itself, and under a
+merging resolver `merge` is idempotent.
 
 Each shard retains at most 65,536 records and 32 MiB, counting each record's
 key, value and 128 bytes. A record that does not fit is sent once, unretained, and
@@ -154,6 +159,16 @@ forward does. A delete whose tombstone is lost with every copy of its part
 cannot be enforced, so a resend can bring back the older record. Under a
 merging resolver, a contribution resent after its key was removed and written
 again folds into the newer value, as a late copy from a lagging replica does.
+A contribution resent after the entry it was folded into expired starts a value
+again, with the resent record's own expiry, as such a late copy does: a merging
+cache keeps no tombstone for an expired entry ([Expiry](#expiry)). Under a
+resolver that reads values to pick a winner, the same holds for a resent record
+whose version is above that of the expired winner. Under a resolver that orders
+records by version alone, the expiry tombstone carries the higher version and
+keeps the resent record out. A resend that reaches an owner still pulling the
+record's part is applied there, so that owner can serve the record's value,
+although the key was deleted since, until its pull or anti-entropy brings the
+delete ([Reads while ownership moves](#reads-while-ownership-moves)).
 
 The writer's copies are not persisted, so a writer that crashes loses them.
 `Cache::close` and `Cluster::shutdown` wait up to 1 s for the answers to

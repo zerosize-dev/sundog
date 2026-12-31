@@ -253,11 +253,12 @@ replication and repair running throughout. A container test runs the
 previous release's node against the current one in both directions on
 every change.
 
-Forwarded writes are acknowledged and resent between nodes of wire protocol 11
-or later (see [guarantees](guarantees.md#forwarded-writes)). A writer does not
-retain a record whose owners all run an older release, does not wait for the
-older ones among mixed owners, and never sends an older owner a resend; an
-owner sends no acknowledgement to an older writer. Those writes are sent once.
+Forwarded writes are acknowledged and resent between nodes of wire protocol
+11 or later (see [guarantees](guarantees.md#forwarded-writes)). A writer
+releases a record whose owners all run an older release once it has sent it,
+does not wait for the older ones among mixed owners, and never sends an
+older owner a resend; an owner sends no acknowledgement to an older writer.
+Those writes are sent once.
 
 A `fetch_many` asks an owner whose wire protocol is below 10, a release before
 0.6.16, for one key per request, four requests at a time, so a batch read

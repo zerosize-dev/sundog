@@ -48,17 +48,23 @@ pub(crate) struct FanOutQueue<K> {
     /// interleave: every push that returns `true` lands before the seal's
     /// final drain.
     closed: StdMutex<bool>,
-    /// How many [`Backlog`]s are alive: items out of `pending` that their
-    /// taker is still retaining. Raised under `pending`'s lock.
-    taking: AtomicUsize,
+    /// How many items are in hand: taken off `pending` through
+    /// [`FanOutQueue::take_backlog`] and not yet given up by their
+    /// [`Backlog`]. Written under `pending`'s lock.
+    in_hand: AtomicUsize,
 }
 
 /// A backlog taken off a [`FanOutQueue`] by [`FanOutQueue::take_backlog`].
-/// The queue counts as not idle ([`FanOutQueue::is_idle`]) while one is
-/// alive.
+/// While one that holds any item is alive, the queue counts as not idle
+/// ([`FanOutQueue::is_idle`]) and `sundog_fan_out_backlog{cache}` counts its
+/// items. Dropping it publishes the gauge without them, unless the queue has
+/// been closed.
 pub(crate) struct Backlog<'a, K> {
     queue: &'a FanOutQueue<K>,
     items: Vec<K>,
+    /// How many items were taken, which `items` does not say once
+    /// [`Backlog::into_items`] has emptied it.
+    taken: usize,
 }
 
 impl<K> Backlog<'_, K> {
@@ -75,7 +81,15 @@ impl<K> Backlog<'_, K> {
 
 impl<K> Drop for Backlog<'_, K> {
     fn drop(&mut self) {
-        self.queue.taking.fetch_sub(1, Ordering::Release);
+        let queue = self.queue;
+        let pending = queue.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        queue.in_hand.fetch_sub(self.taken, Ordering::Release);
+        // Only `close` clears `accepting`: it has published the last reading,
+        // and a cache reopened under the same name owns the series. A sealed
+        // queue still publishes.
+        if queue.accepting.load(Ordering::Acquire) {
+            queue.publish_backlog(queue.backlog(pending.len()));
+        }
     }
 }
 
@@ -89,12 +103,20 @@ impl<K> FanOutQueue<K> {
             accepting: AtomicBool::new(accepting),
             published: AtomicBool::new(false),
             closed: StdMutex::new(false),
-            taking: AtomicUsize::new(0),
+            in_hand: AtomicUsize::new(0),
         }
     }
 
-    /// Publishes `sundog_fan_out_backlog{cache}` as `len`, the one place
-    /// every mutation of `pending` reports its length through.
+    /// The backlog with `pending_len` items pending: those, and the items in
+    /// hand. Read under `pending`'s lock.
+    fn backlog(&self, pending_len: usize) -> usize {
+        pending_len + self.in_hand.load(Ordering::Acquire)
+    }
+
+    /// Sets `sundog_fan_out_backlog{cache}` to `len`, the one place the gauge
+    /// is set. Every caller holds `pending`'s lock and passes
+    /// [`FanOutQueue::backlog`], except [`FanOutQueue::close`], which passes
+    /// zero.
     fn publish_backlog(&self, len: usize) {
         self.published.store(true, Ordering::Relaxed);
         metrics::gauge!("sundog_fan_out_backlog", "cache" => self.name.to_string())
@@ -141,12 +163,13 @@ impl<K> FanOutQueue<K> {
             return true;
         }
         pending.push(key);
-        self.publish_backlog(pending.len());
+        self.publish_backlog(self.backlog(pending.len()));
         self.notify.notify_one();
         true
     }
 
-    /// [`FanOutQueue::push`] for many keys at once.
+    /// [`FanOutQueue::push`] for many keys at once. With no keys it queues
+    /// and publishes nothing.
     #[must_use]
     pub(super) fn extend(&self, keys: impl IntoIterator<Item = K>) -> bool {
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
@@ -156,9 +179,12 @@ impl<K> FanOutQueue<K> {
         if !self.accepting.load(Ordering::Acquire) {
             return true;
         }
+        let before = pending.len();
         pending.extend(keys);
-        self.publish_backlog(pending.len());
-        self.notify.notify_one();
+        if pending.len() > before {
+            self.publish_backlog(self.backlog(pending.len()));
+            self.notify.notify_one();
+        }
         true
     }
 
@@ -169,23 +195,29 @@ impl<K> FanOutQueue<K> {
     }
 
     /// Takes every pending key, for a taker that has more to do with them
-    /// before they count as out of the queue: the queue is not idle until the
-    /// returned [`Backlog`] drops. Wakes [`FanOutQueue::wait_for_room`]'s
-    /// waiters.
+    /// before they count as out of the queue: until the returned [`Backlog`]
+    /// drops they are in hand, so the queue is not idle and the backlog gauge
+    /// counts them. [`FanOutQueue::len`] does not, and
+    /// [`FanOutQueue::wait_for_room`]'s waiters are woken here.
     pub(crate) fn take_backlog(&self) -> Backlog<'_, K> {
         let pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-        self.taking.fetch_add(1, Ordering::Release);
+        let taken = pending.len();
+        self.in_hand.fetch_add(taken, Ordering::Release);
         let items = self.empty(pending);
-        Backlog { queue: self, items }
+        Backlog {
+            queue: self,
+            items,
+            taken,
+        }
     }
 
-    /// Takes the items out of the locked `pending`, publishes the empty
-    /// backlog and wakes the writers waiting for room. The gauge is set under
-    /// the lock, as a push sets it, so a push that follows is the later
-    /// reading.
+    /// Takes the items out of the locked `pending`, publishes the backlog
+    /// left, which is the items in hand, and wakes the writers waiting for
+    /// room. The gauge is set under the lock, as a push sets it, so a push
+    /// that follows is the later reading.
     fn empty(&self, mut pending: MutexGuard<'_, Vec<K>>) -> Vec<K> {
         let items = std::mem::take(&mut *pending);
-        self.publish_backlog(0);
+        self.publish_backlog(self.backlog(pending.len()));
         drop(pending);
         if !items.is_empty() {
             self.drained.notify_waiters();
@@ -193,10 +225,10 @@ impl<K> FanOutQueue<K> {
         items
     }
 
-    /// Whether nothing is pending and no [`Backlog`] is alive.
+    /// Whether nothing is pending and no item is in hand.
     pub(super) fn is_idle(&self) -> bool {
         let pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-        pending.is_empty() && self.taking.load(Ordering::Acquire) == 0
+        self.backlog(pending.len()) == 0
     }
 
     /// Runs `f` over the pending items, which stay queued. `f` runs under the
@@ -620,24 +652,110 @@ mod tests {
         }
     }
 
-    /// A take sets the backlog gauge while it still holds `pending`, so it
-    /// never overwrites the reading of a push that lands after it.
-    #[test]
-    fn a_take_publishes_the_empty_backlog_under_the_queue_lock() {
-        let probe = Arc::new(LockProbe {
+    /// A queue of its own with the probe that records every value its backlog
+    /// gauge is set to.
+    fn probed() -> Arc<LockProbe> {
+        Arc::new(LockProbe {
             queue: Arc::new(queue::<u32>()),
             sets: StdMutex::new(Vec::new()),
+        })
+    }
+
+    /// Runs `f` on the probe's queue with every gauge set recorded.
+    fn recording(probe: &Arc<LockProbe>, f: impl FnOnce(&FanOutQueue<u32>)) {
+        metrics::with_local_recorder(&ProbeRecorder(Arc::clone(probe)), || f(&probe.queue));
+    }
+
+    /// The values the gauge was set to, in order.
+    fn published(probe: &LockProbe) -> Vec<f64> {
+        let sets = probe.sets.lock().expect("lock");
+        sets.iter().map(|&(value, _)| value).collect()
+    }
+
+    /// The gauge counts the items taken for as long as their backlog lives, the
+    /// readings of a drain, a push and an extend among them, and lets them go at
+    /// the drop.
+    #[test]
+    fn a_taken_backlog_counts_in_the_gauge_until_it_drops() {
+        let probe = probed();
+        recording(&probe, |queue| {
+            assert!(queue.extend([1, 2]));
+            let backlog = queue.take_backlog();
+            assert!(queue.push(3));
+            assert_eq!(queue.drain(), [3]);
+            assert!(queue.push(4));
+            assert!(queue.extend([5, 6]));
+            drop(backlog);
         });
-        metrics::with_local_recorder(&ProbeRecorder(Arc::clone(&probe)), || {
-            assert!(probe.queue.push(1));
-            drop(probe.queue.take_backlog());
-            assert!(probe.queue.push(2));
-            assert_eq!(probe.queue.drain(), [2]);
+        assert_eq!(published(&probe), [2.0, 2.0, 3.0, 2.0, 3.0, 5.0, 3.0]);
+    }
+
+    /// An extend with no keys sets no gauge, so the items in hand stay
+    /// counted.
+    #[test]
+    fn an_empty_extend_leaves_a_taken_backlog_in_the_gauge() {
+        let probe = probed();
+        recording(&probe, |queue| {
+            assert!(queue.extend([1, 2]));
+            let backlog = queue.take_backlog();
+            assert!(queue.extend(std::iter::empty()));
+            assert_eq!(published(&probe), [2.0, 2.0], "nothing is published");
+            drop(backlog);
+        });
+        assert_eq!(published(&probe), [2.0, 2.0, 0.0]);
+    }
+
+    /// A take and the drop of its backlog set the gauge while they hold
+    /// `pending`, so neither overwrites the reading of a push that lands after
+    /// it.
+    #[test]
+    fn a_dropped_backlog_publishes_under_the_queue_lock() {
+        let probe = probed();
+        recording(&probe, |queue| {
+            assert!(queue.push(1));
+            drop(queue.take_backlog());
+            assert!(queue.push(2));
+            assert_eq!(queue.drain(), [2]);
         });
         assert_eq!(
             *probe.sets.lock().expect("lock"),
-            [(1.0, true), (0.0, true), (1.0, true), (0.0, true)]
+            [
+                (1.0, true),
+                (1.0, true),
+                (0.0, true),
+                (1.0, true),
+                (0.0, true)
+            ]
         );
+    }
+
+    /// A closed queue has published its last reading: the drop of a backlog
+    /// sets no gauge, and the queue is idle.
+    #[test]
+    fn a_backlog_dropped_after_close_publishes_nothing() {
+        let probe = probed();
+        recording(&probe, |queue| {
+            assert!(queue.push(1));
+            let backlog = queue.take_backlog();
+            queue.close();
+            assert_eq!(published(&probe), [1.0, 1.0, 0.0]);
+            drop(backlog);
+            assert!(queue.is_idle());
+        });
+        assert_eq!(published(&probe), [1.0, 1.0, 0.0]);
+    }
+
+    /// A sealed queue is still the owner of its gauge: the drop of the backlog
+    /// its final drain took publishes.
+    #[test]
+    fn a_backlog_dropped_after_seal_publishes() {
+        let probe = probed();
+        recording(&probe, |queue| {
+            assert!(queue.push(1));
+            queue.seal();
+            drop(queue.take_backlog());
+        });
+        assert_eq!(published(&probe), [1.0, 1.0, 0.0]);
     }
 
     #[tokio::test]

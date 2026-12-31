@@ -103,8 +103,9 @@ forwarded batch carries the writer's ownership view, and an owner whose view
 differs passes it on once more, so a write routed under a view that has since
 changed still reaches every current owner. A forwarded write is held by no
 replica until an owner applies it, so anti-entropy cannot repair it; the
-writer retains it and sends it again until every owner of the part has
-answered (see [guarantees](guarantees.md#forwarded-writes)). A frame whose
+writer retains it and, within the bounds the guarantees page gives, sends it
+again until every owner of the part has answered (see
+[guarantees](guarantees.md#forwarded-writes)). A frame whose
 owners all stay live but take nothing for `fan_out_stall_timeout`, 10 seconds
 by default, is dropped, and a write no owner's outbox took on its first send
 counts in `sundog_fan_out_lost_writes_total{cache}` (see

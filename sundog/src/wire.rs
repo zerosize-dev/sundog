@@ -167,7 +167,9 @@ pub const PROTOCOL_FETCH_MANY: u16 = 10;
 pub const PROTOCOL_FORWARD_ACK: u16 = 11;
 
 /// The most ids one [`Msg::ForwardAck`] carries, `acks` and `refused`
-/// together.
+/// together. A receiver drops a frame that holds more, so raising this bound
+/// is a wire change: it needs a [`PROTOCOL_VERSION`] bump and gating on the
+/// peer's protocol.
 pub const FORWARD_ACK_BATCH: usize = 4096;
 
 /// The most keys one [`Msg::FetchMany`] carries.
@@ -719,7 +721,10 @@ pub enum Msg {
     /// An owner's answer to forwarded records, sent to the node that stamped
     /// them. `acks` names the records the owner settled, `refused` the ones
     /// it does not store however often they are sent; the two together hold
-    /// at most [`FORWARD_ACK_BATCH`] ids. Introduced in protocol 11.
+    /// at most [`FORWARD_ACK_BATCH`] ids, and a receiver drops a frame that
+    /// holds more, so raising that bound is a wire change: it needs a
+    /// [`PROTOCOL_VERSION`] bump and gating on the peer's protocol.
+    /// Introduced in protocol 11.
     ForwardAck {
         /// The cache's name.
         cache: SmolStr,

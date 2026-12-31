@@ -17,7 +17,7 @@ use crate::cluster::turns::TURN_RECORDS;
 use crate::hlc::Hlc;
 use crate::net::test_support::{BucketPullHandler, peer_at};
 use crate::store::{Awaited, FanOutItem, Mode, PartId, Shard, encode_key};
-use crate::wire::{ForwardAckId, Msg, WireRecord};
+use crate::wire::{FORWARD_ACK_BATCH, ForwardAckId, Msg, WireRecord};
 use bytes::Bytes;
 
 /// One apply call a [`ViewShard`] received, with its record count.
@@ -1520,6 +1520,55 @@ async fn a_writer_on_an_older_protocol_gets_no_ack() {
         (vec![ack_id(&second)], Vec::new()),
         "the first ack the writer gets is the second record's"
     );
+    rig.stop().await;
+}
+
+/// A frame of more ids than [`FORWARD_ACK_BATCH`], `acks` and `refused`
+/// together, answers for none of the records it names, and a frame of exactly
+/// that many is taken.
+#[tokio::test]
+async fn an_oversized_forward_ack_answers_nothing() {
+    let mut rig = AckRig::start().await;
+    let key = (0..1_000_000u32)
+        .find(|key| {
+            !rig.view
+                .owns(PartId::of_key(&encode_key(key).expect("encodes")))
+        })
+        .expect("a key node 1 does not own");
+    let id = forwarded_to_peer(&rig, key).await;
+    // The record's id settled, and `others` ids naming nothing as refused.
+    let ack = |others: usize| Msg::ForwardAck {
+        cache: SmolStr::new("users"),
+        acks: vec![id],
+        refused: (0..u32::try_from(others).expect("fits"))
+            .map(|logical| ForwardAckId {
+                wall_ms: 1,
+                logical,
+            })
+            .collect(),
+    };
+
+    rig.send(ack(FORWARD_ACK_BATCH)).await;
+    let marker = written_by_peer(rig.key(false), Duration::ZERO);
+    rig.send(Msg::ForwardBatch {
+        cache: SmolStr::new("users"),
+        view_hash: rig.view.view_hash(),
+        hops: 0,
+        recs: vec![marker.clone()],
+    })
+    .await;
+    assert_eq!(rig.next_ack().await, (vec![ack_id(&marker)], Vec::new()));
+    assert_eq!(
+        rig.shard.forwards_retained().0,
+        1,
+        "the oversized frame answered nothing"
+    );
+
+    rig.send(ack(FORWARD_ACK_BATCH - 1)).await;
+    wait_until(Duration::from_secs(10), "the record leaves", async || {
+        rig.shard.forwards_retained().0 == 0
+    })
+    .await;
     rig.stop().await;
 }
 

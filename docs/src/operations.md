@@ -52,7 +52,7 @@ addresses once it forms, under `cluster formed`.
 | `sundog_merge_pending{cache}` | a cache with a `merge_coalesce_window`: folds waiting in their window on this node, one for each key however many merges it holds. A crash loses them; a close flushes the waiting folds |
 | `sundog_merge_flushed_total{cache}` | a cache with a `merge_coalesce_window`: folds that left their window to be applied or forwarded, because the window elapsed, the cache closed, a peer invalidated the key, or a non-owner cleared it. A fold that a remove, `clear` or newer tombstone discards is not counted; one refused at the frame limit is, and also counts in `sundog_merge_refused_total` |
 | `sundog_sync_skipped_total{cache, reason}` | records left out of anti-entropy, state transfer or a rebalance chunk: `too_large`, a record that does not fit one frame. It stays on its node and every other key syncs; a warning, at most once a minute for each cache, identifies the largest by `largest_key_hash` and `largest_key_len` |
-| `sundog_fan_out_backlog{cache}` | written keys not yet sent to peers, forwarded writes not yet retained among them |
+| `sundog_fan_out_backlog{cache}` | written keys the fan-out has not taken, plus a backlog it has taken and not yet retained |
 | `sundog_fan_out_wait_timeouts_total{cache}` | writes that waited out `fan_out_wait_timeout` for backlog room and proceeded over capacity |
 | `sundog_ae_repaired_total{cache}` | entries anti-entropy repaired, counted per batch as each lands: a pushed record counts once its frame is in the peer's outbox, a pulled record once this node takes it in |
 | `sundog_ae_sketch_total{cache, outcome}` | sketch reconciliations of large buckets and of buckets whose listing would pass half a frame, `decoded` or `fallback`; a `fallback` lists the whole bucket, in several frames of about 2 MiB when it is large |
@@ -100,7 +100,7 @@ are per node; see [Two nodes share a node id](#two-nodes-share-a-node-id).
 | `sundog_fan_out_lost_writes_total{cache}` | writes no node stores whose fan-out frame missed: a forwarded write no owner's outbox took on its first send (a retained one is sent again), and a departed write's invalidation an owner missed, because the owners stalled past `fan_out_stall_timeout` or left the mesh; and a held forward a closing node handed off that no owner's outbox took (owners missing from the peer table past the hand-off wait, stalled, or none in the view), an upper bound on the loss since an owner that received the same forward holds its own copy |
 | `sundog_forward_retained{cache}` | forwarded writes this node has taken from its fan-out queue and retains until the owners answer for them, at most 65,536 per cache; 0 once the cache has closed. A cache that has retained nothing has no series |
 | `sundog_forward_retained_bytes{cache}` | keys and values of those writes, plus 128 bytes per record, at most 32 MiB per cache |
-| `sundog_forward_acked_total{cache}` | retained records that left because every owner they waited for applied them |
+| `sundog_forward_acked_total{cache}` | retained records that left because every owner they waited for answered them as settled: applied, stored, outranked, or a late delete the owner ignored |
 | `sundog_forward_resends_total{cache}` | records queued to be sent again because an owner had not answered |
 | `sundog_forward_unconfirmed_total{cache, reason}` | retained records that left some other way: `refused`, an awaited owner will never store it; `expired`, its deadline passed; `closed`, the cache closed. A record counts at most once in this and `sundog_forward_acked_total` together; one a newer write of its key replaced, or released because no owner of its part sends acknowledgements, counts in neither |
 | `sundog_forward_unretained_total{cache}` | forwarded writes sent once and not retained, the ledger being at its record or byte bound |
@@ -443,7 +443,7 @@ The hold lives in memory. The writer of a held forward retains it until the
 owners answer (see [guarantees](guarantees.md#forwarded-writes)), so before a
 planned stop of a writer, wait for both `sundog_fan_out_backlog` and
 `sundog_forward_retained` to read 0 on it: a forwarded write the writer has not
-yet taken from its queue shows in the first and not in the second.
+yet retained shows in the first.
 Before a planned stop of a `Distributed` owner, stop it with `Cache::close` or
 `Cluster::shutdown`, which hand what it holds to the other owners of each
 part. Waiting for `sundog_clock_skew_held` to read 0 on the owner is needed
