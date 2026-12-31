@@ -21,7 +21,7 @@ use crate::error::CacheError;
 use crate::explain::{LocalRecord, Residency};
 use crate::hlc::Hlc;
 use crate::ownership::OwnershipView;
-use crate::verdict::CopyRead;
+use crate::verdict::{self, CopyRead};
 
 // Every method here is fully synchronous, with no `.await`, except
 // `Shard::get`/`Shard::get_or_load`'s spilled-key path under `feature =
@@ -247,11 +247,51 @@ where
     }
 
     /// What this shard stores for `key_bytes`, judged at this shard's clock,
-    /// with that clock reading: no recency touch, no disk read, no
-    /// promotion, no load and no metric. Not gated on ownership.
+    /// with that clock reading: no recency touch, no promotion, no load and
+    /// no metric. No disk read, except for a key the spill tier's
+    /// fingerprint index keeps no key for. Not gated on ownership.
     pub(crate) fn local_record(&self, key_bytes: &[u8]) -> (u64, LocalRecord) {
         let at_ms = self.now_ms();
         (at_ms, self.engine.inspect(key_bytes, at_ms))
+    }
+
+    /// [`Shard::local_record`] for an async caller: where only the record
+    /// behind a cold row of the spill tier's fingerprint index can answer, it
+    /// is read on a blocking thread.
+    #[cfg_attr(
+        not(feature = "spill"),
+        allow(clippy::unused_async, reason = "the spill build reads the disk here")
+    )]
+    pub(crate) async fn local_record_off_thread(&self, key_bytes: &[u8]) -> (u64, LocalRecord) {
+        #[cfg(feature = "spill")]
+        if self.engine.is_cold_layout() {
+            let at_ms = self.now_ms();
+            if let Some(record) = self.engine.inspect_in_ram(key_bytes, at_ms) {
+                return (at_ms, record);
+            }
+            let engine = Arc::clone(&self.engine);
+            let key = Bytes::copy_from_slice(key_bytes);
+            let record = tokio::task::spawn_blocking(move || engine.inspect(&key, at_ms))
+                .await
+                .unwrap_or(LocalRecord::Absent);
+            return (at_ms, record);
+        }
+        self.local_record(key_bytes)
+    }
+
+    /// [`verdict::after_unreadable`] of `again` and the record held for
+    /// `key_bytes`, which is looked up only for a read that found nothing,
+    /// the one outcome it bears on.
+    pub(crate) async fn after_unreadable<T: Send>(
+        &self,
+        again: CopyRead<T>,
+        key_bytes: &[u8],
+    ) -> CopyRead<T> {
+        if !matches!(again, CopyRead::Nothing) {
+            return again;
+        }
+        let (_, record) = self.local_record_off_thread(key_bytes).await;
+        verdict::after_unreadable(again, &record)
     }
 
     /// [`Shard::residency_of`] under this shard's current view. A shard not
@@ -354,14 +394,22 @@ where
     /// `sundog_cache_hits_total` nor `sundog_cache_misses_total`, though it
     /// restarts the entry's `tti` idle clock as a read does. A
     /// currently-spilled entry counts as present with zero disk reads:
-    /// existence doesn't need the value bytes.
+    /// existence doesn't need the value bytes. Under the spill tier's
+    /// fingerprint index, which keeps no key for a spilled entry, the record
+    /// of such a key is read on a blocking thread to verify the key.
     pub async fn contains_key(&self, key: &K) -> bool {
+        #[cfg(feature = "spill")]
+        if let Some(found) = self.contains_cold_key(key).await {
+            return found;
+        }
         self.contains_key_sync(key)
     }
 
     /// [`Shard::contains_key`] without an async runtime. Answers `true` for
     /// a currently-spilled entry as [`Shard::contains_key`] does, with zero
-    /// disk reads: existence doesn't need the value bytes.
+    /// disk reads: existence doesn't need the value bytes. Under the spill
+    /// tier's fingerprint index, the record of a key spilled without one is
+    /// read on the calling thread.
     #[must_use]
     pub fn contains_key_sync(&self, key: &K) -> bool {
         self.engine.contains_key(key, self.now_ms())

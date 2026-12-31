@@ -94,7 +94,9 @@ where
     }
 
     /// The remaining lifetime of `key`'s live entry in this shard, resident
-    /// or spilled, with no disk read and no recency touch. `None` when no
+    /// or spilled, with no recency touch and no disk read, except under the
+    /// spill tier's fingerprint index, where the record of a key spilled
+    /// without one is read on the calling thread. `None` when no
     /// live entry is here, an entry idle past `tti` included. The lifetime
     /// is the TTL's alone: a `tti` idle timeout that ends the entry sooner
     /// is not reflected.
@@ -145,7 +147,7 @@ where
         let mut read = self.look_for_rearm(key_bytes.as_ref(), hash).await?;
         if matches!(read, CopyRead::Unreadable) {
             let again = self.look_for_rearm(key_bytes.as_ref(), hash).await?;
-            read = verdict::after_unreadable(again, &self.local_record(key_bytes.as_ref()).1);
+            read = self.after_unreadable(again, key_bytes.as_ref()).await;
         }
         let (base_ver, value, encoded) = match read {
             CopyRead::Value(found) => found,

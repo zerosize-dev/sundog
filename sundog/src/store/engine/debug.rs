@@ -250,6 +250,65 @@ where
         self.note_spill_arrival();
     }
 
+    /// Test-only: files a cold row for `key_bytes` at `ver`, pointing at
+    /// `loc`, under `hash`, which need not be the key's own, with the
+    /// bookkeeping of an install. Two keys filed under one hash collide as
+    /// two keys of one hash do.
+    #[cfg(feature = "spill")]
+    pub(crate) fn debug_insert_cold(&self, hash: u64, key_bytes: &[u8], ver: Hlc, loc: SpillLoc) {
+        let bucket = stripe_index_from_hash(hash);
+        let fingerprint = entry_fingerprint(key_bytes, ver);
+        self.file_row(
+            &mut self.stripes[bucket].write(),
+            hash,
+            fingerprint,
+            loc,
+            None,
+            0,
+            crate::store::now_ms(),
+        );
+        self.digest[digest_slot(bucket, part_index_from_hash(hash))]
+            .fetch_xor(fingerprint, Ordering::Relaxed);
+        self.live_count.fetch_add(1, Ordering::Relaxed);
+        self.note_spill_arrival();
+    }
+
+    /// Test-only: the cold rows filed under `hash`.
+    #[cfg(feature = "spill")]
+    pub(crate) fn debug_cold_rows(&self, hash: u64) -> Vec<super::ColdHit> {
+        let stripe = self.stripes[stripe_index_from_hash(hash)].read();
+        let Some(cold) = self.cold.get() else {
+            return Vec::new();
+        };
+        self.cold_refs(&stripe, hash)
+            .into_iter()
+            .map(|r| cold.hit(r))
+            .collect()
+    }
+
+    /// Test-only: runs `hook` between each off-lock read of a cold row and
+    /// its recheck, and, passed `true`, inside the lock of a locked read.
+    #[cfg(feature = "spill")]
+    pub(crate) fn set_probe_hook(&self, hook: impl FnMut(bool) + Send + 'static) {
+        self.cold
+            .get()
+            .expect("a probe hook needs the fingerprint layout")
+            .set_probe_hook(Box::new(hook));
+    }
+
+    /// The access stamp of each cold row filed under `hash`.
+    #[cfg(all(feature = "spill", test))]
+    pub(crate) fn debug_cold_last_access(&self, hash: u64) -> Vec<u32> {
+        let Some(cold) = self.cold.get() else {
+            return Vec::new();
+        };
+        let stripe = self.stripes[super::keys::stripe_index_from_hash(hash)].read();
+        self.cold_refs(&stripe, hash)
+            .into_iter()
+            .map(|r| cold.last_access(r))
+            .collect()
+    }
+
     /// The fingerprint layout's settings, `None` in the classic layout.
     #[cfg(feature = "spill")]
     pub(crate) fn debug_cold_policy(&self) -> Option<super::ColdPolicy> {

@@ -266,7 +266,9 @@ where
     /// that finds the key gone finds the mark too. The drop is logged through
     /// the tier ([`SpillTier::log_unreadable_drop`]). An entry overwritten,
     /// promoted, removed or spilled again elsewhere since that read does not
-    /// match and is kept. Returns whether it dropped the entry.
+    /// match and is kept. In the fingerprint layout the row of `hash` at
+    /// `loc` is dropped too, whichever key it stands for, since a record that
+    /// cannot be read names none. Returns whether it dropped the entry.
     pub(crate) fn drop_unreadable_spilled(
         &self,
         key_bytes: &[u8],
@@ -286,7 +288,7 @@ where
                     residency.mark_damaged(PartId::from_hash(hash));
                 }
             },
-        );
+        ) || self.drop_cold_row_at(hash, loc);
         if dropped {
             self.note_spill_departures(1);
             if let Some(tier) = self.spill() {

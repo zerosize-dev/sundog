@@ -39,8 +39,8 @@
 //! the `Engine` methods for point reads, anti-entropy serving, invalidation
 //! and ownership release, loads, sweeping and compaction, and capacity
 //! eviction. `checkpoint`, `promote` and `sink` hold the spill-only
-//! methods, `cold` holds the fingerprint layout's cold rows, and `debug` the
-//! test-only accessors.
+//! methods, `cold` holds the fingerprint layout's cold rows, `cold_read` the
+//! reads of the records behind them, and `debug` the test-only accessors.
 
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -80,6 +80,8 @@ mod apply;
 mod checkpoint;
 #[cfg(feature = "spill")]
 mod cold;
+#[cfg(feature = "spill")]
+mod cold_read;
 #[cfg(test)]
 mod debug;
 mod evict;
@@ -114,7 +116,11 @@ pub(crate) use self::apply::{ApplyScope, Arrival};
 #[cfg(feature = "spill")]
 pub(crate) use self::checkpoint::CheckpointFinalizeCounts;
 #[cfg(feature = "spill")]
-pub(crate) use self::cold::ColdPolicy;
+pub(crate) use self::cold::{ColdHit, ColdPolicy};
+#[cfg(feature = "spill")]
+pub(crate) use self::cold_read::{
+    Candidate, ColdRead, LockedRead, judge_candidate, read_cold_blocking,
+};
 #[cfg(doc)]
 use self::evict::VictimOutcome;
 #[cfg(doc)]

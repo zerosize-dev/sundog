@@ -10,13 +10,14 @@ use serde::de::DeserializeOwned;
 use crate::hlc::Hlc;
 use crate::store::spill::{SpillLoc, spilled_is_current};
 
+use super::cold::ColdHit;
 use super::keys::stripe_index_from_hash;
 use super::record::{build_resident_record, decode_key, record_key, set_record};
 use super::{Engine, EntryState, OnRefusal, Stripe, Written};
 
 /// What [`Engine::spilled_loc`] found for a key.
 #[cfg(feature = "spill")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SpilledLookup {
     /// No live, unexpired entry.
     Absent,
@@ -24,6 +25,9 @@ pub(crate) enum SpilledLookup {
     Resident,
     /// A live entry on disk: its version and location.
     Spilled(Hlc, SpillLoc),
+    /// No slab entry, and cold rows of the key's hash whose records say which
+    /// of them, if any, holds the key.
+    Cold(Vec<ColdHit>),
 }
 
 #[cfg(all(feature = "spill", test))]
@@ -32,7 +36,7 @@ impl SpilledLookup {
     pub(crate) fn spilled(self) -> Option<(Hlc, SpillLoc)> {
         match self {
             Self::Spilled(ver, loc) => Some((ver, loc)),
-            Self::Absent | Self::Resident => None,
+            Self::Absent | Self::Resident | Self::Cold(_) => None,
         }
     }
 }
@@ -45,7 +49,8 @@ where
     /// Snapshots a currently-[`EntryState::Spilled`] entry's pointer under the
     /// stripe read lock: [`SpilledLookup::Resident`] for a resident entry,
     /// [`SpilledLookup::Absent`] for an absent key or one a read at `now_ms`
-    /// would see as expired. A read that already missed in RAM takes
+    /// would see as expired, and [`SpilledLookup::Cold`] for a key only cold
+    /// rows can hold. A read that already missed in RAM takes
     /// `Resident` to mean a promotion or overwrite landed since, and reads
     /// RAM again. Touches `last_access_ms`.
     /// The entry's `ver` travels alongside the pointer so a later
@@ -61,7 +66,12 @@ where
             .live
             .find(hash, |l| record_key(&l.record) == key_bytes)
         else {
-            return SpilledLookup::Absent;
+            let hits = self.live_cold_hits(&stripe, hash, now_ms);
+            return if hits.is_empty() || stripe.tombstones.contains_key(key_bytes) {
+                SpilledLookup::Absent
+            } else {
+                SpilledLookup::Cold(hits)
+            };
         };
         if self.is_absent(live, key_bytes, &stripe.long_ttl, now_ms) {
             return SpilledLookup::Absent;
@@ -118,7 +128,7 @@ where
         now_ms: u64,
     ) -> bool {
         let bucket = stripe_index_from_hash(hash);
-        if !spilled_and_current(&self.stripes[bucket].read(), key_bytes, hash, read_ver) {
+        if !self.spilled_and_current(&self.stripes[bucket].read(), key_bytes, hash, read_ver) {
             return false;
         }
         let key: K = decode_key(key_bytes);
@@ -157,12 +167,15 @@ where
     ) -> bool {
         let bucket = stripe_index_from_hash(hash);
         let mut stripe = self.stripes[bucket].write();
-        if !spilled_and_current(&stripe, key_bytes, hash, read_ver) {
+        if !self.spilled_and_current(&stripe, key_bytes, hash, read_ver) {
             drop(stripe);
             self.total_weight
                 .fetch_sub(u64::from(weight), Ordering::Relaxed);
             return false;
         }
+        // A cold row comes back as a slab entry for the reinstall, and the
+        // settle below then retires the row.
+        let thawed = self.thaw_verified(&mut stripe, hash, key_bytes, read_ver);
         let live = stripe
             .live
             .find_mut(hash, |l| record_key(&l.record) == key_bytes)
@@ -174,9 +187,40 @@ where
         );
         live.state = EntryState::Resident;
         live.weight = weight;
+        if let Some(thawed) = thawed {
+            self.settle(&mut stripe, hash, key_bytes, thawed);
+        }
         drop(stripe);
         self.note_spill_departure(true);
         true
+    }
+
+    /// Whether `stripe` holds `key_bytes` spilled at `read_ver` with no
+    /// tombstone for the key, as a slab entry or as a cold row: the entry
+    /// [`Engine::promote_locked`] may still reinstall.
+    #[cfg(feature = "spill")]
+    fn spilled_and_current(
+        &self,
+        stripe: &Stripe<K, V>,
+        key_bytes: &[u8],
+        hash: u64,
+        read_ver: Hlc,
+    ) -> bool {
+        let stored_tombstone_ver = stripe.tombstones.get(key_bytes).map(|t| t.ver);
+        match stripe
+            .live
+            .find(hash, |l| record_key(&l.record) == key_bytes)
+        {
+            Some(live) => {
+                spilled_is_current(stored_tombstone_ver, Some(live.ver()), read_ver)
+                    && matches!(live.state, EntryState::Spilled(_))
+            }
+            None => self
+                .cold_row_at(stripe, key_bytes, hash, read_ver)
+                .is_some_and(|_| {
+                    spilled_is_current(stored_tombstone_ver, Some(read_ver), read_ver)
+                }),
+        }
     }
 
     /// Adds `weight` to `total_weight` iff the sum stays within
@@ -201,26 +245,6 @@ where
             }
         }
     }
-}
-
-/// Whether `stripe` holds `key_bytes` spilled at `read_ver` with no
-/// tombstone for the key: the entry [`Engine::promote_locked`] may still
-/// reinstall.
-#[cfg(feature = "spill")]
-fn spilled_and_current<K, V>(
-    stripe: &Stripe<K, V>,
-    key_bytes: &[u8],
-    hash: u64,
-    read_ver: Hlc,
-) -> bool {
-    let stored_tombstone_ver = stripe.tombstones.get(key_bytes).map(|t| t.ver);
-    stripe
-        .live
-        .find(hash, |l| record_key(&l.record) == key_bytes)
-        .is_some_and(|live| {
-            spilled_is_current(stored_tombstone_ver, Some(live.ver()), read_ver)
-                && matches!(live.state, EntryState::Spilled(_))
-        })
 }
 
 /// Whether an entry of `weight` may come back into RAM under

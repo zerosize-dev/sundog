@@ -929,7 +929,7 @@ where
         let residency = view
             .as_ref()
             .map(|view| self.shard.residency_of(view, part));
-        let (at_ms, local) = self.shard.local_record(&key_bytes);
+        let (at_ms, local) = self.shard.local_record_off_thread(&key_bytes).await;
         let mut explanation = ReadExplanation {
             cache: SmolStr::new(self.shard.name()),
             node,

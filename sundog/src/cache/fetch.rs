@@ -343,7 +343,7 @@ where
         }
         let mut read = self.shard.get_for_fetch(key).await;
         if *unreadable {
-            read = verdict::after_unreadable(read, &self.shard.local_record(key_bytes).1);
+            read = self.shard.after_unreadable(read, key_bytes).await;
         }
         *unreadable |= matches!(read, CopyRead::Unreadable);
         let judged = if matches!(read, CopyRead::Nothing) {

@@ -14,6 +14,8 @@ use crate::wire::WireRecord;
 
 #[cfg(all(doc, feature = "spill"))]
 use super::EntryState;
+#[cfg(feature = "spill")]
+use super::cold_read::Probe;
 use super::expiry::{decode_expiry, lapse_cause};
 use super::keys::{encode_key_for_read, hash_key_bytes, stripe_index_from_hash};
 use super::record::{decode_key, decode_value, record_key, record_value, record_value_bytes};
@@ -86,6 +88,12 @@ where
             .live
             .find(hash, |l| record_key(&l.record) == key_bytes)
         else {
+            // A cold row of the key's hash may hold the key, which only its
+            // record can say: the caller reads it as a spilled entry.
+            #[cfg(feature = "spill")]
+            if !self.live_cold_hits(stripe, hash, now_ms).is_empty() {
+                return Slot::Spilled;
+            }
             return Slot::Absent;
         };
         if self.is_absent(live, key_bytes, &stripe.long_ttl, now_ms) {
@@ -155,78 +163,187 @@ where
     }
 
     /// The version and absolute expiry of the key's live entry, resident or
-    /// spilled, and `None` with no live entry. Not an access.
+    /// spilled, and `None` with no live entry. Not an access. A key only a
+    /// cold row can hold is read off disk on the calling thread.
     pub(crate) fn lifetime_of(
         &self,
         key_bytes: &[u8],
         hash: u64,
         now_ms: u64,
     ) -> Option<(Hlc, Option<u64>)> {
-        let stripe = self.stripes[stripe_index_from_hash(hash)].read();
-        let live = stripe
-            .live
-            .find(hash, |l| record_key(&l.record) == key_bytes)?;
-        if self.is_absent(live, key_bytes, &stripe.long_ttl, now_ms) {
-            return None;
+        let hot = |stripe: &Stripe<K, V>| {
+            let live = stripe
+                .live
+                .find(hash, |l| record_key(&l.record) == key_bytes)?;
+            Some(
+                (!self.is_absent(live, key_bytes, &stripe.long_ttl, now_ms)).then(|| {
+                    (
+                        live.ver(),
+                        decode_expiry(live.wall_ms, live.expiry, key_bytes, &stripe.long_ttl),
+                    )
+                }),
+            )
+        };
+        #[cfg(feature = "spill")]
+        {
+            match self.cold_probe(key_bytes, hash, now_ms, false, hot) {
+                Probe::Hot(answer) => answer,
+                Probe::Cold { hit, ver, .. } => Some((ver, hit.expires_at_ms)),
+                Probe::Absent => None,
+            }
         }
-        Some((
-            live.ver(),
-            decode_expiry(live.wall_ms, live.expiry, key_bytes, &stripe.long_ttl),
-        ))
+        #[cfg(not(feature = "spill"))]
+        {
+            hot(&self.stripes[stripe_index_from_hash(hash)].read()).flatten()
+        }
     }
 
     /// What this engine stores for `key_bytes` at `now_ms`: a tombstone,
     /// a live entry resident or spilled, an entry a read no longer returns
-    /// and a sweep has not reclaimed, or nothing. One stripe read lock, no
-    /// recency touch, no value decode, no disk read.
+    /// and a sweep has not reclaimed, or nothing. No recency touch and no
+    /// value decode. One stripe read lock and no disk read, except for a key
+    /// only a cold row can hold, whose record is read on the calling thread
+    /// for its version.
     pub(crate) fn inspect(&self, key_bytes: &[u8], now_ms: u64) -> LocalRecord {
         let hash = hash_key_bytes(key_bytes);
-        let stripe = self.stripes[stripe_index_from_hash(hash)].read();
-        if let Some(t) = stripe.tombstones.get(key_bytes) {
-            return LocalRecord::Tombstone { version: t.ver };
+        let hot = |stripe: &Stripe<K, V>| self.slab_record(stripe, key_bytes, hash, now_ms);
+        #[cfg(feature = "spill")]
+        {
+            match self.cold_probe(key_bytes, hash, now_ms, true, hot) {
+                Probe::Hot(answer) => answer,
+                Probe::Cold {
+                    hit,
+                    ver: version,
+                    lapsed,
+                } => {
+                    let expires_at_ms = hit.expires_at_ms;
+                    if lapsed {
+                        LocalRecord::Lapsed {
+                            version,
+                            expires_at_ms,
+                            cause: lapse_cause(expires_at_ms, now_ms),
+                        }
+                    } else {
+                        LocalRecord::Live {
+                            version,
+                            expires_at_ms,
+                            spilled: true,
+                        }
+                    }
+                }
+                Probe::Absent => LocalRecord::Absent,
+            }
         }
-        let Some(live) = stripe
-            .live
-            .find(hash, |l| record_key(&l.record) == key_bytes)
-        else {
-            return LocalRecord::Absent;
-        };
-        let version = live.ver();
-        let expires_at_ms = decode_expiry(live.wall_ms, live.expiry, key_bytes, &stripe.long_ttl);
-        if self.is_absent(live, key_bytes, &stripe.long_ttl, now_ms) {
-            LocalRecord::Lapsed {
-                version,
-                expires_at_ms,
-                cause: lapse_cause(expires_at_ms, now_ms),
-            }
-        } else {
-            LocalRecord::Live {
-                version,
-                expires_at_ms,
-                spilled: is_spilled(live),
-            }
+        #[cfg(not(feature = "spill"))]
+        {
+            hot(&self.stripes[stripe_index_from_hash(hash)].read()).unwrap_or(LocalRecord::Absent)
         }
     }
 
-    /// Whether `key` has a live, unexpired, non-idle entry.
+    /// Whether `key` has a live, unexpired, non-idle entry. A key only a
+    /// cold row can hold is read off disk on the calling thread.
     pub(crate) fn contains_key(&self, key: &K, now_ms: u64) -> bool {
         let Ok(key_buf) = encode_key_for_read(key) else {
             return false;
         };
         let key_bytes = key_buf.as_slice();
         let hash = hash_key_bytes(key_bytes);
-        let stripe = self.stripes[stripe_index_from_hash(hash)].read();
-        let Some(live) = stripe
+        let hot = |stripe: &Stripe<K, V>| self.slab_presence(stripe, key_bytes, hash, now_ms);
+        #[cfg(feature = "spill")]
+        {
+            match self.cold_probe(key_bytes, hash, now_ms, false, hot) {
+                Probe::Hot(answer) => answer,
+                Probe::Cold { hit, .. } => {
+                    self.touch_row(hit.loc, hash, now_ms);
+                    true
+                }
+                Probe::Absent => false,
+            }
+        }
+        #[cfg(not(feature = "spill"))]
+        {
+            hot(&self.stripes[stripe_index_from_hash(hash)].read()).unwrap_or(false)
+        }
+    }
+
+    /// What the slab entry or tombstone of `key_bytes` in `stripe` says is
+    /// stored at `now_ms`, `None` with neither.
+    fn slab_record(
+        &self,
+        stripe: &Stripe<K, V>,
+        key_bytes: &[u8],
+        hash: u64,
+        now_ms: u64,
+    ) -> Option<LocalRecord> {
+        if let Some(t) = stripe.tombstones.get(key_bytes) {
+            return Some(LocalRecord::Tombstone { version: t.ver });
+        }
+        let live = stripe
             .live
-            .find(hash, |l| record_key(&l.record) == key_bytes)
-        else {
-            return false;
-        };
+            .find(hash, |l| record_key(&l.record) == key_bytes)?;
+        let version = live.ver();
+        let expires_at_ms = decode_expiry(live.wall_ms, live.expiry, key_bytes, &stripe.long_ttl);
+        Some(
+            if self.is_absent(live, key_bytes, &stripe.long_ttl, now_ms) {
+                LocalRecord::Lapsed {
+                    version,
+                    expires_at_ms,
+                    cause: lapse_cause(expires_at_ms, now_ms),
+                }
+            } else {
+                LocalRecord::Live {
+                    version,
+                    expires_at_ms,
+                    spilled: is_spilled(live),
+                }
+            },
+        )
+    }
+
+    /// Whether the slab entry of `key_bytes` in `stripe` is live at `now_ms`,
+    /// `None` with no slab entry. A live one counts as accessed.
+    fn slab_presence(
+        &self,
+        stripe: &Stripe<K, V>,
+        key_bytes: &[u8],
+        hash: u64,
+        now_ms: u64,
+    ) -> Option<bool> {
+        let live = stripe
+            .live
+            .find(hash, |l| record_key(&l.record) == key_bytes)?;
         if self.is_absent(live, key_bytes, &stripe.long_ttl, now_ms) {
-            return false;
+            return Some(false);
         }
         self.touch(live, now_ms);
-        true
+        Some(true)
+    }
+
+    /// [`Engine::inspect`] with no disk read: `None` when only the record
+    /// behind a cold row can answer.
+    #[cfg(feature = "spill")]
+    pub(crate) fn inspect_in_ram(&self, key_bytes: &[u8], now_ms: u64) -> Option<LocalRecord> {
+        let hash = hash_key_bytes(key_bytes);
+        let hot = |stripe: &Stripe<K, V>| self.slab_record(stripe, key_bytes, hash, now_ms);
+        self.probe_ram(key_bytes, hash, now_ms, true, hot)
+            .map(|probe| match probe {
+                Probe::Hot(record) => record,
+                Probe::Cold { .. } | Probe::Absent => LocalRecord::Absent,
+            })
+    }
+
+    /// [`Engine::contains_key`] with no disk read: `None` when only the
+    /// record behind a cold row can answer.
+    #[cfg(feature = "spill")]
+    pub(crate) fn contains_key_in_ram(
+        &self,
+        key_bytes: &[u8],
+        hash: u64,
+        now_ms: u64,
+    ) -> Option<bool> {
+        let hot = |stripe: &Stripe<K, V>| self.slab_presence(stripe, key_bytes, hash, now_ms);
+        self.probe_ram(key_bytes, hash, now_ms, false, hot)
+            .map(|probe| matches!(probe, Probe::Hot(true)))
     }
 
     /// Every live, unexpired, non-idle key. O(entries): a full pass over every
@@ -318,22 +435,41 @@ where
 
     /// The lifetime left at `now_ms` on the key's live entry, resident or
     /// spilled, and `None` with no live entry. Not an access: the recency
-    /// stamp stays as it was.
+    /// stamp stays as it was. A key only a cold row can hold is read off
+    /// disk on the calling thread.
     pub(crate) fn ttl_of(&self, key_bytes: &[u8], hash: u64, now_ms: u64) -> Option<Ttl> {
-        let stripe = self.stripes[stripe_index_from_hash(hash)].read();
-        let live = stripe
-            .live
-            .find(hash, |l| record_key(&l.record) == key_bytes)?;
-        if self.is_absent(live, key_bytes, &stripe.long_ttl, now_ms) {
-            return None;
+        let left = |expires_at_ms: Option<u64>| match expires_at_ms {
+            None => Ttl::Never,
+            Some(deadline) => {
+                Ttl::Remaining(Duration::from_millis(deadline.saturating_sub(now_ms)))
+            }
+        };
+        let hot = |stripe: &Stripe<K, V>| {
+            let live = stripe
+                .live
+                .find(hash, |l| record_key(&l.record) == key_bytes)?;
+            Some(
+                (!self.is_absent(live, key_bytes, &stripe.long_ttl, now_ms)).then(|| {
+                    left(decode_expiry(
+                        live.wall_ms,
+                        live.expiry,
+                        key_bytes,
+                        &stripe.long_ttl,
+                    ))
+                }),
+            )
+        };
+        #[cfg(feature = "spill")]
+        {
+            match self.cold_probe(key_bytes, hash, now_ms, false, hot) {
+                Probe::Hot(answer) => answer,
+                Probe::Cold { hit, .. } => Some(left(hit.expires_at_ms)),
+                Probe::Absent => None,
+            }
         }
-        Some(
-            match decode_expiry(live.wall_ms, live.expiry, key_bytes, &stripe.long_ttl) {
-                None => Ttl::Never,
-                Some(deadline) => {
-                    Ttl::Remaining(Duration::from_millis(deadline.saturating_sub(now_ms)))
-                }
-            },
-        )
+        #[cfg(not(feature = "spill"))]
+        {
+            hot(&self.stripes[stripe_index_from_hash(hash)].read()).flatten()
+        }
     }
 }

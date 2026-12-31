@@ -1,6 +1,7 @@
 //! Shard-layer spill read path tests that go through a real spill tier.
 
 mod claim_cancel;
+mod cold;
 mod fan_out;
 mod get_many;
 mod pressure;

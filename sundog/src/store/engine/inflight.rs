@@ -395,13 +395,19 @@ where
         let bucket = stripe_index_from_hash(hash);
         let mut stripe = self.stripes[bucket].write();
         let stored_tombstone_ver = stripe.tombstones.get(key_bytes.as_ref()).map(|t| t.ver);
-        let current = stripe
+        let current = match stripe
             .live
             .find(hash, |l| record_key(&l.record) == key_bytes.as_ref())
-            .is_some_and(|live| {
+        {
+            Some(live) => {
                 spilled_is_current(stored_tombstone_ver, Some(live.ver()), read_ver)
                     && !self.is_absent(live, key_bytes.as_ref(), &stripe.long_ttl, now_ms)
-            });
+            }
+            None => {
+                stored_tombstone_ver.is_none()
+                    && self.has_live_cold_row(&stripe, key_bytes.as_ref(), hash, read_ver, now_ms)
+            }
+        };
         if current {
             let _ = inflight.value.set(value);
         }

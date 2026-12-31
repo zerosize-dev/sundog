@@ -143,7 +143,7 @@ fn region_files(dir: &Path) -> Vec<PathBuf> {
 /// Flips one byte of `value`'s encoding in the only region file under `dir`
 /// that holds it, leaving every length field intact, so the record still
 /// frames and only its checksum fails.
-fn corrupt_on_disk(dir: &Path, value: &str) {
+pub(super) fn corrupt_on_disk(dir: &Path, value: &str) {
     let needle = value.as_bytes();
     let mut flipped = 0;
     for path in region_files(dir) {
@@ -162,7 +162,7 @@ fn corrupt_on_disk(dir: &Path, value: &str) {
 
 /// `sundog_spill_reads_total` by `outcome` since the last snapshot, from one
 /// snapshot: taking one resets every counter.
-fn reads(snapshotter: &Snapshotter) -> HashMap<String, u64> {
+pub(super) fn reads(snapshotter: &Snapshotter) -> HashMap<String, u64> {
     let mut by_outcome = HashMap::new();
     for (key, _, _, value) in snapshotter.snapshot().into_vec() {
         if key.key().name() != "sundog_spill_reads_total" {

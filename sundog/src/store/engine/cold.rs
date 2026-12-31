@@ -53,10 +53,6 @@ struct ColdRow {
     expiry: u32,
     /// The [`touch_stamp`](super::expiry::touch_stamp) of the entry's last
     /// read.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "a cold row is not judged for time-to-idle")
-    )]
     last_access_ms: AtomicU32,
 }
 
@@ -144,7 +140,14 @@ pub(super) struct ColdStore {
     regions: Box<[RwLock<RegionRows>]>,
     /// The shard's settings. A leaf lock, like a region's.
     policy: RwLock<ColdPolicy>,
+    /// What a test runs between a read and its recheck.
+    #[cfg(test)]
+    probe_hook: parking_lot::Mutex<Option<ProbeHook>>,
 }
+
+/// A test's hook into a cold read, told whether the stripe lock is held.
+#[cfg(test)]
+pub(super) type ProbeHook = Box<dyn FnMut(bool) + Send>;
 
 impl ColdStore {
     /// An empty store over `region_count` regions.
@@ -154,6 +157,8 @@ impl ColdStore {
                 .map(|_| RwLock::new(RegionRows::default()))
                 .collect(),
             policy: RwLock::new(policy),
+            #[cfg(test)]
+            probe_hook: parking_lot::Mutex::new(None),
         }
     }
 
@@ -269,8 +274,34 @@ impl ColdStore {
             .store(0, Ordering::Relaxed);
     }
 
-    /// The access stamp of the row `r` names.
+    /// Sets the access stamp of the row `r` names.
+    pub(super) fn touch(&self, r: ColdRef, stamp: u32) {
+        self.regions[r.region as usize]
+            .read()
+            .row(r)
+            .last_access_ms
+            .store(stamp, Ordering::Relaxed);
+    }
+
+    /// Test-only: makes `hook` run between each off-lock read of a cold row
+    /// and the check that follows it, and inside the lock of a locked read,
+    /// where it is passed `true`.
     #[cfg(test)]
+    pub(super) fn set_probe_hook(&self, hook: ProbeHook) {
+        *self.probe_hook.lock() = Some(hook);
+    }
+
+    /// Test-only: runs the hook, which may itself look keys up.
+    #[cfg(test)]
+    pub(super) fn run_probe_hook(&self, locked: bool) {
+        let taken = self.probe_hook.lock().take();
+        if let Some(mut hook) = taken {
+            hook(locked);
+            self.probe_hook.lock().get_or_insert(hook);
+        }
+    }
+
+    /// The access stamp of the row `r` names.
     pub(super) fn last_access(&self, r: ColdRef) -> u32 {
         self.regions[r.region as usize]
             .read()
@@ -461,10 +492,6 @@ where
 
     /// The rows of `stripe` whose key hashes to `hash`. Allocates nothing when
     /// there is none.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no read path looks a key up among the cold rows")
-    )]
     pub(super) fn cold_refs(&self, stripe: &Stripe<K, V>, hash: u64) -> Vec<ColdRef> {
         let (Some(cold), Some(index)) = (self.cold.get(), stripe.cold.as_ref()) else {
             return Vec::new();

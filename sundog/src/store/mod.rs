@@ -36,6 +36,8 @@ mod read_timing;
 mod refresh;
 mod resolver;
 mod shard_build;
+#[cfg(feature = "spill")]
+mod shard_cold;
 mod shard_forward;
 mod shard_ignored;
 mod shard_merge;

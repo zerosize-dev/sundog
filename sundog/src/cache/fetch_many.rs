@@ -818,10 +818,7 @@ where
                         .remove(&entry.key)
                         .map_or(CopyRead::Nothing, CopyRead::Value);
                     if entry.unreadable {
-                        read = verdict::after_unreadable(
-                            read,
-                            &self.shard.local_record(&entry.bytes).1,
-                        );
+                        read = self.shard.after_unreadable(read, &entry.bytes).await;
                     }
                     let judged = if matches!(read, CopyRead::Nothing) {
                         let part = PartId::of_key(&entry.bytes);

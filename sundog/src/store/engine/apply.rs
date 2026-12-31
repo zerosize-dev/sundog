@@ -1028,15 +1028,27 @@ where
             self.tti_ms,
             now_ms,
         );
-        let outcome = {
+        let outcome = 'applied: {
             let mut stripe = self.stripes[bucket].write();
-            let live = stripe
+            // A cold row at the version read comes back as a slab entry for
+            // the apply, and the settle below then resolves it.
+            #[cfg(feature = "spill")]
+            let thawed = self.thaw_verified(&mut stripe, hash, key_bytes.as_ref(), expected);
+            let current = stripe
                 .live
-                .find(hash, |l| record_key(&l.record) == key_bytes.as_ref())?;
-            if live.ver() != expected
-                || self.is_absent(live, key_bytes.as_ref(), &stripe.long_ttl, now_ms)
-            {
-                return None;
+                .find(hash, |l| record_key(&l.record) == key_bytes.as_ref())
+                .is_some_and(|live| {
+                    live.ver() == expected
+                        && !self.is_absent(live, key_bytes.as_ref(), &stripe.long_ttl, now_ms)
+                });
+            #[cfg(feature = "spill")]
+            let thawed = thawed.map(|thawed| (thawed, key_bytes.clone()));
+            if !current {
+                #[cfg(feature = "spill")]
+                if let Some((thawed, key_bytes)) = thawed {
+                    self.settle(&mut stripe, hash, &key_bytes, thawed);
+                }
+                break 'applied None;
             }
             let ctx = ApplyCtx {
                 digest_bucket: &self.digest[digest_slot(bucket, part_index_from_hash(hash))],
@@ -1072,11 +1084,15 @@ where
                 incoming,
             );
             self.note_spill_departure(displaced_spilled);
-            outcome
+            #[cfg(feature = "spill")]
+            if let Some((thawed, key_bytes)) = thawed {
+                self.settle(&mut stripe, hash, &key_bytes, thawed);
+            }
+            Some(outcome)
         };
-        if matches!(outcome, ApplyOutcome::Put { .. }) {
+        if matches!(outcome, Some(ApplyOutcome::Put { .. })) {
             self.enforce_capacity(bucket, &mut Written::of(hash), now_ms);
         }
-        Some(outcome)
+        outcome
     }
 }

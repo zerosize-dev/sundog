@@ -37,9 +37,8 @@ pub(super) fn build_header(job: &SpillJob, key_len: u32, value_len: u32) -> Spil
 
 /// Parses `buf`, one record's bytes as read off disk, into its key bytes
 /// alongside [`SpilledBytes`], or `None` for a bad buffer, magic, length,
-/// or checksum. [`decode_record`] wraps this, discarding the key, for
-/// [`SpillTier::read_record`]'s caller, which already knows the key; reopen's
-/// region scan does not.
+/// or checksum. [`SpillTier::read_record`]'s callers already know the key and
+/// drop it; a cold row's read and reopen's region scan need it.
 pub(super) fn decode_record_with_key(buf: &[u8]) -> Option<(Bytes, SpilledBytes)> {
     let (header, key_bytes, value_bytes) = split_record(buf)?;
     if record_checksum(key_bytes, value_bytes) != header.checksum {
@@ -77,12 +76,15 @@ pub(super) fn split_record(buf: &[u8]) -> Option<(SpillRecordHeader, &[u8], &[u8
     Some((header, key_bytes, value_bytes))
 }
 
+/// [`decode_record_with_key`] without the key, for tests.
+///
 /// Parses `buf`, one record's bytes as read off disk, into
 /// [`SpilledBytes`], or `None` for anything that doesn't check out: a short
 /// buffer, a bad magic, a length mismatch, or a checksum mismatch. Every
 /// one of these is treated identically: the record cannot be used. Whether
 /// that means it was never written or it was damaged is the caller's to
 /// tell, as [`SpillTier::read_record`] does from the pointer's generation.
+#[cfg(test)]
 pub(super) fn decode_record(buf: &[u8]) -> Option<SpilledBytes> {
     decode_record_with_key(buf).map(|(_, sb)| sb)
 }

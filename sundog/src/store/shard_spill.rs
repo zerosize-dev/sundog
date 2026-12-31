@@ -25,7 +25,7 @@ use crate::hlc::Hlc;
 #[cfg(feature = "spill")]
 use crate::ownership::OwnershipTracker;
 #[cfg(feature = "spill")]
-use crate::verdict::{self, CopyRead};
+use crate::verdict::CopyRead;
 
 #[cfg(doc)]
 use super::ShardOps;
@@ -324,7 +324,7 @@ where
     /// [`Shard::look_spilled`] for a fetch: a key the first look cannot read
     /// gets one more, and stays [`CopyRead::Unreadable`] unless that look
     /// reads it or finds it deleted or lapsed since, by
-    /// [`verdict::after_unreadable`].
+    /// [`Shard::after_unreadable`].
     #[cfg(feature = "spill")]
     pub(super) async fn fetch_spilled(&self, key: &K) -> CopyRead<V> {
         let Ok(key_bytes) = encode_key(key) else {
@@ -335,7 +335,7 @@ where
         match self.look_spilled(key, key_bytes, hash).await {
             CopyRead::Unreadable => {
                 let again = self.look_spilled(key, key_bytes, hash).await;
-                verdict::after_unreadable(again, &self.local_record(key_bytes).1)
+                self.after_unreadable(again, key_bytes).await
             }
             read => read,
         }
@@ -437,17 +437,31 @@ where
     /// serve; any other I/O error keeps it for the next read to try again. A
     /// read that finds its record rotated out looks the key up again, for at
     /// most [`SPILL_READ_ROUNDS`] rounds, since a rotated record's entry is
-    /// gone, resident or spilled somewhere else by then.
+    /// gone, resident or spilled somewhere else by then. A key only cold rows
+    /// can hold is read as [`Shard::read_cold_hits`] reads it, and after a
+    /// round lost to a write or a rotation, as [`Shard::read_cold_locked`]
+    /// does.
     #[cfg(feature = "spill")]
     pub(super) async fn read_spilled_outcome(&self, key_bytes: &[u8], hash: u64) -> SpilledRead<V> {
         let (Some(spill_read), Some(tier)) = (self.spill_read.get(), self.engine.spill()) else {
             return SpilledRead::Absent;
         };
+        let mut lost_cold_round = false;
         for _ in 0..SPILL_READ_ROUNDS {
             let (ver, loc) = match self.engine.spilled_loc(key_bytes, hash, self.now_ms()) {
                 engine::SpilledLookup::Spilled(ver, loc) => (ver, loc),
                 engine::SpilledLookup::Resident => return SpilledRead::Resident,
                 engine::SpilledLookup::Absent => return SpilledRead::Absent,
+                engine::SpilledLookup::Cold(hits) => {
+                    match self
+                        .read_cold_hits(spill_read, tier, key_bytes, hash, hits)
+                        .await
+                    {
+                        Some(read) => return read,
+                        None => lost_cold_round = true,
+                    }
+                    continue;
+                }
             };
             match self
                 .read_spilled_at(spill_read, tier, key_bytes, hash, ver, loc)
@@ -459,6 +473,11 @@ where
                 LocRead::Failed => return SpilledRead::Unreadable,
                 LocRead::Rotated => {}
             }
+        }
+        if lost_cold_round {
+            return self
+                .read_cold_locked(spill_read, tier, key_bytes, hash)
+                .await;
         }
         SpilledRead::Unreadable
     }

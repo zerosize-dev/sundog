@@ -16,16 +16,21 @@ const VALUE_LEN: usize = 1_000;
 
 /// An engine in the fingerprint layout over a two-region tier, counting
 /// resident bytes.
-struct Rig {
-    engine: Arc<Engine<u32, String>>,
-    tier: Arc<SpillTier>,
+pub(super) struct Rig {
+    pub(super) engine: Arc<Engine<u32, String>>,
+    pub(super) tier: Arc<SpillTier>,
     dir: std::path::PathBuf,
 }
 
 impl Rig {
-    fn new(label: &str, keeps_ttl_keys: bool) -> Self {
+    pub(super) fn new(label: &str, keeps_ttl_keys: bool) -> Self {
+        Self::with_tti(label, keeps_ttl_keys, None)
+    }
+
+    /// [`Rig::new`] over an engine with a time-to-idle of `tti`.
+    pub(super) fn with_tti(label: &str, keeps_ttl_keys: bool, tti: Option<Duration>) -> Self {
         let dir = temp_dir(label);
-        let (engine, tier) = Self::open(&dir, label, keeps_ttl_keys);
+        let (engine, tier) = Self::open(&dir, label, keeps_ttl_keys, tti);
         Self { engine, tier, dir }
     }
 
@@ -33,12 +38,13 @@ impl Rig {
         dir: &Path,
         label: &str,
         keeps_ttl_keys: bool,
+        tti: Option<Duration>,
     ) -> (Arc<Engine<u32, String>>, Arc<SpillTier>) {
         let cfg = SpillConfig::new(dir, 8192)
             .region_bytes(4096)
             .fingerprint_index(true);
         let tier = Arc::new(SpillTier::open(&cfg, label).expect("tier opens"));
-        let engine = Engine::<u32, String>::new(u64::MAX, None, None, None).count_resident_bytes();
+        let engine = Engine::<u32, String>::new(u64::MAX, tti, None, None).count_resident_bytes();
         engine.init_cold(
             tier.region_count(),
             ColdPolicy {
@@ -55,7 +61,7 @@ impl Rig {
     /// Writes `key` and waits for the flusher to install it on disk. Every
     /// entry of a rig spills, so the install is through once the spill gauge
     /// counts them all.
-    fn spill(&self, key: u32, expires_at_ms: Option<u64>) {
+    pub(super) fn spill(&self, key: u32, expires_at_ms: Option<u64>) {
         let kb = key_bytes(key);
         let bucket = stripe_index_from_hash(hash_key_bytes(kb.as_ref()));
         let _ = put(
@@ -79,7 +85,7 @@ impl Rig {
     }
 
     /// The row of `key`, if it has one.
-    fn row(&self, key: u32) -> Option<(ColdRef, ColdHit)> {
+    pub(super) fn row(&self, key: u32) -> Option<(ColdRef, ColdHit)> {
         let hash = hash_key_bytes(key_bytes(key).as_ref());
         let stripe = self.engine.stripe_lock(stripe_index_from_hash(hash)).read();
         let r = *self.engine.cold_refs(&stripe, hash).first()?;
@@ -87,7 +93,7 @@ impl Rig {
     }
 
     /// The slab entry's bytes for `key`, `0` with none.
-    fn slab_bytes(&self, key: u32) -> u64 {
+    pub(super) fn slab_bytes(&self, key: u32) -> u64 {
         let kb = key_bytes(key);
         let hash = hash_key_bytes(kb.as_ref());
         self.engine
@@ -99,7 +105,7 @@ impl Rig {
     }
 
     /// The counts that agree whatever layout each entry is in.
-    fn assert_counts(&self, live: u64) {
+    pub(super) fn assert_counts(&self, live: u64) {
         assert_eq!(self.engine.live_entry_count(), live, "the live count");
         assert_eq!(self.engine.recompute_live_entry_count(), live);
         assert_eq!(

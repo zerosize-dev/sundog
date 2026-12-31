@@ -68,7 +68,9 @@ use rules::{FLUSH_QUEUE_CAPACITY, record_too_large, refusal_drop_reason};
 
 #[cfg(all(test, not(feature = "sim")))]
 pub(crate) use flusher::ATTACH_PAUSE;
-use record::{decode_record, pread_exact};
+#[cfg(test)]
+use record::decode_record;
+use record::{decode_record_with_key, pread_exact};
 #[cfg(test)]
 pub(crate) use rules::flush_queue_slots;
 #[cfg(test)]
@@ -179,6 +181,18 @@ pub(crate) enum SpillReadAt {
     Rotated,
     /// The pointer is current, and the bytes at it fail their checksum, do
     /// not frame a record, or lie past the end of the region file.
+    Corrupt,
+}
+
+/// What [`SpillTier::read_record_with_key`] found at a pointer: a
+/// [`SpillReadAt`] that also carries the record's key.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SpillReadKeyed {
+    /// The record's key and the rest of it, intact.
+    Found(Bytes, SpilledBytes),
+    /// As [`SpillReadAt::Rotated`].
+    Rotated,
+    /// As [`SpillReadAt::Corrupt`].
     Corrupt,
 }
 
@@ -654,17 +668,32 @@ impl SpillTier {
     /// Returns the underlying [`io::Error`] if the positional read itself
     /// fails.
     pub(crate) fn read_record(&self, loc: SpillLoc) -> io::Result<SpillReadAt> {
+        self.read_record_with_key(loc).map(|read| match read {
+            SpillReadKeyed::Found(_, record) => SpillReadAt::Found(record),
+            SpillReadKeyed::Rotated => SpillReadAt::Rotated,
+            SpillReadKeyed::Corrupt => SpillReadAt::Corrupt,
+        })
+    }
+
+    /// [`SpillTier::read_record`] with the record's key, for a caller that
+    /// holds no copy of it. Blocking.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying [`io::Error`] if the positional read itself
+    /// fails.
+    pub(crate) fn read_record_with_key(&self, loc: SpillLoc) -> io::Result<SpillReadKeyed> {
         #[cfg(test)]
         self.inner.read_calls.fetch_add(1, Ordering::Relaxed);
         #[cfg(test)]
         if self.inner.rotate_reads.load(Ordering::Relaxed) {
-            return Ok(SpillReadAt::Rotated);
+            return Ok(SpillReadKeyed::Rotated);
         }
         let Some(region) = self.inner.regions.get(loc.region as usize) else {
-            return Ok(SpillReadAt::Rotated);
+            return Ok(SpillReadKeyed::Rotated);
         };
         if region.generation.load(Ordering::Acquire) != loc.generation {
-            return Ok(SpillReadAt::Rotated);
+            return Ok(SpillReadKeyed::Rotated);
         }
         let mut buf = vec![0u8; loc.len as usize];
         #[cfg(test)]
@@ -681,13 +710,16 @@ impl SpillTier {
         // bump after the fact means these bytes may already belong to an
         // unrelated later record.
         if region.generation.load(Ordering::Acquire) != loc.generation {
-            return Ok(SpillReadAt::Rotated);
+            return Ok(SpillReadKeyed::Rotated);
         }
         match read {
-            Ok(()) => Ok(decode_record(&buf).map_or(SpillReadAt::Corrupt, SpillReadAt::Found)),
+            Ok(()) => Ok(decode_record_with_key(&buf)
+                .map_or(SpillReadKeyed::Corrupt, |(key, record)| {
+                    SpillReadKeyed::Found(key, record)
+                })),
             // The region file ends before the record does: its bytes are not
             // there for a later read to find.
-            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => Ok(SpillReadAt::Corrupt),
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => Ok(SpillReadKeyed::Corrupt),
             Err(err) => Err(err),
         }
     }
