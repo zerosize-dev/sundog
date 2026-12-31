@@ -12,7 +12,7 @@ use crate::cluster::test_support::feed_mesh_by_hand;
 /// Every `sundog_forward_` counter of `cache` that counted something, summed
 /// by name. A snapshot reads the counters out, so each reading holds what was
 /// counted since the one before.
-fn forward_counters(snapshotter: &Snapshotter, cache: &str) -> BTreeMap<String, u64> {
+pub(super) fn forward_counters(snapshotter: &Snapshotter, cache: &str) -> BTreeMap<String, u64> {
     let mut counted = BTreeMap::new();
     for (key, .., value) in snapshotter.snapshot().into_vec() {
         let name = key.key().name();
@@ -31,8 +31,19 @@ fn forward_counters(snapshotter: &Snapshotter, cache: &str) -> BTreeMap<String, 
     counted
 }
 
+/// [`forward_counters`] without the resends, which a record left unanswered
+/// past its backoff counts however slow the answer.
+pub(super) fn settled_counters(snapshotter: &Snapshotter, cache: &str) -> BTreeMap<String, u64> {
+    let mut counted = forward_counters(snapshotter, cache);
+    counted.remove("sundog_forward_resends_total");
+    counted
+}
+
 /// Waits until `shard` retains no forwarded record.
-async fn ledger_empties(shard: &Arc<Shard<u32, String>>) {
+pub(super) async fn ledger_empties<V>(shard: &Arc<Shard<u32, V>>)
+where
+    V: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+{
     wait_until(
         Duration::from_secs(30),
         "every awaited owner answers",
@@ -63,7 +74,7 @@ async fn both_owners_answering_empties_the_writers_ledger() {
         rig.owners_converge_on(key, Some(&format!("v{key}"))).await;
     }
     assert_eq!(
-        forward_counters(&snapshotter, name),
+        settled_counters(&snapshotter, name),
         BTreeMap::from([("sundog_forward_acked_total".to_owned(), 3)])
     );
     rig.shutdown().await;
@@ -123,12 +134,12 @@ async fn a_held_forward_is_answered_only_once_it_applies() {
     .await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(rig.writer.shard.forwards_retained().0, 1);
-    assert_eq!(forward_counters(&snapshotter, name), BTreeMap::new());
+    assert_eq!(settled_counters(&snapshotter, name), BTreeMap::new());
 
     ledger_empties(&rig.writer.shard).await;
     rig.owners_converge_on(key, Some("skewed")).await;
     assert_eq!(
-        forward_counters(&snapshotter, name),
+        settled_counters(&snapshotter, name),
         BTreeMap::from([("sundog_forward_acked_total".to_owned(), 1)])
     );
     rig.shutdown().await;

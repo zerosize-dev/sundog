@@ -29,16 +29,18 @@ use tokio_util::sync::CancellationToken;
 use self::owner_send::{
     FrameKind, OwnerFrame, frames_by_owner, hand_off_wait, lost_writes, owner_wait, send_to_owner,
 };
-use super::forward_ack::{acknowledge, awaited_owners};
+use super::forward_ack::{acknowledge, awaited_owners, takes_resends};
 use super::turns::in_turns;
 use super::{Cluster, group_in_order};
 use crate::hlc::Hlc;
-use crate::net::{Mesh, MsgClass, OutFrame, SendBudget, batch_forward, batch_replicate};
+use crate::net::{
+    Mesh, MsgClass, OutFrame, SendBudget, batch_forward, batch_replicate, batch_resend,
+};
 use crate::node::NodeId;
 use crate::ownership::OwnershipView;
 use crate::store::{
-    Awaited, FanOutItem, FanOutQueue, FanOutRecords, Mode, PartId, Shard, ShardOps, encode_key,
-    newest_per_backlog, newest_per_key,
+    Awaited, FanOutItem, FanOutQueue, FanOutRecords, ForwardAnswers, Mode, PartId, Shard, ShardOps,
+    encode_key, newest_per_backlog, newest_per_key,
 };
 use crate::wire::{self, Msg, WireRecord};
 
@@ -242,6 +244,9 @@ struct Outgoing {
     records: Vec<WireRecord>,
     /// The forwarded records, which this node's writer waits to hear about.
     forwards: Vec<WireRecord>,
+    /// The forwarded records this node's writer sends again for want of an
+    /// answer.
+    resends: Vec<WireRecord>,
     /// The invalidations of departed writes.
     departed: Vec<DepartedSend>,
     /// The forwards the skew hold of a closing node handed off.
@@ -285,8 +290,9 @@ fn note_awaited<'a>(
 /// Groups `outgoing`'s records and forwards by the exact target-peer set each
 /// replicates to, its part's live owners under `view`, self excluded, as
 /// `ForwardBatch` frames stamped with `view`'s hash: first those, then the handed
-/// forwards in frames of their own, then an invalidation per departed write
-/// for that write's other owners. Each owner then gets one send of its frames
+/// forwards in frames of their own, then the resends as `ForwardResend` frames
+/// to the owners that take them ([`takes_resends`]), then an invalidation per
+/// departed write for that write's other owners. Each owner then gets one send of its frames
 /// in that order ([`frames_by_owner`], [`send_to_owner`]), every owner at once
 /// under `budget`: a send waits for outbox space rather than dropping on
 /// overflow, since a forwarded write's only copy is the frame, and ends once
@@ -302,8 +308,10 @@ fn note_awaited<'a>(
 /// [`HandOff::wait_until`], and every other frame for that owner waits with
 /// them. The single function both an owner's normal fan-out and a non-owner's
 /// forwarded writes route through: "group by owner set instead of broadcast"
-/// has one implementation, not two. Answers, for every forwarded and handed
-/// record, the nodes its writer waits to hear from after this send.
+/// has one implementation, not two. Resend frames count nowhere in
+/// [`lost_writes`], since their records stay retained. Answers, for every
+/// forwarded, resent and handed record, the nodes its writer waits to hear from
+/// after this send.
 async fn fan_out_to_owners(
     mesh: &Mesh,
     cache_name: &SmolStr,
@@ -315,6 +323,7 @@ async fn fan_out_to_owners(
     let Outgoing {
         mut records,
         forwards,
+        resends,
         departed,
         hand_off,
     } = outgoing;
@@ -347,6 +356,17 @@ async fn fan_out_to_owners(
         {
             note_awaited(mesh, view, self_node, &owners, records.iter(), &mut awaited);
             push(&owners, forward_frames(records), FrameKind::HandOff);
+        }
+    }
+    for OwnerGroup { owners, records } in group_by_owner_set(view, self_node, resends) {
+        note_awaited(mesh, view, self_node, &owners, records.iter(), &mut awaited);
+        let targets: Vec<NodeId> = owners
+            .into_iter()
+            .filter(|&node| takes_resends(mesh.peer_protocol(node)))
+            .collect();
+        if !targets.is_empty() {
+            let msgs = batch_resend(cache_name, view.view_hash(), records);
+            push(&targets, msgs, FrameKind::Resend);
         }
     }
     for DepartedSend { targets, records } in departed {
@@ -586,11 +606,12 @@ pub(crate) async fn fan_out_batch<K, V>(
     V: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
 {
     // The queue carries local writes (every mode) and, under
-    // `Mode::Distributed`, forwarded non-owner writes. A burst that wrote a
-    // key twice fans out its newest write once; a forwarded record is used
-    // as-is, with nothing to re-fetch.
+    // `Mode::Distributed`, forwarded non-owner writes and their resends. A
+    // burst that wrote a key twice fans out its newest write once; a
+    // forwarded record is used as-is, with nothing to re-fetch.
     let mut applied: Vec<(K, Hlc)> = Vec::new();
     let mut forwarded: Vec<WireRecord> = Vec::new();
+    let mut resent: Vec<WireRecord> = Vec::new();
     // The forwards a closing node's skew hold handed off, and when the first
     // of them was.
     let mut handed: Vec<WireRecord> = Vec::new();
@@ -598,7 +619,8 @@ pub(crate) async fn fan_out_batch<K, V>(
     for item in notified {
         match item {
             FanOutItem::Applied(key, ver) => applied.push((key, ver)),
-            FanOutItem::Forward(rec) | FanOutItem::Resend(rec) => forwarded.push(rec),
+            FanOutItem::Forward(rec) => forwarded.push(rec),
+            FanOutItem::Resend(rec) => resent.push(rec),
             FanOutItem::HandOff(rec, at) => {
                 handed.push(rec);
                 handed_at = Some(handed_at.map_or(at, |first| first.min(at)));
@@ -606,7 +628,7 @@ pub(crate) async fn fan_out_batch<K, V>(
         }
     }
     let mut unheard = newest_per_key(applied);
-    if unheard.is_empty() && forwarded.is_empty() && handed.is_empty() {
+    if unheard.is_empty() && forwarded.is_empty() && resent.is_empty() && handed.is_empty() {
         return;
     }
 
@@ -628,7 +650,12 @@ pub(crate) async fn fan_out_batch<K, V>(
             "no ownership view; writes not sent"
         );
     }
-    if records.is_empty() && forwarded.is_empty() && departed.is_empty() && handed.is_empty() {
+    if records.is_empty()
+        && forwarded.is_empty()
+        && resent.is_empty()
+        && departed.is_empty()
+        && handed.is_empty()
+    {
         return;
     }
 
@@ -639,6 +666,7 @@ pub(crate) async fn fan_out_batch<K, V>(
         Audience::Owners(None) => {
             let unsent = forwarded
                 .iter()
+                .chain(&resent)
                 .chain(&handed)
                 .map(|rec| (rec.ver, Awaited::Owners(Vec::new())))
                 .collect();
@@ -653,12 +681,28 @@ pub(crate) async fn fan_out_batch<K, V>(
             // than dropped. A local write of the same key in the drain does
             // not stand in for it: the co-owners take the record as one this
             // node kept.
-            let mine: Vec<WireRecord> = forwarded
+            let owned = |rec: &&WireRecord| view.owns(PartId::of_key(rec.key.as_ref()));
+            let mut mine: Vec<WireRecord> = forwarded
                 .iter()
                 .chain(&handed)
-                .filter(|rec| view.owns(PartId::of_key(rec.key.as_ref())))
+                .filter(owned)
                 .cloned()
                 .collect();
+            // A resend is applied here only while fresh by this node's clock;
+            // a stale one this node refuses, and the co-owners judge it by
+            // their own.
+            let owned_resends: Vec<WireRecord> = resent.iter().filter(owned).cloned().collect();
+            if !owned_resends.is_empty() {
+                let (fresh, stale) = shard.fresh_resends(owned_resends);
+                mine.extend(fresh);
+                if !stale.is_empty() {
+                    let answers = ForwardAnswers {
+                        refused: stale,
+                        ..ForwardAnswers::default()
+                    };
+                    shard.forward_answered(cluster.node_id(), answers);
+                }
+            }
             if !mine.is_empty() {
                 let answers = shard.apply_forward_run_settling(mine, Vec::new()).await;
                 acknowledge(
@@ -681,6 +725,7 @@ pub(crate) async fn fan_out_batch<K, V>(
             let outgoing = Outgoing {
                 records,
                 forwards: forwarded,
+                resends: resent,
                 departed: plan,
                 hand_off: handed_at.map(|at| HandOff {
                     records: handed,
@@ -700,6 +745,7 @@ pub(crate) async fn fan_out_batch<K, V>(
         }
         Audience::Peers(peers) => {
             records.extend(forwarded);
+            records.extend(resent);
             let ids: Vec<NodeId> = peers.iter().map(|&(node, _)| node).collect();
             if matches!(mode, Mode::Invalidation) {
                 // A peer that folds gets each live record as a replicate

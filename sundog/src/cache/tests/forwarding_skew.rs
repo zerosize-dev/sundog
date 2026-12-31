@@ -17,36 +17,80 @@ const SKEW_MS: u64 = 1_000;
 const CONVERGE_BUDGET: Duration = Duration::from_secs(30);
 
 /// Three `Mode::Distributed` nodes whose `max_clock_skew` is `SKEW_MS`, the
-/// third with a clock `LEAD_MS` ahead of the other two.
-pub(super) struct SkewRig {
+/// first two owners of every key the third, the writer, does not own. Each
+/// node's clock runs a set number of milliseconds ahead of the system's.
+pub(super) struct SkewRig<V = String>
+where
+    V: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+{
     pub(super) nodes: [Cluster; 3],
     /// The first two nodes' caches, the owners of every key `writer` does not own.
-    pub(super) owners: [Cache<u32, String>; 2],
-    /// The third node's cache, the writer with the fast clock.
-    pub(super) writer: Cache<u32, String>,
+    pub(super) owners: [Cache<u32, V>; 2],
+    /// The third node's cache, the writer.
+    pub(super) writer: Cache<u32, V>,
 }
 
 impl SkewRig {
+    /// The writer's clock `LEAD_MS` ahead of the owners', and a writer that
+    /// retains nothing it forwards, so no resend delivers what a hold is
+    /// there to deliver.
+    ///
+    /// Its views are steady ([`steady_config`]): a test that sends one
+    /// forward, or closes one owner, loses it when a peer the failure detector
+    /// marks down for a moment leaves the sender's peer table or the
+    /// receiver's view.
     pub(super) async fn open(name: &'static str) -> Self {
-        Self::open_with(name, [0, 0, LEAD_MS], steady_config().tombstone_ttl).await
+        let rig = Self::open_on(
+            name,
+            [0, 0, LEAD_MS],
+            steady_config(),
+            steady_config().tombstone_ttl,
+            None,
+        )
+        .await;
+        rig.writer.shard.set_forward_ledger_caps(0, 0);
+        rig
     }
 
-    /// [`SkewRig::open`] with each node's clock `leads` milliseconds ahead of
-    /// the system's, in node order, and a tombstone TTL that outlives every
-    /// test, so no record ages out under one.
+    /// Each node's clock `leads` milliseconds ahead of the system's, in node
+    /// order, and a tombstone TTL that outlives every test, so no record ages
+    /// out under one. The views are steady, as [`SkewRig::open`]'s are.
     pub(super) async fn open_leading(name: &'static str, leads: [u64; 3]) -> Self {
-        Self::open_with(name, leads, Duration::from_secs(600)).await
+        Self::open_on(name, leads, steady_config(), LONG_TTL, None).await
     }
 
-    async fn open_with(name: &'static str, leads: [u64; 3], tombstone_ttl: Duration) -> Self {
-        // Steady views: a test that sends one forward, or closes one owner,
-        // loses it when a peer the failure detector marks down for a moment
-        // leaves the sender's peer table or the receiver's view.
+    /// [`SkewRig::open_leading`] whose failure detector marks a crashed node
+    /// down within seconds.
+    pub(super) async fn open_crashable(name: &'static str, leads: [u64; 3]) -> Self {
+        Self::open_on(name, leads, loopback_config(), LONG_TTL, None).await
+    }
+}
+
+/// A tombstone TTL that outlives every test.
+pub(super) const LONG_TTL: Duration = Duration::from_secs(600);
+
+impl<V> SkewRig<V>
+where
+    V: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+{
+    /// Opens the three nodes on `base`, with `tombstone_ttl`, `resolver` if
+    /// one is named, and each node's clock `leads` milliseconds ahead.
+    pub(super) async fn open_on(
+        name: &'static str,
+        leads: [u64; 3],
+        base: ClusterConfig,
+        tombstone_ttl: Duration,
+        resolver: Option<Arc<dyn ConflictResolver>>,
+    ) -> Self {
         let config = || {
-            steady_config().with(|c| {
+            base.clone().with(|c| {
                 c.max_clock_skew = Some(Duration::from_millis(SKEW_MS));
                 c.tombstone_ttl = tombstone_ttl;
             })
+        };
+        let with_rule = |builder: CacheBuilder<u32, V>| match &resolver {
+            Some(resolver) => builder.resolver(Arc::clone(resolver)),
+            None => builder,
         };
         let clock =
             |lead: u64| -> Arc<dyn Fn() -> u64 + Send + Sync> { Arc::new(move || now_ms() + lead) };
@@ -56,9 +100,7 @@ impl SkewRig {
             .build()
             .await
             .expect("a builds");
-        let cache_a = a
-            .cache::<u32, String>(name)
-            .mode(Mode::distributed())
+        let cache_a = with_rule(a.cache::<u32, V>(name).mode(Mode::distributed()))
             .clock(clock(leads[0]))
             .open()
             .await
@@ -70,9 +112,7 @@ impl SkewRig {
             .await
             .expect("b builds");
         wait_for_peer_count(&b, 1).await;
-        let cache_b = b
-            .cache::<u32, String>(name)
-            .mode(Mode::distributed())
+        let cache_b = with_rule(b.cache::<u32, V>(name).mode(Mode::distributed()))
             .clock(clock(leads[1]))
             .open()
             .await
@@ -84,9 +124,7 @@ impl SkewRig {
             .await
             .expect("c builds");
         wait_for_peer_count(&c, 2).await;
-        let cache_c = c
-            .cache::<u32, String>(name)
-            .mode(Mode::distributed())
+        let cache_c = with_rule(c.cache::<u32, V>(name).mode(Mode::distributed()))
             .clock(clock(leads[2]))
             .open()
             .await
@@ -124,6 +162,22 @@ impl SkewRig {
         keys
     }
 
+    pub(super) async fn shutdown(self) {
+        let Self {
+            nodes: [a, b, c],
+            owners: [cache_a, cache_b],
+            writer,
+        } = self;
+        writer.close().await;
+        cache_b.close().await;
+        cache_a.close().await;
+        c.shutdown().await;
+        b.shutdown().await;
+        a.shutdown().await;
+    }
+}
+
+impl SkewRig {
     async fn owners_read(&self, key: u32) -> [Option<String>; 2] {
         [
             self.owners[0].get(&key).await,
@@ -145,20 +199,6 @@ impl SkewRig {
             },
         )
         .await;
-    }
-
-    pub(super) async fn shutdown(self) {
-        let Self {
-            nodes: [a, b, c],
-            owners: [cache_a, cache_b],
-            writer,
-        } = self;
-        writer.close().await;
-        cache_b.close().await;
-        cache_a.close().await;
-        c.shutdown().await;
-        b.shutdown().await;
-        a.shutdown().await;
     }
 }
 
@@ -249,7 +289,7 @@ async fn a_resend_drained_by_the_fan_out_reaches_the_owners() {
     use crate::store::FanOutItem;
 
     let name = "cache-it-forward-skew-resend";
-    let rig = SkewRig::open(name).await;
+    let rig = SkewRig::open_leading(name, [0, 0, 0]).await;
     let key = rig.keys_the_writer_does_not_own(1)[0];
     let mut rec = test_record(key, "resent", rig.nodes[2].node_id());
     rec.ver.wall_ms = now_ms();
@@ -1061,7 +1101,7 @@ async fn closing_a_cache_or_shutting_down_closes_its_forward_ledger() {
         } else {
             "cache-it-forward-skew-ledger-close"
         };
-        let rig = SkewRig::open(name).await;
+        let rig = SkewRig::open_leading(name, [0, 0, LEAD_MS]).await;
         let key = rig.keys_the_writer_does_not_own(1)[0];
         rig.writer
             .insert(key, "forwarded".into())

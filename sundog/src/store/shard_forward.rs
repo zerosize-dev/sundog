@@ -208,10 +208,6 @@ where
     /// those due again as [`FanOutItem::Resend`]. Does nothing while the
     /// fan-out queue is not open or its backlog is over capacity, and with no
     /// ownership view.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "only the unit tests run a resend pass")
-    )]
     pub(crate) fn resend_due_forwards(&self) {
         if !self.fan_out.is_open() || self.fan_out.len() > self.fan_out_backlog_capacity {
             return;
@@ -246,19 +242,11 @@ where
 
     /// How long the resend task sleeps before its next pass; `None` with
     /// nothing retained. See [`ledger_wait`].
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "only the unit tests read the resend wait")
-    )]
     pub(crate) fn next_forward_wait(&self) -> Option<Duration> {
         ledger_wait(self.lock_forward_ledger().len())
     }
 
     /// Resolves when a record enters an empty ledger.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "only the unit tests wait on the ledger")
-    )]
     pub(crate) fn forward_wake_notified(&self) -> impl Future<Output = ()> + '_ {
         self.forward_wake.notified()
     }

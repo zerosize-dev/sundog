@@ -53,7 +53,7 @@ pub(crate) use tls::fixtures as tls_fixtures;
 mod types;
 
 use frames::record_frame_sent; // consumed by conn::framing via crate::net::record_frame_sent
-pub(crate) use frames::{OutFrame, batch_forward, batch_replicate};
+pub(crate) use frames::{OutFrame, batch_forward, batch_replicate, batch_resend};
 pub use frames::{bytes_sent_total, frames_sent_total};
 pub use handler::RequestHandler;
 pub(crate) use types::{

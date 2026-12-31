@@ -3,14 +3,24 @@
 //! after it sends a record.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
 
 use smol_str::SmolStr;
+use tokio::time::Instant;
 
 use crate::hlc::Hlc;
 use crate::net::Mesh;
 use crate::node::NodeId;
 use crate::store::{Awaited, ForwardAnswers, ShardOps};
 use crate::wire::{self, FORWARD_ACK_BATCH, ForwardAckId, Msg};
+
+/// The longest a closing cache or cluster waits for the answers to the records
+/// it has just forwarded.
+pub(crate) const FORWARD_CLOSE_LINGER: Duration = Duration::from_secs(1);
+
+/// How often the wait for those answers looks at the shards.
+const LINGER_POLL: Duration = Duration::from_millis(20);
 
 /// The ids of one [`Msg::ForwardAck`] toward one writer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,6 +90,12 @@ pub(super) const fn sends_acks_to(protocol: u16) -> bool {
     wire::peer_supports(protocol, wire::PROTOCOL_FORWARD_ACK)
 }
 
+/// Whether an owner speaking `protocol` takes a [`Msg::ForwardResend`]. An
+/// owner this node does not know (`0`) takes none. Pure; unit tested directly.
+pub(super) const fn takes_resends(protocol: u16) -> bool {
+    wire::peer_supports(protocol, wire::PROTOCOL_FORWARD_ACK)
+}
+
 /// What a send of a record leaves its writer waiting for, given `others`, the
 /// other owners of the record's part with the protocol each speaks (`0` for
 /// an owner this node does not know), and `this_node` if it owns the part
@@ -134,9 +150,30 @@ pub(crate) fn acknowledge(
     }
 }
 
+/// Waits while any of `shards` expects the answer to a first send
+/// ([`ShardOps::forwards_unacked_in_flight`]), at most `budget` over all of
+/// them together.
+pub(crate) async fn linger_for_acks(shards: &[Arc<dyn ShardOps>], budget: Duration) {
+    let deadline = Instant::now() + budget;
+    while shards
+        .iter()
+        .any(|shard| shard.forwards_unacked_in_flight())
+    {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        tokio::time::sleep(LINGER_POLL.min(left)).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU8;
+
     use super::*;
+    use crate::ownership::{OwnershipTracker, OwnershipView, ResidencySet};
+    use crate::store::{FanOutItem, Mode, PartId, Shard, encode_key};
 
     /// A version `node` stamped at `wall_ms`.
     fn ver(wall_ms: u64, node: u64) -> Hlc {
@@ -207,6 +244,111 @@ mod tests {
                 refused: vec![ver(2, 4)],
             }
         );
+    }
+
+    /// An owner that is unknown or speaks an older protocol takes no resend.
+    #[test]
+    fn resends_go_only_to_protocol_eleven() {
+        assert!(!takes_resends(0), "an unknown owner");
+        assert!(!takes_resends(wire::PROTOCOL_FORWARD_ACK - 1));
+        assert!(takes_resends(wire::PROTOCOL_FORWARD_ACK));
+        assert!(takes_resends(wire::PROTOCOL_FORWARD_ACK + 1));
+    }
+
+    /// A non-owner shard of node 1 and `count` keys it does not own.
+    fn non_owner(count: usize) -> (Arc<Shard<u32, String>>, Vec<u32>) {
+        let me = NodeId::from(1);
+        let name = SmolStr::new("linger");
+        let k = NonZeroU8::new(2).expect("nonzero");
+        let (tracker, view_tx) =
+            OwnershipTracker::seed(me, &[], &std::collections::HashMap::new(), &name, k);
+        let view = Arc::new(OwnershipView::compute(
+            me,
+            vec![me, NodeId::from(77), NodeId::from(78)],
+            k,
+        ));
+        view_tx.send(Arc::clone(&view)).expect("receiver alive");
+        let shard = Shard::<u32, String>::new(name, Mode::distributed(), me, u64::MAX, None, None)
+            .with_max_clock_skew(Some(Duration::from_secs(1)))
+            .with_ownership(tracker, Arc::new(ResidencySet::new()));
+        let keys = (0u32..100_000)
+            .filter(|key| !view.owns(PartId::of_key(&encode_key(key).expect("encodes"))))
+            .take(count)
+            .collect();
+        (Arc::new(shard), keys)
+    }
+
+    /// The versions of the forwards `shard` has queued.
+    fn queued(shard: &Shard<u32, String>) -> Vec<Hlc> {
+        shard
+            .fan_out_queue()
+            .drain()
+            .iter()
+            .filter_map(|item| match item {
+                FanOutItem::Forward(rec) => Some(rec.ver),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// How long a wait of at most `budget` over `shards` takes.
+    async fn lingered(shards: &[Arc<dyn ShardOps>], budget: Duration) -> Duration {
+        let started = Instant::now();
+        linger_for_acks(shards, budget).await;
+        started.elapsed()
+    }
+
+    /// The wait ends once no answer to a first send is expected: at once with
+    /// nothing retained or a record sent long ago, when the answer arrives,
+    /// when the record's first second has passed, and otherwise at the
+    /// budget, which all shards share.
+    #[tokio::test(start_paused = true)]
+    async fn the_linger_is_bounded_once_over_all_shards() {
+        let (first, keys) = non_owner(2);
+        let (second, other_keys) = non_owner(1);
+        let both: [Arc<dyn ShardOps>; 2] = [Arc::clone(&first) as _, Arc::clone(&second) as _];
+        assert_eq!(lingered(&both, FORWARD_CLOSE_LINGER).await, Duration::ZERO);
+
+        first.insert(keys[0], "v".into()).await.expect("forwarded");
+        second
+            .insert(other_keys[0], "v".into())
+            .await
+            .expect("forwarded");
+        assert_eq!(
+            lingered(&both, FORWARD_CLOSE_LINGER).await,
+            FORWARD_CLOSE_LINGER,
+            "records never sent are waited for, once"
+        );
+
+        let owners = || Awaited::Owners(vec![NodeId::from(77)]);
+        let sent_first = queued(&first);
+        first.mark_forwards_sent(vec![(sent_first[0], owners())], 0);
+        second.mark_forwards_sent(vec![(queued(&second)[0], owners())], 0);
+        assert_eq!(
+            lingered(&both, Duration::from_secs(10)).await,
+            Duration::from_secs(1),
+            "a record is waited for a second from its first send"
+        );
+        assert_eq!(lingered(&both, FORWARD_CLOSE_LINGER).await, Duration::ZERO);
+
+        first.insert(keys[1], "v".into()).await.expect("forwarded");
+        let ver = queued(&first)[0];
+        first.mark_forwards_sent(vec![(ver, owners())], 0);
+        let answering = Arc::clone(&first);
+        let answer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let answers = ForwardAnswers {
+                settled: vec![ver],
+                ..ForwardAnswers::default()
+            };
+            ShardOps::forward_answered(answering.as_ref(), NodeId::from(77), answers);
+        });
+        let took = lingered(&both, FORWARD_CLOSE_LINGER).await;
+        assert!(
+            (Duration::from_millis(300)..=Duration::from_millis(300) + LINGER_POLL).contains(&took),
+            "the wait ends at the poll that follows the answer: {took:?}"
+        );
+        answer.await.expect("the answer is given");
     }
 
     /// A writer that is unknown or speaks an older protocol is sent no ack.

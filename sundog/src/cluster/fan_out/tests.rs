@@ -1211,9 +1211,19 @@ mod acknowledging {
     use std::num::NonZeroU8;
 
     use super::*;
-    use crate::cluster::test_support::loopback_config;
+    use crate::cluster::test_support::{loopback_config, register_shard, wait_for_peer_count};
+    use crate::net::InboundMsg;
     use crate::net::test_support::{BucketPullHandler, peer_at, spawn_mesh};
     use crate::ownership::{OwnershipTracker, ResidencySet};
+
+    /// The next message `inbound` receives.
+    async fn next_message(inbound: &mut tokio::sync::mpsc::Receiver<InboundMsg>) -> Msg {
+        tokio::time::timeout(Duration::from_secs(10), inbound.recv())
+            .await
+            .expect("a message arrives")
+            .expect("the mesh is up")
+            .msg
+    }
 
     /// The owners of a two-owner view of nodes 1 to 3: node 2 speaks a
     /// protocol without acknowledgements, node 3 this build's.
@@ -1330,5 +1340,285 @@ mod acknowledging {
             .sum();
         assert_eq!(acked, 1);
         cluster.shutdown().await;
+    }
+
+    /// A resend frame goes only to the owners that take one, and each is
+    /// still awaited; an owner the peer table does not know gets none.
+    #[tokio::test]
+    async fn an_old_owner_is_never_sent_a_resend() {
+        let (me, old, new) = (NodeId::from(1), NodeId::from(2), NodeId::from(3));
+        let (mesh, _inbound) = spawn_mesh(me, Arc::new(BucketPullHandler::default())).await;
+        let (old_mesh, mut old_inbound) =
+            spawn_mesh(old, Arc::new(BucketPullHandler::default())).await;
+        let (new_mesh, mut new_inbound) =
+            spawn_mesh(new, Arc::new(BucketPullHandler::default())).await;
+        let mut old_peer = peer_at(old, old_mesh.local_addr());
+        old_peer.protocol = wire::PROTOCOL_FORWARD_ACK - 1;
+        mesh.update_peers(vec![old_peer.clone(), peer_at(new, new_mesh.local_addr())]);
+        let view =
+            OwnershipView::compute(me, vec![me, old, new], NonZeroU8::new(2).expect("nonzero"));
+        let rec = (0u32..100_000)
+            .map(wire_record_for_u32)
+            .find(|rec| {
+                let owners = view.owners_of(PartId::of_key(&rec.key));
+                owners.contains(&old) && owners.contains(&new)
+            })
+            .expect("a key both peers own");
+        let send = async |outgoing| {
+            fan_out_to_owners(
+                &mesh,
+                &SmolStr::new("c"),
+                &view,
+                me,
+                outgoing,
+                SendBudget::Idle(Duration::from_secs(10)),
+            )
+            .await
+        };
+
+        let awaited = send(Outgoing {
+            resends: vec![rec.clone()],
+            ..Outgoing::default()
+        })
+        .await;
+        assert_eq!(awaited, vec![(rec.ver, Awaited::Owners(vec![new]))]);
+        let resent = next_message(&mut new_inbound).await;
+        assert!(
+            matches!(&resent, Msg::ForwardResend { view_hash, recs, .. }
+                if *view_hash == view.view_hash() && recs == std::slice::from_ref(&rec)),
+            "{resent:?}"
+        );
+        // The old owner's first frame is the forward sent after the resend.
+        send(Outgoing {
+            forwards: vec![rec.clone()],
+            ..Outgoing::default()
+        })
+        .await;
+        let first = next_message(&mut old_inbound).await;
+        assert!(matches!(first, Msg::ForwardBatch { .. }), "{first:?}");
+
+        mesh.update_peers(vec![old_peer]);
+        let awaited = send(Outgoing {
+            resends: vec![rec.clone()],
+            ..Outgoing::default()
+        })
+        .await;
+        assert_eq!(
+            awaited,
+            vec![(rec.ver, Awaited::Owners(vec![new]))],
+            "an owner this node does not know stays awaited"
+        );
+        mesh.shutdown().await;
+        old_mesh.shutdown().await;
+        new_mesh.shutdown().await;
+    }
+
+    /// The forward counters above zero, each keyed by its name and `cache`
+    /// label.
+    fn forward_counters_by_cache(
+        snapshotter: &metrics_util::debugging::Snapshotter,
+    ) -> std::collections::BTreeMap<String, u64> {
+        snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(key, ..)| key.key().name().starts_with("sundog_forward_"))
+            .filter_map(|(key, _, _, value)| match value {
+                metrics_util::debugging::DebugValue::Counter(n) if n > 0 => {
+                    let cache = key
+                        .key()
+                        .labels()
+                        .find(|label| label.key() == "cache")?
+                        .value()
+                        .to_owned();
+                    Some((format!("{} {cache}", key.key().name()), n))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A `Mode::Distributed` shard of `node` with a `max_clock_skew` of a
+    /// second.
+    fn skewed_shard(name: &SmolStr, node: NodeId, tombstone_ttl: Duration) -> Shard<u32, String> {
+        Shard::<u32, String>::new(
+            name.clone(),
+            Mode::distributed(),
+            node,
+            u64::MAX,
+            None,
+            None,
+        )
+        .with_tombstone_ttl(tombstone_ttl)
+        .with_max_clock_skew(Some(Duration::from_secs(1)))
+    }
+
+    /// A resend drained once this node owns its part is applied here while it
+    /// is fresh, and refused by this node once it is too old; either way the
+    /// sole owner's answer releases it.
+    #[tokio::test]
+    async fn a_resend_drained_by_its_new_owner_is_applied_only_while_fresh() {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let cluster = Cluster::builder("cluster-it-fan-out-self-resend")
+            .seeds(std::iter::empty())
+            .config(loopback_config())
+            .build()
+            .await
+            .expect("cluster builds");
+        let me = cluster.node_id();
+        let k = NonZeroU8::new(2).expect("nonzero");
+        for (cache, tombstone_ttl, fresh) in [
+            ("self-resend-fresh", Duration::from_secs(600), true),
+            ("self-resend-stale", Duration::from_secs(1), false),
+        ] {
+            let name = SmolStr::new(cache);
+            let (tracker, view_tx) =
+                OwnershipTracker::seed(me, &[], &std::collections::HashMap::new(), &name, k);
+            let wide = Arc::new(OwnershipView::compute(
+                me,
+                vec![me, NodeId::from(77), NodeId::from(78)],
+                k,
+            ));
+            view_tx.send(Arc::clone(&wide)).expect("receiver alive");
+            let shard = skewed_shard(&name, me, tombstone_ttl)
+                .with_ownership(tracker, Arc::new(ResidencySet::new()));
+            let key = (0u32..100_000)
+                .find(|key| !wide.owns(PartId::of_key(&encode_key(key).expect("encodes"))))
+                .expect("a key this node does not own");
+            shard.insert(key, "v".into()).await.expect("forwarded");
+            let resends: Vec<FanOutItem<u32>> = shard
+                .fan_out_queue()
+                .drain()
+                .into_iter()
+                .map(|item| match item {
+                    FanOutItem::Forward(rec) => FanOutItem::Resend(rec),
+                    other => panic!("a forward, got {other:?}"),
+                })
+                .collect();
+            view_tx
+                .send(Arc::new(OwnershipView::compute(me, vec![me], k)))
+                .expect("receiver alive");
+
+            fan_out_batch(&shard, &cluster, &name, Mode::distributed(), resends).await;
+
+            assert_eq!(shard.get(&key).await.is_some(), fresh, "{cache}");
+            assert_eq!(shard.forwards_retained(), (0, 0), "{cache}");
+        }
+        let counted = forward_counters_by_cache(&snapshotter);
+        assert_eq!(
+            counted,
+            std::collections::BTreeMap::from([
+                ("sundog_forward_acked_total self-resend-fresh".to_owned(), 1),
+                (
+                    "sundog_forward_stale_dropped_total self-resend-stale".to_owned(),
+                    1
+                ),
+                (
+                    "sundog_forward_unconfirmed_total self-resend-stale".to_owned(),
+                    1
+                ),
+            ])
+        );
+        cluster.shutdown().await;
+    }
+
+    /// A resend of a record its writer owns by the time it drains reaches the
+    /// co-owner whether or not the writer's clock finds it fresh, and the
+    /// writer's own answer, settled or refused, releases it only together with
+    /// the co-owner's: not with the answers the earlier send awaited.
+    #[tokio::test]
+    async fn an_owned_resend_reaches_its_co_owner_and_waits_for_it() {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let config = || loopback_config().with(|c| c.phi_threshold = 1_000.0);
+        let writer = Cluster::builder("cluster-it-fan-out-owned-resend")
+            .seeds(std::iter::empty())
+            .config(config())
+            .build()
+            .await
+            .expect("the writer builds");
+        let other = Cluster::builder("cluster-it-fan-out-owned-resend")
+            .seeds([writer.local_gossip_addr()])
+            .config(config())
+            .build()
+            .await
+            .expect("the co-owner builds");
+        wait_for_peer_count(&writer, 1).await;
+        let (me, co_owner, gone) = (writer.node_id(), other.node_id(), NodeId::from(77));
+        let k = NonZeroU8::new(2).expect("nonzero");
+        for (cache, tombstone_ttl, fresh) in [
+            ("owned-resend-fresh", Duration::from_secs(600), true),
+            ("owned-resend-stale", Duration::from_secs(1), false),
+        ] {
+            let name = SmolStr::new(cache);
+            let receiver = Arc::new(skewed_shard(&name, co_owner, Duration::from_secs(600)));
+            register_shard(&other, &name, Arc::clone(&receiver) as _);
+            let (tracker, view_tx) =
+                OwnershipTracker::seed(me, &[], &std::collections::HashMap::new(), &name, k);
+            let wide = Arc::new(OwnershipView::compute(
+                me,
+                vec![me, gone, NodeId::from(78)],
+                k,
+            ));
+            view_tx.send(Arc::clone(&wide)).expect("receiver alive");
+            let shard = skewed_shard(&name, me, tombstone_ttl)
+                .with_ownership(tracker, Arc::new(ResidencySet::new()));
+            let key = (0u32..100_000)
+                .find(|key| !wide.owns(PartId::of_key(&encode_key(key).expect("encodes"))))
+                .expect("a key this node does not own");
+            shard.insert(key, "v".into()).await.expect("forwarded");
+            let ver = match shard.fan_out_queue().drain().as_slice() {
+                [FanOutItem::Forward(rec)] => rec.ver,
+                other => panic!("one forward, got {other:?}"),
+            };
+            // The first send awaits this node and one other, which answers.
+            shard.mark_forwards_sent(
+                vec![(ver, Awaited::Owners(vec![gone, me]))],
+                wide.view_hash(),
+            );
+            let settled = || ForwardAnswers {
+                settled: vec![ver],
+                ..ForwardAnswers::default()
+            };
+            shard.forward_answered(gone, settled());
+            view_tx
+                .send(Arc::new(OwnershipView::compute(me, vec![me, co_owner], k)))
+                .expect("receiver alive");
+            // Past the spacing of a resend for a changed view.
+            tokio::time::sleep(Duration::from_millis(1_100)).await;
+            shard.resend_due_forwards();
+            let resends = shard.fan_out_queue().drain();
+            assert!(
+                matches!(resends.as_slice(), [FanOutItem::Resend(_)]),
+                "{cache}: {resends:?}"
+            );
+
+            fan_out_batch(&shard, &writer, &name, Mode::distributed(), resends).await;
+
+            assert_eq!(shard.forwards_retained().0, 1, "{cache}");
+            assert_eq!(shard.get(&key).await.is_some(), fresh, "{cache}");
+            crate::cluster::test_support::wait_until(
+                Duration::from_secs(10),
+                "the co-owner applies the resend",
+                async || receiver.get(&key).await.as_deref() == Some("v"),
+            )
+            .await;
+            shard.forward_answered(co_owner, settled());
+            assert_eq!(shard.forwards_retained(), (0, 0), "{cache}");
+        }
+        let counted = forward_counters_by_cache(&snapshotter);
+        let expected = [
+            "sundog_forward_acked_total owned-resend-fresh",
+            "sundog_forward_resends_total owned-resend-fresh",
+            "sundog_forward_resends_total owned-resend-stale",
+            "sundog_forward_stale_dropped_total owned-resend-stale",
+            "sundog_forward_unconfirmed_total owned-resend-stale",
+        ];
+        assert_eq!(counted, expected.map(|name| (name.to_owned(), 1)).into());
+        other.shutdown().await;
+        writer.shutdown().await;
     }
 }

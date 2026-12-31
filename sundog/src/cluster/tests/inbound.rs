@@ -1240,6 +1240,12 @@ impl AckRig {
 
     /// The shard, both meshes and the running loop.
     async fn start() -> Self {
+        Self::start_with(Duration::from_secs(600)).await
+    }
+
+    /// [`AckRig::start`] with a shard that keeps a delete for
+    /// `tombstone_ttl`.
+    async fn start_with(tombstone_ttl: Duration) -> Self {
         let (node, peer) = (NodeId::from(Self::SELF), NodeId::from(Self::PEER));
         let view = Arc::new(OwnershipView::compute(
             node,
@@ -1263,7 +1269,7 @@ impl AckRig {
                 None,
                 None,
             )
-            .with_tombstone_ttl(Duration::from_secs(600))
+            .with_tombstone_ttl(tombstone_ttl)
             .with_max_clock_skew(Some(Duration::from_secs(1)))
             .with_ownership(tracker, Arc::new(crate::ownership::ResidencySet::new())),
         );
@@ -1439,6 +1445,47 @@ async fn a_resend_is_answered_whether_or_not_the_writer_kept_it() {
             .recent(NodeId::from(AckRig::PEER), Duration::from_secs(60)),
         "a resend counts as its sender streaming records here"
     );
+    rig.stop().await;
+}
+
+/// A resend of a write its owner removed, and whose delete it has collected,
+/// is refused as stale and leaves the key absent. The same record in a plain
+/// forward, which makes no such check, brings the key back.
+#[tokio::test]
+async fn a_resend_never_revives_a_key_removed_and_collected() {
+    let tombstone_ttl = Duration::from_secs(4);
+    let mut rig = AckRig::start_with(tombstone_ttl).await;
+    let key = rig.key(false);
+    let rec = written_by_peer(key, Duration::ZERO);
+    let forward = |view_hash| Msg::ForwardBatch {
+        cache: SmolStr::new("users"),
+        view_hash,
+        hops: 0,
+        recs: vec![rec.clone()],
+    };
+    rig.send(forward(rig.view.view_hash())).await;
+    assert_eq!(rig.next_ack().await, (vec![ack_id(&rec)], Vec::new()));
+    rig.shard.remove(&key).await.expect("the owner removes");
+    assert_eq!(rig.shard.tombstone_count(), 1);
+    tokio::time::sleep(tombstone_ttl + Duration::from_millis(500)).await;
+    ShardOps::gc_tombstones(rig.shard.as_ref(), false).await;
+    assert_eq!(rig.shard.tombstone_count(), 0, "the delete is collected");
+
+    rig.send(Msg::ForwardResend {
+        cache: SmolStr::new("users"),
+        view_hash: rig.view.view_hash(),
+        hops: 0,
+        recs: vec![rec.clone()],
+    })
+    .await;
+    assert_eq!(rig.next_ack().await, (Vec::new(), vec![ack_id(&rec)]));
+    assert_eq!(rig.shard.get(&key).await, None);
+
+    rig.send(forward(rig.view.view_hash())).await;
+    wait_until(Duration::from_secs(10), "the forward applies", async || {
+        rig.shard.get(&key).await.is_some()
+    })
+    .await;
     rig.stop().await;
 }
 

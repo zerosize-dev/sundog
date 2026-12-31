@@ -150,8 +150,8 @@ struct Entry {
     attempts: u32,
     /// When the ledger took the record.
     retained_at: Instant,
-    /// The nodes whose answers release the record. Empty until a send names
-    /// them.
+    /// The nodes whose answers release the record. Empty while the record is
+    /// queued, until its send names them.
     awaited: Vec<NodeId>,
     /// The answers so far, `true` for a refusal, at most one per node.
     answered: Vec<(NodeId, bool)>,
@@ -339,7 +339,9 @@ impl ForwardLedger {
 
     /// One pass at `now`: releases every record past `deadline`, and hands
     /// `push` up to `max` records due again, oldest stamp first. A record is
-    /// queued again only if `push` returns `true`. `push` is not called with
+    /// queued again only if `push` returns `true`. A queued record awaits
+    /// nobody, so an answer that arrives before its send returns is kept and
+    /// measured against the nodes that send names. `push` is not called with
     /// nothing due. Returns how many records were queued and how many
     /// expired.
     pub(super) fn take_due(
@@ -383,6 +385,7 @@ impl ForwardLedger {
         for ver in &due {
             if let Some(entry) = self.entries.get_mut(ver) {
                 entry.sent = None;
+                entry.awaited.clear();
                 entry.attempts = entry.attempts.saturating_add(1);
             }
         }
@@ -566,6 +569,24 @@ mod tests {
             NONE_LEFT
         );
         // Node 2 is no longer awaited, and node 1's answer stands.
+        assert_eq!(ledger.answer(ver(10), node(3), false), ACKED);
+    }
+
+    #[test]
+    fn a_queued_resend_is_released_only_by_its_own_send() {
+        let now = Instant::now();
+        let mut ledger = ledger();
+        ledger.retain(rec(1, 10, 1), false, now);
+        ledger.mark_sent(ver(10), &[node(1), node(2)], 7, now);
+        ledger.answer(ver(10), node(1), false);
+        let later = now + secs(1);
+        assert_eq!(pass(&mut ledger, later, 8, 8, true).1, (1, 0));
+        // Node 2 completes the earlier send's nodes, ahead of this send.
+        assert_eq!(ledger.answer(ver(10), node(2), false), NONE_LEFT);
+        assert_eq!(
+            ledger.mark_sent(ver(10), &[node(2), node(3)], 8, later),
+            NONE_LEFT
+        );
         assert_eq!(ledger.answer(ver(10), node(3), false), ACKED);
     }
 

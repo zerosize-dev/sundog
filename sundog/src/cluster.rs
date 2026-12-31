@@ -655,7 +655,9 @@ impl Cluster {
     /// owners of their parts, as [`Cache::close`](crate::cache::Cache::close)
     /// does, with the same bounded wait for an owner that its view names and
     /// that is missing from the peer table, and the same count, an upper
-    /// bound on the loss, of those no owner takes.
+    /// bound on the loss, of those no owner takes. It then waits up to 1 s,
+    /// once for all caches together, for the answers to the records just
+    /// forwarded.
     /// A node with [`Mode::Distributed`] caches then reconciles the parts it
     /// owns, folds included, with each live co-owner, retrying a round that
     /// fails or answers `Stale` within that co-owner's share of
@@ -687,6 +689,11 @@ impl Cluster {
         for shard in self.inner.shards.read_shards().values() {
             shard.seal_fan_out();
         }
+        // Collected first so the read guard is never held across an .await.
+        let sealed: Vec<Arc<dyn ShardOps>> =
+            self.inner.shards.read_shards().values().cloned().collect();
+        forward_ack::linger_for_acks(&sealed, forward_ack::FORWARD_CLOSE_LINGER).await;
+        drop(sealed);
         self.hand_off_before_leaving().await;
         self.inner.cancel.cancel();
         self.inner.tracker.close();

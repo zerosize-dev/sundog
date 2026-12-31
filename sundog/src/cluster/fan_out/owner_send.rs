@@ -27,6 +27,8 @@ pub(super) enum FrameKind {
     HandOff,
     /// The invalidation of one departed write.
     Invalidation,
+    /// Records a writer sends again, retained until answered.
+    Resend,
 }
 
 /// One frame of a fan-out batch and the owners it goes to. A
@@ -63,6 +65,9 @@ pub(super) fn frames_by_owner(frames: &[OwnerFrame]) -> Vec<(NodeId, Vec<usize>)
 ///   owner that received the same forward from the writer holds its own copy,
 ///   so this is an upper bound on the loss;
 /// - the write of an invalidation frame some target missed.
+///
+/// A resend frame counts nothing: its records stay retained whether or not a
+/// target takes it.
 ///
 /// Pure; unit tested directly.
 pub(super) fn lost_writes(
@@ -210,7 +215,7 @@ mod tests {
 
     use super::*;
     use crate::hlc::Hlc;
-    use crate::net::batch_forward;
+    use crate::net::{batch_forward, batch_resend};
 
     fn record(key: u32) -> WireRecord {
         WireRecord {
@@ -324,6 +329,19 @@ mod tests {
             1,
             "one owner taking a frame keeps its records"
         );
+    }
+
+    #[test]
+    fn lost_writes_ignores_resend_frames() {
+        let resend = batch_resend(&SmolStr::new("c"), 7, vec![record(1)]).remove(0);
+        let frames = [owner_frame(resend, &[2, 3], FrameKind::Resend)];
+        for delivered in [0, 1, 2] {
+            assert_eq!(
+                lost_writes(&frames, &[delivered], |_| false),
+                0,
+                "{delivered} targets took it"
+            );
+        }
     }
 
     #[test]

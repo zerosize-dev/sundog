@@ -161,10 +161,6 @@ pub(crate) fn batch_forward(
 
 /// [`batch_forward`] for records their writer sends again: every chunk is a
 /// [`Msg::ForwardResend`] stamped with the sender's `view_hash`, at hop 0.
-#[cfg_attr(
-    any(not(test), feature = "sim"),
-    expect(dead_code, reason = "only the unit tests build a resend batch")
-)]
 pub(crate) fn batch_resend(
     cache_name: &SmolStr,
     view_hash: u64,

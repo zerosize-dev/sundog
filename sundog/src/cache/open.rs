@@ -13,6 +13,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+use crate::cluster::forward_ack::{FORWARD_CLOSE_LINGER, linger_for_acks};
 use crate::cluster::{Cluster, closing};
 use crate::config::ClusterConfig;
 use crate::error::CacheError;
@@ -416,7 +417,9 @@ where
 /// that must be forwarded to another owner fails with [`CacheError::Closed`].
 /// The seal applies the folds still pending in a merge-coalesce window first,
 /// so they join that backlog, then hands it the forwards held for clock skew,
-/// so the other owners take them over. The forward ledger closes once no task
+/// so the other owners take them over. Before the tasks are cancelled it waits
+/// up to [`FORWARD_CLOSE_LINGER`] for the answers to the records it has just
+/// forwarded ([`linger_for_acks`]). The forward ledger closes once no task
 /// runs, and the name is freed last, after the spill tier has closed.
 pub(super) async fn tear_down<K, V>(
     cluster: &Cluster,
@@ -428,6 +431,8 @@ pub(super) async fn tear_down<K, V>(
     V: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
 {
     shard.seal_for_close();
+    let closing = [Arc::clone(shard) as Arc<dyn ShardOps>];
+    linger_for_acks(&closing, FORWARD_CLOSE_LINGER).await;
     cancel.cancel();
     tasks.close();
     tasks.wait().await;

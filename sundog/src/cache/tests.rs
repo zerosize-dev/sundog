@@ -16,6 +16,7 @@ mod fetch_many_pure;
 #[cfg(feature = "spill")]
 mod fetch_unreadable;
 mod forward_ack;
+mod forward_resend;
 mod forwarding;
 mod forwarding_skew;
 mod get_many;

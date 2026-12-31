@@ -122,7 +122,32 @@ pub(super) async fn spawn_cache_tasks<K, V>(
             merge_coalesce_task(Arc::clone(shard), cancel.clone()),
         );
     }
-    if matches!(mode, Mode::Distributed { .. }) && shard.holds_skewed_forwards() {
+    if matches!(mode, Mode::Distributed { .. }) {
+        spawn_forward_tasks(cluster, shard, name, cancel, tasks);
+    }
+    if let Some(requests) = shard.take_refresh_requests() {
+        cluster.spawn_tracked_in(
+            tasks,
+            refresh_task(Arc::clone(shard), cluster.clone(), requests, cancel.clone()),
+        );
+    }
+}
+
+/// The loops for the writes a `Mode::Distributed` cache forwards and is
+/// forwarded: [`forward_ledger_task`], and [`skew_hold_task`] for a cache with
+/// a `max_clock_skew`, whose answers for the records it releases go back to
+/// their writers.
+fn spawn_forward_tasks<K, V>(
+    cluster: &Cluster,
+    shard: &Arc<Shard<K, V>>,
+    name: &SmolStr,
+    cancel: &CancellationToken,
+    tasks: &TaskTracker,
+) where
+    K: Hash + Eq + Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+    V: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+{
+    if shard.holds_skewed_forwards() {
         let (acks_over, cache) = (cluster.clone(), name.clone());
         let answered = Arc::clone(shard) as Arc<dyn ShardOps>;
         let on_answers = move |answers: ForwardAnswers| {
@@ -139,12 +164,10 @@ pub(super) async fn spawn_cache_tasks<K, V>(
             skew_hold_task(Arc::clone(shard), on_answers, cancel.clone()),
         );
     }
-    if let Some(requests) = shard.take_refresh_requests() {
-        cluster.spawn_tracked_in(
-            tasks,
-            refresh_task(Arc::clone(shard), cluster.clone(), requests, cancel.clone()),
-        );
-    }
+    cluster.spawn_tracked_in(
+        tasks,
+        forward_ledger_task(Arc::clone(shard), cancel.clone()),
+    );
 }
 
 /// Drives [`Shard::flush_due_pending_merges`] for a cache configured with
@@ -237,6 +260,33 @@ pub(super) async fn skew_hold_task<K, V>(
                 () = cancel.cancelled() => return,
                 () = shard.skew_wake_notified() => {}
                 () = tokio::time::sleep(wait) => on_answers(shard.release_due_skewed().await),
+            },
+        }
+    }
+}
+
+/// Drives [`Shard::resend_due_forwards`] for a `Mode::Distributed` cache:
+/// parks on [`Shard::forward_wake_notified`] while the shard retains no
+/// forwarded write, so an idle cache costs no wake-ups, and otherwise runs a
+/// pass after each [`Shard::next_forward_wait`]. A pass queues nothing once
+/// the fan-out queue is sealed, so a closing cache sends nothing again.
+pub(super) async fn forward_ledger_task<K, V>(shard: Arc<Shard<K, V>>, cancel: CancellationToken)
+where
+    K: Hash + Eq + Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+    V: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+{
+    loop {
+        // A record that enters an empty ledger after the wait is computed
+        // leaves a permit with `forward_wake`, so the select wakes at once.
+        match shard.next_forward_wait() {
+            None => tokio::select! {
+                () = cancel.cancelled() => return,
+                () = shard.forward_wake_notified() => {}
+            },
+            Some(wait) => tokio::select! {
+                () = cancel.cancelled() => return,
+                () = shard.forward_wake_notified() => {}
+                () = tokio::time::sleep(wait) => shard.resend_due_forwards(),
             },
         }
     }
