@@ -295,11 +295,12 @@ fn note_awaited<'a>(
 /// departed write for that write's other owners. Each owner then gets one send of its frames
 /// in that order ([`frames_by_owner`], [`send_to_owner`]), every owner at once
 /// under `budget`: a send waits for outbox space rather than dropping on
-/// overflow, since a forwarded write's only copy is the frame, and ends once
+/// overflow, since this node does not store a forwarded write, and ends once
 /// the owner's outbox takes nothing for the budget's idle time. Its frames
 /// left then are dropped and the owner marked dirty, which anti-entropy
 /// repairs for a record this node stores; a forwarded write no owner took,
-/// and a departed write's invalidation an owner missed, are lost, counted in
+/// which is sent again if its writer retains it, and a departed write's
+/// invalidation an owner missed are counted in
 /// `sundog_fan_out_lost_writes_total{cache}` ([`lost_writes`]). That counter
 /// includes each handed forward no owner took, one whose part has no other
 /// owner under `view` among them, an upper bound on the loss since an owner
@@ -403,8 +404,8 @@ async fn fan_out_to_owners(
         tracing::warn!(
             cache = %cache_name,
             lost,
-            "fan-out frames missed their owners; the writes only they carried from this node are \
-             counted as lost"
+            "fan-out frames missed their owners; the writes this node does not store are \
+             counted as lost, and a retained record is sent again"
         );
     }
     awaited

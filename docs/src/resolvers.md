@@ -130,13 +130,18 @@ they were made and applies the folds in that order. A `Distributed` node that
 does not own the key forwards its adds to the owners in the order it drew the
 numbers, over one ordered link per owner.
 
-Four cases put a higher number on a replica ahead of a lower one, and a
+Five cases put a higher number on a replica ahead of a lower one, and a
 remove built from a read of that replica then covers the lower number when it
 arrives:
 
 - **An ownership change while forwards are in flight.** Two forwards of one
   writer can reach different owners, or one can take an extra hop through a
   node whose view differs.
+- **A forward sent again.** A writer resends a forward that an owner has not
+  answered, which can then apply after a later one. A resend of an add that
+  applies after a later number of the same writer was applied and removed is
+  covered and dropped. `merge` has to be idempotent: an owner can take one
+  contribution more than once.
 - **A forward an owner holds for clock skew.** A later forward of the writer
   that arrives as the owner's clock crosses the bound applies first, and a
   held forward is dropped when the hold is full or its stamp is past the

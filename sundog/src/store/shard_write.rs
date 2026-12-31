@@ -277,8 +277,9 @@ where
     /// other write path here. The caller queues the returned record with
     /// [`Shard::queue_forward`] and counts
     /// `sundog_forwarded_writes_total{cache}`; this method only builds the
-    /// record and emits the event. An owner that refuses the record's stamp
-    /// for clock skew holds it and applies it once its clock allows; see
+    /// record and emits the event. [`Shard::queue_forward`] also retains the
+    /// record until its owners answer. An owner that refuses the record's
+    /// stamp for clock skew holds it and applies it once its clock allows; see
     /// `ShardOps::apply_forwarded_batch`.
     fn forward_write(
         &self,
@@ -450,8 +451,8 @@ where
     /// otherwise: the tail every local-write entry point shares,
     /// [`Shard::insert_expiring`] and a coalesced [`Shard::merge`] fold's
     /// flush alike. A forwarded record is stored by none but the owners, so
-    /// one that refuses its stamp for clock skew holds it; see
-    /// [`Shard::forward_write`].
+    /// one that refuses its stamp for clock skew holds it, and this node
+    /// retains a copy to send again; see [`Shard::forward_write`].
     pub(super) fn apply_or_forward(
         &self,
         key: K,

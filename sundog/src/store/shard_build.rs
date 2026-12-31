@@ -630,8 +630,8 @@ where
     /// not applied, and counts in `sundog_clock_skew_rejected_total{cache}`.
     /// This method only refuses: whether the record is lost is the caller's
     /// to decide. A record from a replication, anti-entropy or transfer is
-    /// offered again by its sender, while a forward is the only copy and the
-    /// caller holds it (see `Shard::hold_skewed`).
+    /// offered again by its sender, while a forward may be stored by no node,
+    /// so the caller holds it (see `Shard::hold_skewed`).
     pub(super) fn observe_remote(&self, remote: Hlc) -> bool {
         let now = self.now_ms();
         let accepted = {

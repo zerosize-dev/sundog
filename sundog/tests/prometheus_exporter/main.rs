@@ -15,6 +15,7 @@ mod batch;
 mod closed;
 #[path = "../common/mod.rs"]
 mod common;
+mod forward_ack;
 mod pins;
 mod seeds;
 #[cfg(feature = "spill")]
@@ -24,7 +25,12 @@ mod support;
 use crate::ae_repaired::ae_repaired_pin_metrics;
 use crate::batch::batch_read_pin_metrics;
 use crate::closed::{
-    closed_cache_gauge_pins, closed_skew_hold_gauge_pins, shut_down_cluster_gauge_pins,
+    closed_cache_gauge_pins, closed_cache_reports_no_forward_ledger_gauges,
+    closed_skew_hold_gauge_pins, shut_down_cluster_gauge_pins,
+};
+use crate::forward_ack::{
+    forward_ack_pin, forward_crash_pin, forward_expired_pin, forward_full_pin, forward_refused_pin,
+    forward_stale_pin,
 };
 use crate::pins::{
     SKEW_HOLD_PIN_CAPACITY, TOMBSTONE_PIN_COUNT, accept_drop_pin_metrics, clock_skew_pin_metrics,
@@ -176,6 +182,15 @@ async fn metrics_endpoint_serves_sundog_metrics_after_cache_ops() {
     seed_gossip_pause_metric(metrics_addr).await;
     // Closes the caches it opens, so nothing after it sees them.
     closed_cache_gauge_pins(&cluster, metrics_addr).await;
+    // Each also independent: nodes of its own, shut down before it returns,
+    // and its series read before the next starts.
+    forward_ack_pin(metrics_addr).await;
+    forward_crash_pin(metrics_addr).await;
+    forward_refused_pin(metrics_addr).await;
+    forward_full_pin(metrics_addr).await;
+    forward_expired_pin(metrics_addr).await;
+    forward_stale_pin(metrics_addr).await;
+    closed_cache_reports_no_forward_ledger_gauges(metrics_addr).await;
     // Also independent: its writer is shut down and its victim crashed before
     // it returns.
     let departed_peer = seed_departed_peer_backlog_metric(metrics_addr).await;

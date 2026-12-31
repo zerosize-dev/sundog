@@ -1,5 +1,6 @@
 //! The gauges of a closed cache and of a shut-down cluster read 0.
 
+use crate::forward_ack::rig_with_crashed_owners;
 use crate::pins::{ConcatResolver, SKEW_HOLD_PIN_CAPACITY};
 use crate::support::{scrape_metrics, scraped_metric_value, scraped_unlabelled_value};
 use std::net::SocketAddr;
@@ -121,6 +122,39 @@ pub(crate) async fn closed_cache_gauge_pins(cluster: &Cluster, metrics_addr: Soc
     )
     .await;
     reopened.close().await;
+}
+
+/// Closes a cache whose ledger holds a forwarded record and pins both ledger
+/// gauges at 0, and that `closed-gauge-pin`, a cache that never retained a
+/// record, exports no forward series.
+pub(crate) async fn closed_cache_reports_no_forward_ledger_gauges(metrics_addr: SocketAddr) {
+    const NAME: &str = "closed-gauge-forward";
+    let (rig, keys) = rig_with_crashed_owners(NAME, 1).await;
+    rig.writer_cache
+        .insert(keys[0], "unanswered".to_string())
+        .await
+        .expect("the write is taken");
+    let body = scrape_metrics(metrics_addr).await.expect("scrape");
+    assert_eq!(
+        scraped_metric_value(&body, "sundog_forward_retained", &[("cache", NAME)]),
+        Some(1.0),
+        "the ledger holds the record; body:\n{body}"
+    );
+    rig.writer_cache.clone().close().await;
+    let body = scrape_metrics(metrics_addr).await.expect("scrape");
+    for metric in ["sundog_forward_retained", "sundog_forward_retained_bytes"] {
+        assert_eq!(
+            scraped_metric_value(&body, metric, &[("cache", NAME)]),
+            Some(0.0),
+            "{metric} reads 0 once the cache is closed; body:\n{body}"
+        );
+        assert_eq!(
+            scraped_metric_value(&body, metric, &[("cache", "closed-gauge-pin")]),
+            None,
+            "a cache that retains nothing exports no {metric}; body:\n{body}"
+        );
+    }
+    rig.shut_down().await;
 }
 
 /// After every node of this test has shut down, the cluster gauges read 0.

@@ -424,7 +424,7 @@ impl Mesh {
             .await;
     }
 
-    /// [`Mesh::send_frames`] for records the sender keeps no copy of, a
+    /// [`Mesh::send_frames`] for records the sender may not store, a
     /// `Mode::Distributed` fan-out's, which waits for outbox space instead
     /// of dropping the newest: in [`FAN_OUT_SEND_DEADLINE`] slices, the
     /// seconds of each one that finds no room counted in

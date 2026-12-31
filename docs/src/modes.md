@@ -102,19 +102,22 @@ A write for a part this node does not own goes to that part's owners. The
 forwarded batch carries the writer's ownership view, and an owner whose view
 differs passes it on once more, so a write routed under a view that has since
 changed still reaches every current owner. A forwarded write is held by no
-replica until an owner applies it, so anti-entropy cannot repair it. One whose
+replica until an owner applies it, so anti-entropy cannot repair it; the
+writer retains it and sends it again until every owner of the part has
+answered (see [guarantees](guarantees.md#forwarded-writes)). A frame whose
 owners all stay live but take nothing for `fan_out_stall_timeout`, 10 seconds
-by default, is dropped and counted in `sundog_fan_out_lost_writes_total{cache}`
-(see [guarantees](guarantees.md#per-mode)). The same counter takes each
-forward a closing node holds for clock skew and can hand to no owner: one
-missing from its peer table past the hand-off's wait, stalled, or absent from
-its view. That count is an upper bound on the loss, since an owner that
-received the forward from the writer holds its own copy. A
-forwarded delete counts its retention from its stamp at the owner, so one that
-waits in the send queue for more than `tombstone_ttl` is ignored there (see
-[guarantees](guarantees.md#deletes)). An owner
-whose clock refuses the write's stamp for clock skew holds it in memory until
-its clock is within `max_clock_skew` of the stamp (see
+by default, is dropped, and a write no owner's outbox took on its first send
+counts in `sundog_fan_out_lost_writes_total{cache}` (see
+[guarantees](guarantees.md#per-mode)). The same counter takes each forward a
+closing node holds for clock skew and can hand to no owner: one missing from
+its peer table past the hand-off's wait, stalled, or absent from its view.
+That count is an upper bound on the loss, since an owner that received the
+forward from the writer holds its own copy. A forwarded delete counts its
+retention from its stamp at the owner, so one that waits in the send queue for
+more than `tombstone_ttl` is ignored there (see
+[guarantees](guarantees.md#deletes)). An owner whose clock refuses the write's
+stamp for clock skew holds it in memory until its clock is within
+`max_clock_skew` of the stamp (see
 [guarantees](guarantees.md#conflicting-writes)). The sender's writer holds a
 batch whose send failed and sends it again on its next connection, along with
 what it wrote in the last second, at most 1 MiB of it, and it notices a peer
@@ -123,15 +126,15 @@ close can still lose the batches in flight. A node passes a re-forwarded batch
 to a lane for each owner, so one owner that stops reading holds back only its
 own lane. A lane holds 64 MiB per peer; past that, batches for that peer are
 dropped and counted in `sundog_backlog_dropped_total`. When the node is not an
-owner of those records, its pass-through copy was the only one, and
-anti-entropy cannot repair it. `get` reads this node's copy and returns `None`
-off a non-owner, and a read-through fill does not change that: `get_or_load`
-and `load` on a non-owner answer and keep no copy. `get_or_load` and
-`get_or_insert_with` there ask the owners as `fetch` does and run their loader
-only when the owners hold no value or none can answer.
-`fetch` is the network-aware read: it answers locally when this node owns the
-part and otherwise asks the owners in order, returning `Ok(None)` for a real
-miss or `CacheError::FetchUnavailable` when no owner answers within
+owner of those records, it stores none of them and anti-entropy cannot repair
+them from it; a writer that retains them sends them again. `get` reads this
+node's copy and returns `None` off a non-owner, and a read-through fill does
+not change that: `get_or_load` and `load` on a non-owner answer and keep no
+copy. `get_or_load` and `get_or_insert_with` there ask the owners as `fetch`
+does and run their loader only when the owners hold no value or none can
+answer. `fetch` is the network-aware read: it answers locally when this node
+owns the part and otherwise asks the owners in order, returning `Ok(None)` for
+a real miss or `CacheError::FetchUnavailable` when no owner answers within
 `fetch_timeout`, or while the part is still cold on every owner that answers.
 A part is cold on its new owner until the owner has pulled it, a few seconds
 after a membership change. `owners_of` reports a key's owners, and `explain`

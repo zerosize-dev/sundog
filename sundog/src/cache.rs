@@ -1286,13 +1286,15 @@ where
     /// number applied before the one it carries. In `Mode::Distributed`, a
     /// call for a key this node does not own forwards its contribution to the
     /// owners in the order the numbers were drawn, over one ordered link per
-    /// owner. Four cases put a higher number on a replica ahead of a lower
+    /// owner. Five cases put a higher number on a replica ahead of a lower
     /// one, and a remove built from a read of that replica then covers the
     /// lower number when it arrives:
     ///
     /// - an ownership change while forwards are in flight, which can send two
     ///   forwards of one writer to different owners, or one of them through a
     ///   node that re-forwards it;
+    /// - a forward this node sends again because an owner has not answered,
+    ///   which can apply after a later one;
     /// - a forward an owner holds for clock skew, which a later forward of the
     ///   writer overtakes as the owner's clock crosses the bound, and which
     ///   the owner drops when its hold is full or the stamp is past the
@@ -1555,6 +1557,12 @@ where
     /// `sundog_fan_out_lost_writes_total{cache}`, an upper bound on the loss
     /// since an owner that received the same forward from the writer holds
     /// its own copy.
+    ///
+    /// A `Mode::Distributed` close waits up to 1 s for the owners' answers to
+    /// records it has sent for the first time and not heard of. It does not
+    /// wait for a record sent longer ago, such as one an owner holds for clock
+    /// skew. The records still retained then are given up, counted in
+    /// `sundog_forward_unconfirmed_total{cache, reason="closed"}`.
     ///
     /// Closing is idempotent: a close from another clone, or from
     /// [`Cluster::shutdown`], waits for the first close to finish and then

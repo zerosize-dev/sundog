@@ -97,7 +97,14 @@ are per node; see [Two nodes share a node id](#two-nodes-share-a-node-id).
 | `sundog_fetch_total{cache, outcome}` | keys read by `fetch` and `fetch_many`, by outcome: `local`, `remote`, `miss` or `error`. A `fetch_many` counts each distinct key, not the call |
 | `sundog_fetch_duration_seconds{cache, outcome}` | histogram of every `fetch` that asked an owner, under its outcome: `remote`, `miss`, `error`, or `local` after a view change. A `fetch_many` records one sample for each key it queues for an owner, the time from the start of the call to the moment the key ended: an owner's reply, or this node's own read or decision |
 | `sundog_forwarded_writes_total{cache}` | writes sent on to a part's owners, or passed on because they arrived under another node's view |
-| `sundog_fan_out_lost_writes_total{cache}` | writes whose only copy was a fan-out frame that missed: a forwarded write no owner's outbox took, and a departed write's invalidation an owner missed, because the owners stalled past `fan_out_stall_timeout` or left the mesh; and a held forward a closing node handed off that no owner's outbox took (owners missing from the peer table past the hand-off wait, stalled, or none in the view), an upper bound on the loss since an owner that received the same forward holds its own copy |
+| `sundog_fan_out_lost_writes_total{cache}` | writes no node stores whose fan-out frame missed: a forwarded write no owner's outbox took on its first send (a retained one is sent again), and a departed write's invalidation an owner missed, because the owners stalled past `fan_out_stall_timeout` or left the mesh; and a held forward a closing node handed off that no owner's outbox took (owners missing from the peer table past the hand-off wait, stalled, or none in the view), an upper bound on the loss since an owner that received the same forward holds its own copy |
+| `sundog_forward_retained{cache}` | forwarded writes this node retains until the owners answer for them, at most 65,536 per cache; 0 once the cache has closed. A cache that has retained nothing has no series |
+| `sundog_forward_retained_bytes{cache}` | keys and values of those writes, plus 128 bytes per record, at most 32 MiB per cache |
+| `sundog_forward_acked_total{cache}` | retained records that left because every owner they waited for applied them |
+| `sundog_forward_resends_total{cache}` | records queued to be sent again because an owner had not answered |
+| `sundog_forward_unconfirmed_total{cache, reason}` | retained records that left some other way: `refused`, an awaited owner will never store it; `expired`, its deadline passed; `closed`, the cache closed. A record counts at most once in this and `sundog_forward_acked_total` together; one a newer write of its key replaced, or released because no owner of its part sends acknowledgements, counts in neither |
+| `sundog_forward_unretained_total{cache}` | forwarded writes sent once and not retained, the ledger being at its record or byte bound |
+| `sundog_forward_stale_dropped_total{cache}` | resends this node, as a receiver, refused as too old to apply safely |
 | `sundog_stale_view_total{cache}` | anti-entropy rounds a peer declined over a different ownership view, or because it holds no open cache of that name |
 | `sundog_unowned_inbound_dropped_total{cache}` | inbound records dropped for a part this node does not own |
 
@@ -258,9 +265,10 @@ marked for the next anti-entropy round, and `sundog_fan_out_stalls_total`
 counts the stall, with a warning naming the peer. Until it reads a frame
 again, later batches send it what fits without waiting, so the other owners
 and the backlog keep moving; once it reads, batches wait on it again, and the
-first one that places whole marks it for anti-entropy again. A write this node owns reaches the stalled
-owner through anti-entropy. A forwarded write that no owner took, and a
-departed write's invalidation an owner missed, are lost, counted in
+first one that places whole marks it for anti-entropy again. A write this node
+owns reaches the stalled owner through anti-entropy. A forwarded write that no
+owner took on its first send, sent again if the writer retains it, and a
+departed write's invalidation an owner missed are counted in
 `sundog_fan_out_lost_writes_total{cache}` and logged at `warn` (see
 [guarantees](guarantees.md#per-mode)). A closing cache hands the forwards it
 holds for clock skew to their other owners, and waits for one its view names
@@ -414,33 +422,37 @@ answered.
 
 ### Records are refused for clock skew
 
-`sundog_clock_skew_rejected_total` rises, and the node logs one warning
-naming the writer and how far ahead its stamp was. One node's clock runs
-fast, or this node's runs slow: compare each host's time against NTP. A
-refused write stays on the node that made it until the other clocks reach
-its stamp. A `Distributed` write forwarded by a non-owner has no copy on the
-writer, so the owner that refuses it holds it, as it holds a forward another
-node relays or one sent under a view it does not hold: `sundog_clock_skew_held`
-and `sundog_clock_skew_held_bytes` show what waits, and the write lands once this
+`sundog_clock_skew_rejected_total` rises, and the node logs one warning naming
+the writer and how far ahead its stamp was. One node's clock runs fast, or
+this node's runs slow: compare each host's time against NTP. A refused write
+stays on the node that made it until the other clocks reach its stamp. A
+`Distributed` write forwarded by a non-owner is stored by none but the owners,
+so the owner that refuses it holds it, as it holds a forward another node
+relays or one sent under a view it does not hold: `sundog_clock_skew_held` and
+`sundog_clock_skew_held_bytes` show what waits, and the write lands once this
 node's clock is within `max_clock_skew` of its stamp. The wait is the stamp's
 lead minus the bound, and fixing the writer's clock does not shorten it.
 `sundog_clock_skew_hold_dropped_total` counts the forwards the hold dropped,
 each a lost write unless its writer kept a copy for anti-entropy to offer
-again: the `full` reason is a hold at its 16,384 records or 32 MiB, and `horizon` a
-record that would wait longer than a day (or `tombstone_max_ttl`, if
-shorter), a stamp ahead by more than `max_clock_skew` plus that limit, which
-no clock skew explains.
+again or retains it and sends it again: the `full` reason is a hold at its
+16,384 records or 32 MiB, and `horizon` a record that would wait longer than a
+day (or `tombstone_max_ttl`, if shorter), a stamp ahead by more than
+`max_clock_skew` plus that limit, which no clock skew explains.
 
-The hold lives in memory, and a held forward is the only copy of the write.
-Before a planned stop of a `Distributed` owner, wait for
-`sundog_clock_skew_held` to read 0 on it, and stop it with `Cache::close` or
+The hold lives in memory. The writer of a held forward retains it until the
+owners answer (see [guarantees](guarantees.md#forwarded-writes)), so before a
+planned stop of a writer, wait for `sundog_forward_retained` to read 0 on it.
+Before a planned stop of a `Distributed` owner, stop it with `Cache::close` or
 `Cluster::shutdown`, which hand what it holds to the other owners of each
-part. A value above 0 when a node stops without either, by a crash, a kill or
-an out-of-memory stop, is a set of acknowledged writes that this node alone
-held and the node lost; each live owner of the part took its own copy of the
-forward, so a write is gone for good only when every live owner that held it
-stopped the same way. The gauge counts records, and a stop that follows a
-rise in `sundog_clock_skew_rejected_total` is the case to wait for. A node
+part. Waiting for `sundog_clock_skew_held` to read 0 on the owner is needed
+only where a writer's copy does not cover the record: a writer on a release
+without acknowledgements or with `max_clock_skew = None`, a write that went
+unretained (`sundog_forward_unretained_total`), a lifetime change that
+`expire`, `touch` or `persist` forwards, or a writer that has stopped. An owner
+that stops by a crash, a kill or an out-of-memory stop loses its hold; a write
+is gone for good only when every live owner that held it stopped the same way
+and no writer retains it. The gauge counts records, and a stop that follows a
+rise in `sundog_clock_skew_rejected_total` is the case to watch. A node
 that logs that its clock is behind its own last
 write stamp had its system clock stepped back; its writes keep their order.
 

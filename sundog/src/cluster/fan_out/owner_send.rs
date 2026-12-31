@@ -56,9 +56,9 @@ pub(super) fn frames_by_owner(frames: &[OwnerFrame]) -> Vec<(NodeId, Vec<usize>)
 /// frame (`delivered`):
 ///
 /// - the records of a record frame no target took that this node does not
-///   store (`!stored`), whose only copy was the frame. A record this node
-///   stores is not lost: the owners it missed are marked dirty and
-///   anti-entropy carries it;
+///   store (`!stored`). No owner's outbox took the first send; a retained
+///   record is sent again. A record this node stores is not lost: the owners
+///   it missed are marked dirty and anti-entropy carries it;
 /// - every record of a hand-off frame no target took, a frame with no target
 ///   included, whatever `stored` answers: the closing node discards what it
 ///   holds, and its own re-apply of a still skewed record keeps nothing. An
@@ -162,8 +162,8 @@ fn owner_send_step(
 
 /// Places `frames` in `peer`'s outbox and answers how many, from the front,
 /// went in. With `wait_until` unset this is [`Mesh::send_frames_within`]. With
-/// it set the frames include held forwards of a closing node, whose only copy
-/// they are: an owner missing from the peer table is waited for until then
+/// it set the frames include held forwards of a closing node, which discards
+/// them once sent: an owner missing from the peer table is waited for until then
 /// ([`owner_send_step`]), and every frame for that owner, record and
 /// invalidation frames included, waits with them, in order. The loop cannot
 /// spin, since a repeated send needs the table's entry to differ from the one

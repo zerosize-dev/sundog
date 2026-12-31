@@ -7,6 +7,26 @@ All notable changes to this project are documented in this file. Format follows
 
 ### Added
 
+- **Forwarded writes are acknowledged and resent.** A `Mode::Distributed` node
+  that writes a key it does not own retains a copy in memory, at most 65,536
+  records and 32 MiB per shard, counting each record's key, value and 128 bytes,
+  until every owner of the part it sent the record to has applied or refused
+  it. It sends an unanswered record again when its ownership view changes, or
+  after a backoff of 2 s doubling to 60 s. A receiver applies a resend only
+  within `tombstone_ttl` less twice `max_clock_skew` of the record's stamp, and
+  a writer with no `max_clock_skew` retains nothing. A write held for clock
+  skew therefore survives the loss of the owners that hold it while its writer
+  is up, within those bounds. The wire gains `Msg::ForwardAck` and
+  `Msg::ForwardResend`; the library gains the `store::ForwardAnswers` type and
+  the `ShardOps` methods `apply_forward_run_settling`, `fresh_resends`,
+  `forward_answered`, `forwards_unacked_in_flight` and `close_forward_ledger`,
+  each with a default.
+- **Metrics for forwarded writes:** `sundog_forward_retained{cache}`,
+  `sundog_forward_retained_bytes{cache}`, `sundog_forward_acked_total{cache}`,
+  `sundog_forward_resends_total{cache}`,
+  `sundog_forward_unconfirmed_total{cache, reason}`,
+  `sundog_forward_unretained_total{cache}` and
+  `sundog_forward_stale_dropped_total{cache}`.
 - **The bench measures moka and embedded Olric.** `sundog-bench` has two more
   in-process targets: `moka`, a `moka::sync::Cache` with no capacity bound,
   and `olric-embedded`, one Olric node embedded in the Go program in
@@ -18,6 +38,11 @@ All notable changes to this project are documented in this file. Format follows
 
 ### Changed
 
+- **Wire protocol 11.** A node sends acknowledgements and resends only to
+  peers of protocol 11 or later, and a writer does not wait for older owners,
+  so a release interoperates with the one before it.
+- **`Cache::close` and `Cluster::shutdown` wait up to 1 s** for the answers to
+  forwarded records just sent.
 - **CI runs on Linux runners only.** `ci.yml` has no job on a macOS or
   Windows runner. The removed `os-matrix` job ran the workspace suite, the
   simulation suite and the `spill` suite on both. GitHub cancels a job that

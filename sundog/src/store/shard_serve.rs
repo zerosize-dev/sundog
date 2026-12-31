@@ -63,8 +63,8 @@ pub(super) enum Inbound {
     /// Replicate, anti-entropy or transfer records. A record the stamp
     /// refuses is dropped, since its sender still holds it.
     Replicated,
-    /// `ForwardBatch` records. The first `held` came from a writer that may
-    /// have kept no copy, and one of those the stamp refuses goes to the skew
+    /// `ForwardBatch` and `ForwardResend` records. The first `held` came from
+    /// a writer that may store no copy, and one of those the stamp refuses goes to the skew
     /// hold ([`Shard::hold_skewed`]). A lapsed delete among any of them is
     /// lost, since every node ignores it alike.
     Forwarded { held: usize },

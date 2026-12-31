@@ -164,7 +164,7 @@ async fn queue_run(
 /// skew and leave the repair to anti-entropy: the writer sent the record
 /// itself, under `view`, this node's own view, and owns the record's part
 /// there. A node forwards a record of a part it owns under the view it sends
-/// with only after applying it. Any other forward may be the only copy: a
+/// with only after applying it. Any other forward may be stored by no node: a
 /// non-owner's write, a record relayed by a closing owner's hand-off, a
 /// releasing owner's redirect or a stale-view re-forward, or one sent under
 /// a view this node does not hold, whose owners this node cannot know. Pure;

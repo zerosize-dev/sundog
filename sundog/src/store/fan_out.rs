@@ -222,8 +222,8 @@ fn fan_out_backlog_gauge_value(len: usize) -> f64 {
 /// is never applied, so there is nothing to re-fetch, and the fully built
 /// [`WireRecord`] travels with the queue entry itself. `Resend` is such a
 /// record sent again because an owner has not answered for it. `HandOff` is a forward
-/// the skew hold of a closing node handed off, with the instant it did: its
-/// only copy is this entry, so the drain waits for an owner of it that is
+/// the skew hold of a closing node handed off, with the instant it did: the
+/// closing node discards what it holds, so the drain waits for an owner of it that is
 /// missing from the peer table. One queue, one drain,
 /// for every mode: this generalizes [`FanOutQueue`]'s item type rather than
 /// adding a second queue and a second task.

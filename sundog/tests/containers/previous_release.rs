@@ -758,3 +758,187 @@ async fn a_skewed_forward_to_the_previous_release_owner_is_held_and_applied_with
     new.stop().await.expect("new node stops");
     net.close().await.expect("network closes");
 }
+
+/// What the current node's writer of a `sundog::net` link logs when the peer
+/// closes it, as a node does on a message kind it does not know.
+const LINK_LOST_LOGS: [&str; 2] = ["peer closed the broadcast link", "broadcast link failed"];
+
+/// How long a forwarding scenario waits between its two writes, past the
+/// first two resends an unanswered record would bring on.
+const PAST_THE_RESENDS: Duration = Duration::from_secs(8);
+
+/// How many lines of `nodes`' logs report a lost broadcast link.
+async fn lost_links(nodes: &[&Node]) -> usize {
+    let mut lost = 0;
+    for node in nodes {
+        let logs = node.logs().await;
+        lost += logs
+            .lines()
+            .filter(|line| LINK_LOST_LOGS.iter().any(|needle| line.contains(needle)))
+            .count();
+    }
+    lost
+}
+
+/// Asserts that `writer` retained what it forwarded and released it all
+/// with no resend and no count, as a writer does for owners that answer
+/// nothing.
+async fn assert_released_unanswered(writer: &Node) {
+    // The series exists, so the writer did retain what it forwarded.
+    eventually(CONVERGE_WAIT, || async {
+        writer.metrics().await.is_ok_and(|body| {
+            body.lines()
+                .any(|line| line == "sundog_forward_retained{cache=\"it\"} 0")
+        })
+    })
+    .await;
+    for metric in [
+        "sundog_forward_resends_total",
+        "sundog_forward_acked_total",
+        "sundog_forward_unconfirmed_total",
+    ] {
+        assert_eq!(
+            scrape_metric(writer, metric, ("cache", "it")).await,
+            0,
+            "{metric} for owners that answer nothing"
+        );
+    }
+}
+
+/// Asserts that no node of `owners` exports a ledger gauge: an owner retains
+/// nothing of what it is forwarded.
+async fn assert_retains_nothing(owners: &[&Node]) {
+    for owner in owners {
+        let body = owner.metrics().await.expect("the owner serves metrics");
+        assert!(
+            !body.contains("sundog_forward_retained"),
+            "an owner retains nothing; {} serves:\n{body}",
+            owner.name()
+        );
+    }
+}
+
+/// One direction of a mixed-version forward: two owners of one release and a
+/// writer of the other that owns nothing of the key. The writer writes,
+/// waits past the resends, and writes again; both owners read each value, no
+/// current node loses a link to a peer, and the current side retains and
+/// resends nothing. A node of the previous release then crashes, and the
+/// current side logs the lost link, so the count of lost links reads the logs
+/// it means to.
+async fn forwards_between_releases(writer_is_current: bool) {
+    let cluster = if writer_is_current {
+        "forward-to-previous-cluster"
+    } else {
+        "forward-from-previous-cluster"
+    };
+    let previous = build_previous_testnode();
+    let current = build_testnode();
+    let (owner_bin, writer_bin) = if writer_is_current {
+        (previous, current)
+    } else {
+        (current, previous)
+    };
+    let net = Arc::new(Network::new_network());
+    let env = [
+        ("SUNDOG_TESTNODE_MODE", "distributed"),
+        ("SUNDOG_TESTNODE_OWNERS", "2"),
+        ("RUST_LOG", DISTRIBUTED_RUST_LOG),
+    ];
+    let n1 = Node::spawn_binary(&net, cluster, "n1", &[], &env, owner_bin).await;
+    let n2 = Node::spawn_binary(&net, cluster, "n2", &[&seed("n1")], &env, owner_bin).await;
+    let writer = Node::spawn_binary(&net, cluster, "n3", &[&seed("n1")], &env, writer_bin).await;
+    let nodes = [&n1, &n2, &writer];
+    wait_for_peers(&nodes, 2).await;
+    let ids = collect_node_ids(&nodes).await;
+
+    let mut key = None;
+    for i in 0..64 {
+        let candidate = format!("forwarded{i}");
+        if !wait_for_settled_owners(&nodes, &candidate)
+            .await
+            .contains(&ids[2])
+        {
+            key = Some(candidate);
+            break;
+        }
+    }
+    let key = key.expect("some key the writer does not own");
+
+    let current_nodes: Vec<&Node> = if writer_is_current {
+        vec![&writer]
+    } else {
+        vec![&n1, &n2]
+    };
+    let lost_before = lost_links(&current_nodes).await;
+
+    for (round, value) in ["first", "second"].into_iter().enumerate() {
+        if round > 0 {
+            tokio::time::sleep(PAST_THE_RESENDS).await;
+        }
+        writer.put(&key, value).await.expect("the write is taken");
+        eventually_reporting(
+            "both owners read the write",
+            CONVERGE_WAIT,
+            &nodes,
+            || async {
+                for owner in [&n1, &n2] {
+                    let read = owner.get(&key).await;
+                    if read != Ok(Some(value.to_string())) {
+                        return Err(format!("{} reads {read:?}", owner.name()));
+                    }
+                }
+                Ok(())
+            },
+        )
+        .await;
+    }
+    tokio::time::sleep(PAST_THE_RESENDS).await;
+
+    wait_for_peers(&nodes, 2).await;
+    assert_eq!(
+        lost_links(&current_nodes).await,
+        lost_before,
+        "no current node sends a peer of the previous release a message it cannot decode"
+    );
+    if writer_is_current {
+        assert_released_unanswered(&writer).await;
+    } else {
+        assert_retains_nothing(&[&n1, &n2]).await;
+    }
+
+    let (previous_node, current_node) = if writer_is_current {
+        (n1, writer)
+    } else {
+        (writer, n1)
+    };
+    previous_node
+        .crash()
+        .await
+        .expect("a node of the previous release crashes");
+    let current_nodes: Vec<&Node> = if writer_is_current {
+        vec![&current_node]
+    } else {
+        vec![&current_node, &n2]
+    };
+    eventually(CONVERGE_WAIT, || async {
+        lost_links(&current_nodes).await > lost_before
+    })
+    .await;
+
+    current_node.stop().await.expect("the current node stops");
+    n2.stop().await.expect("the other node stops");
+    net.close().await.expect("network closes");
+}
+
+/// Forwarded writes cross the release boundary in both directions without
+/// either side sending the other a message it cannot decode: a writer of this
+/// release releases the records it forwards to owners of the previous one,
+/// which answer nothing, and owners of this release answer nothing to a
+/// writer of the previous one.
+#[tokio::test]
+async fn forwards_to_the_previous_release_stay_connected_and_apply() {
+    require_containers!();
+
+    forwards_between_releases(true).await;
+    forwards_between_releases(false).await;
+}

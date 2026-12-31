@@ -121,7 +121,8 @@ pub trait ShardOps: Send + Sync {
     }
 
     /// [`ShardOps::apply_remote_batch`] for the records of a
-    /// [`crate::wire::Msg::ForwardBatch`] whose writer may have kept no copy:
+    /// [`crate::wire::Msg::ForwardBatch`] or
+    /// [`crate::wire::Msg::ForwardResend`] whose writer may store no copy:
     /// a `Mode::Distributed` writer stores none of a write to a part it does
     /// not own, and a record another node relays, or one sent under a view
     /// this node does not hold, may be such a write. A record this shard
@@ -136,8 +137,8 @@ pub trait ShardOps: Send + Sync {
     }
 
     /// A run of `ForwardBatch` records in one call: `held`, whose writer may
-    /// have kept no copy, applied as [`ShardOps::apply_forwarded_batch`]
-    /// applies them, and `kept`, whose writer kept them, as
+    /// store no copy, applied as [`ShardOps::apply_forwarded_batch`]
+    /// applies them, and `kept`, whose writer stores them, as
     /// [`ShardOps::apply_remote_batch`] does, a refusal dropping the record.
     /// Default: those two calls.
     fn apply_forward_run(&self, held: Vec<WireRecord>, kept: Vec<WireRecord>) -> BoxFuture<'_, ()> {

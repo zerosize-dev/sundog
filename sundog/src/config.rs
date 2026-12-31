@@ -98,6 +98,9 @@ pub struct ClusterConfig {
     /// entry's expiry and never deferred past it, as Cassandra keeps a
     /// tombstone for `gc_grace_seconds`. `sundog_tombstones{cache}` counts the
     /// tombstones a node holds.
+    ///
+    /// The retention also bounds how late a writer's resend of a forwarded
+    /// write is applied; see [`max_clock_skew`](Self::max_clock_skew).
     pub tombstone_ttl: Duration,
     /// Hard cap on tombstone retention regardless of any member's absence.
     /// `ClusterBuilder::build` rejects a cap under
@@ -131,9 +134,9 @@ pub struct ClusterConfig {
     /// lead. With `None` the lead is unbounded, and so is the lifetime.
     ///
     /// A `Mode::Distributed` write that a node forwards without owning its
-    /// part leaves no copy behind for anti-entropy to offer, so an owner that
-    /// refuses its stamp holds the record in memory and applies it once its
-    /// clock is within the bound, after about the stamp's lead minus this
+    /// part is stored by none but the owners, so an owner that refuses its
+    /// stamp holds the record in memory and applies it once its clock is
+    /// within the bound, after about the stamp's lead minus this
     /// bound. The hold takes 16,384 records and 32 MiB per cache, and a
     /// record whose wait would pass the shorter of
     /// [`tombstone_max_ttl`](Self::tombstone_max_ttl) and a day, a stamp ahead
@@ -148,6 +151,12 @@ pub struct ClusterConfig {
     /// is the only live owner. While a record
     /// is held the owner's clock has not absorbed its stamp, so a write made
     /// meanwhile stamps below it and loses to it once it applies.
+    ///
+    /// The bound also limits how long a writer's resend of a forwarded write
+    /// stays safe to apply: a receiver takes one only while its clock reads
+    /// earlier than the stamp plus [`tombstone_ttl`](Self::tombstone_ttl) less
+    /// twice this bound. With `None` a writer retains and resends nothing, and
+    /// a receiver refuses every resend.
     ///
     /// The same bound flags this node's own clock: a node whose system
     /// clock falls further than this behind its own last stamp logs one
@@ -432,10 +441,10 @@ pub struct ClusterConfig {
     /// of its frames dropped and is marked dirty for anti-entropy, counted
     /// once per stall in `sundog_fan_out_stalls_total`, and later batches
     /// send it what fits without waiting until it reads a frame again. A
-    /// forwarded
-    /// write that no owner took, and a departed write's invalidation an owner
-    /// missed, are lost, counted in `sundog_fan_out_lost_writes_total{cache}`.
-    /// A closing cache that has forwards held for clock skew to hand off
+    /// forwarded write that no owner's outbox takes on its first send, and a
+    /// departed write's invalidation an owner misses, count in
+    /// `sundog_fan_out_lost_writes_total{cache}`. A forwarded write the writer
+    /// retains is sent again; a missed invalidation is lost. A closing cache that has forwards held for clock skew to hand off
     /// waits for an owner of theirs missing from the peer table, for the
     /// shorter of this and 10 s. A held forward it can hand to no owner is
     /// counted with the rest, an upper bound on the loss since an owner that

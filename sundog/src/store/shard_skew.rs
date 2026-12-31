@@ -128,8 +128,9 @@ where
                 %writer,
                 reason = reason.label(),
                 "dropped a forwarded write refused for clock skew instead of holding it: its stamp \
-                 is past the hold's horizon, or the hold is full. A write its writer kept no copy \
-                 of is lost; one it kept returns through anti-entropy. \
+                 is past the hold's horizon, or the hold is full. A write its writer stores \
+                 returns through anti-entropy, one it retains is sent again, and any other is \
+                 lost. \
                  sundog_clock_skew_hold_dropped_total counts every drop"
             );
         }

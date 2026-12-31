@@ -35,59 +35,62 @@ anti-entropy once their clocks catch up with its stamp.
 `sundog_clock_skew_rejected_total{cache}` counts refusals.
 
 A `Distributed` write that a non-owner forwards is the exception: the writer
-keeps no copy, so the frame is the only one. An owner that refuses its stamp
-holds the record in memory and applies it once its own clock is within the
-bound, about the stamp's lead minus `max_clock_skew` after the write.
-Correcting the writer's clock afterwards does not shorten the wait, because
-the stamp is fixed when the write is made. While a record is held, the
-owner's clock has not absorbed its stamp, so a write or remove made in the
-meantime, here or on a node with a correct clock, stamps below the held
-record and loses to it when it applies: an acknowledged insert from a fast
-clock can bring back a key removed during the wait, and a held remove can
-delete a newer insert. Several held versions of one key reduce to the newest,
-except for a merging resolver, which holds every contribution that fits. The
-hold covers 16,384 records and 32 MiB per cache. A record that does not fit
-is dropped and counted with reason `full`; a held record is never evicted to
-make room, so under a merging resolver the contribution that arrives at a
-full hold is the one lost. A record whose wait would pass the shorter of
-`tombstone_max_ttl` and a day, a stamp ahead by more than `max_clock_skew`
-plus that limit, is a broken clock rather than skew, and is dropped and
-counted with reason `horizon`. Both count in
+stores none of it, so anti-entropy cannot offer it again; the writer retains
+it in memory until the owners answer for it ([Forwarded
+writes](#forwarded-writes)). An owner that refuses its stamp holds the record
+in memory and applies it once its own clock is within the bound, about the
+stamp's lead minus `max_clock_skew` after the write. Correcting the writer's
+clock afterwards does not shorten the wait, because the stamp is fixed when
+the write is made. While a record is held, the owner's clock has not absorbed
+its stamp, so a write or remove made in the meantime, here or on a node with a
+correct clock, stamps below the held record and loses to it when it applies:
+an acknowledged insert from a fast clock can bring back a key removed during
+the wait, and a held remove can delete a newer insert. Several held versions
+of one key reduce to the newest, except for a merging resolver, which holds
+every contribution that fits. The hold covers 16,384 records and 32 MiB per
+cache. A record that does not fit is dropped and counted with reason `full`; a
+held record is never evicted to make room, so under a merging resolver the
+contribution that arrives at a full hold is the one lost. A record whose wait
+would pass the shorter of `tombstone_max_ttl` and a day, a stamp ahead by more
+than `max_clock_skew` plus that limit, is a broken clock rather than skew, and
+is dropped and counted with reason `horizon`. Both count in
 `sundog_clock_skew_hold_dropped_total{cache, reason}`. The hold is in memory
 and no spill snapshot or checkpoint carries it. `Cache::close` and
 `Cluster::shutdown` hand the held records to the other owners of their parts,
-which hold them in turn; the hand-off is a forward like any other, queued to
-each owner's outbox and not acknowledged. For an owner the closing node's view
-names but its peer table lacks, the close waits for it to return, for at most
-the shorter of `fan_out_stall_timeout` and 10 seconds from the hand-off. A held
-record no owner's outbox takes counts in
+which hold them in turn; the hand-off is a forward, queued to each owner's
+outbox, that the closing node neither retains nor waits to have answered. For
+an owner the closing node's view names but its peer table lacks, the close
+waits for it to return, for at most the shorter of `fan_out_stall_timeout` and
+10 seconds from the hand-off. A held record no owner's outbox takes counts in
 `sundog_fan_out_lost_writes_total{cache}`, including one whose part has no
 other owner in the closing node's view. The count is an upper bound on the
 loss: an owner that received the same forward from the writer holds its own
-copy. A crash, a kill, an out-of-memory
-stop or a process that ends without either call loses the hold, uncounted. A
-close of the only live owner of a part, which has nobody to hand to, loses it
-too, and counts it. A
-dropped `Cache` handle leaves the cache open in its cluster, and the cluster's
-shutdown hands the hold off. The writer kept no copy of these forwards and
-nothing acknowledges them, so a held write is lost only when every live owner
-that holds it stops without a hand-off before its wait ends: each live owner
-of the part takes its own copy of the forward, and the others still hold
-theirs. A forward its writer sent
-under the receiver's own ownership view, for a part the writer owns in that
-view, is not held, because the writer kept its record and anti-entropy offers
-it again. Every other forward is held: one another node relays, such as a
-closing owner's hand-off, and one sent under a view the receiver does not
-hold, whose writer may have owned nothing of the part when it wrote. Rebalance
-and state transfer do not hold what they are refused: a record a receiver
-refuses for skew is not applied there. The receiver sends no bucket ack for a
-bucket with a refused record, and a node that loses a part releases it only
-after a round against each new owner finds that part's digest equal to its own,
-so the former owner keeps the part and retries each anti-entropy interval. An
-owner that has no open cache of that name answers the round with a stale view,
-which confirms nothing, so the former owner waits for it as well. It
-gives the part up at the tombstone-retention cutoff, within the hold's
-horizon, with a warning that names the cache, the part count and the owners.
+copy. A crash, a kill, an out-of-memory stop or a process that ends without
+either call loses the hold, uncounted. A close of the only live owner of a
+part, which has nobody to hand to, loses it too, and counts it. A dropped
+`Cache` handle leaves the cache open in its cluster, and the cluster's
+shutdown hands the hold off. An owner answers a held record once it applies
+it, so its writer retains the record for as long: while the writer is up, a
+held write outlives the loss of every owner that holds it, within the
+freshness window and the bounds of [Forwarded writes](#forwarded-writes). Past
+those, or without the writer, it is lost only when every live owner that holds
+it stops without a hand-off before its wait ends: each live owner of the part
+takes its own copy of the forward, and the others still hold theirs. A forward
+its writer sent under the receiver's own ownership view, for a part the writer
+owns in that view, is not held, because the writer kept its record and
+anti-entropy offers it again. Every other forward is held: one another node
+relays, such as a closing owner's hand-off, one sent under a view the receiver
+does not hold, whose writer may have owned nothing of the part when it wrote,
+and every resend. Rebalance and state transfer do not hold what they are
+refused: a record a receiver refuses for skew is not applied there. The
+receiver sends no bucket ack for a bucket with a refused record, and a node
+that loses a part releases it only after a round against each new owner finds
+that part's digest equal to its own, so the former owner keeps the part and
+retries each anti-entropy interval. An owner that has no open cache of that
+name answers the round with a stale view, which confirms nothing, so the
+former owner waits for it as well. It gives the part up at the
+tombstone-retention cutoff, within the hold's horizon, with a warning that
+names the cache, the part count and the owners.
 
 A restart that replays a spill snapshot resumes the node's clock at or past
 the replayed stamps, so a clock that steps back across a restart does not
@@ -106,6 +109,60 @@ the tombstone's stamp when that stamp is within `max_clock_skew`, so a write
 made after the node has received it stamps past it. A write made before then,
 or against a stamp ahead by more than `max_clock_skew`, is lost this way until
 the system clock passes the tombstone's stamp.
+
+### Forwarded writes
+
+A `Distributed` node that writes a key it does not own stamps the write, sends
+it to the part's owners and retains a copy in memory. An owner answers the
+record as applied, stored or outranked by what it has, or as refused, never to
+be stored however often it arrives: bytes that do not decode, a merge past
+`max_frame`, or a resend too old to apply. The record leaves the writer once
+every owner of the part it was last sent to has answered. An owner says
+nothing of a record it holds for clock skew until it applies it, and nothing
+of one it drops for a passing cause, such as a full hold, a part it does not
+own or a cache it has not opened or is closing. A newer write of the key from
+the same writer replaces the retained copy when it is a delete, or when the
+resolver orders records by version alone. The writer sends an unanswered
+record again: when its ownership view changes, a second or more after the last
+send, and otherwise after 2 s, a wait that doubles up to 60 s. An answer that
+is lost costs a resend, and a resend of a record an owner already has changes
+nothing: under a merging resolver `merge` is idempotent.
+
+Each shard retains at most 65,536 records and 32 MiB, counting each record's
+key, value and 128 bytes. A record that does not fit is sent once, unretained, and
+counted in `sundog_forward_unretained_total{cache}`; nothing is evicted to make
+room. A retained record is given up after the shorter of `tombstone_max_ttl`
+and a day, plus `tombstone_ttl`. A lifetime change that `expire`, `touch` or
+`persist` forwards is sent once and not retained.
+
+A receiver applies a resend only while its clock reads earlier than the
+record's stamp plus `tombstone_ttl` less twice `max_clock_skew`: 480 s after
+the stamp at the defaults, longer for a stamp ahead of its clock. An older one
+could bring back a key whose delete has been collected, so the receiver
+refuses it and counts it in `sundog_forward_stale_dropped_total{cache}`. With a
+`tombstone_ttl` of at most twice `max_clock_skew`, only a record stamped ahead
+can be resent. After an outage longer than the window, the returning owners
+refuse the old records and the writer's copies drain within the 60 s backoff.
+A writer with `max_clock_skew = None` retains and resends nothing, and a
+receiver with `None` refuses every resend.
+
+The guarantee assumes that no two nodes' clocks differ by more than
+`max_clock_skew` and that none steps back. A resent record that passed the
+check and is passed on, re-forwarded, redirected or handed off, travels as any
+forward does. A delete whose tombstone is lost with every copy of its part
+cannot be enforced, so a resend can bring back the older record. Under a
+merging resolver, a contribution resent after its key was removed and written
+again folds into the newer value, as a late copy from a lagging replica does.
+
+The writer's copies are not persisted, so a writer that crashes loses them.
+`Cache::close` and `Cluster::shutdown` wait up to 1 s for the answers to
+records just sent, then give up what is left. Owners on a release without
+acknowledgements answer nothing and are not waited for, and a record whose
+owners are all such is released once sent. A record refused by an owner it
+waits for, or given up, counts in
+`sundog_forward_unconfirmed_total{cache, reason}`: `refused`, `expired` or
+`closed`. A count is of records given up or refused, not of writes proven
+lost: an owner may hold its own copy.
 
 ### Values that merge
 
@@ -269,12 +326,12 @@ collected, and those raise the counter without losing a delete.
   keeps its own tombstone for `tombstone_ttl` on its own clock, and when it
   collects it the peers' older value returns to it. Keep clocks synchronized.
 - **A forward queued past `tombstone_ttl`.** In a `Distributed` cache a
-  non-owner's `remove` keeps no copy: the forwarded delete waits in the send
-  queue for as long as the owner is slow to read, and `remove` has returned by
-  then. A forward that reaches the owner more than `tombstone_ttl` after its
-  stamp is ignored there. It also logs a warning, at most once a minute, since
-  the delete is lost, as does an owner's own delete that reaches a co-owner
-  that late.
+  non-owner's `remove` stores nothing on the writer: the forwarded delete waits
+  in the send queue for as long as the owner is slow to read, and `remove` has
+  returned by then. A forward that reaches the owner more than `tombstone_ttl`
+  after its stamp is ignored there. It also logs a warning, at most once a
+  minute, since the delete is lost, as does an owner's own delete that reaches
+  a co-owner that late.
 
 The tombstone an expired entry leaves in `Replicated` and `Distributed` under
 a non-merging resolver follows the same rules, counted from the entry's expiry
@@ -444,8 +501,9 @@ it keeps taking frames. Its writer takes the outbox at most 1 MiB at a time,
 so an owner reading less than 1 MiB per `fan_out_stall_timeout` counts as
 stalled. Past the timeout, sundog drops the frames left for that owner and
 marks it for anti-entropy, which carries it every write this node stores. Three
-kinds of write have no copy on this node but the frame, and are counted as
-lost instead: a forwarded write that no owner took; a held forward that a
+kinds of write are not stored on this node, and are counted as lost when no
+owner's outbox takes their first send: a forwarded write, which the writer
+sends again if it retains it; a held forward that a
 closing node hands off and no owner takes; and a write whose entry left this
 node before it fanned out, by a sweep, a release or an unreadable spill, whose
 invalidation an owner missed. In the last case that owner keeps the value the
