@@ -16,7 +16,7 @@ use super::config::validate_cache_name;
 use super::record::{
     decode_record_with_key, pread_exact, region_file_name, remove_stale_region_files,
 };
-use super::rules::{admit_permits_for, region_count_for};
+use super::rules::admit_permits_for;
 #[cfg(doc)]
 use super::snapshot::SNAPSHOT_FORMAT_VERSION;
 use super::snapshot::{delete_snapshot, remove_stale_snapshot_files, snapshot_eligibility};
@@ -28,8 +28,7 @@ impl SpillTier {
     /// Opens, or reopens, the tier at `cfg.dir.join(cache_name)`.
     ///
     /// Every `*.reg` file already in that directory is removed, then
-    /// `region_count_for(cfg.capacity_bytes, cfg.region_bytes_value())`
-    /// fresh region files are created and preallocated to
+    /// `SpillConfig::region_count` fresh region files are created and preallocated to
     /// `cfg.region_bytes_value()` bytes each. The index lives only in RAM
     /// and starts empty on every call: bytes left over from a prior run
     /// are unreferenced by anything new, so nothing is ever read back
@@ -95,7 +94,7 @@ impl SpillTier {
         // conversion total rather than panicking on a config the spill module did
         // not itself validate, such as a direct, non-`validate`d test caller.
         let region_bytes_u32 = u32::try_from(region_bytes).unwrap_or(u32::MAX);
-        let region_count = region_count_for(cfg.capacity_bytes, region_bytes).max(2);
+        let region_count = cfg.region_count();
 
         let mut regions = Vec::with_capacity(region_count as usize);
         for idx in 0..region_count {
@@ -135,7 +134,8 @@ impl SpillTier {
             closed: AtomicBool::new(false),
             cache_name: cache_name.to_string(),
             dir,
-            warm_reopen: cfg.warm_reopen_value(),
+            warm_reopen: cfg.warm_reopen_value() && !cfg.fingerprint_index_value(),
+            fingerprint_index: cfg.fingerprint_index_value(),
             flush_queue_bytes,
             spill_wait_timeout: cfg.spill_wait_timeout_value(),
             admit: Semaphore::new(admit_permits),
@@ -172,7 +172,8 @@ impl SpillTier {
     /// would hit. [`ReopenOutcome::reason`] names whichever eligibility
     /// check first rules out a warm reopen:
     ///
-    /// 1. `"disabled"`: [`SpillConfig::warm_reopen_value`] is `false`.
+    /// 1. `"disabled"`: [`SpillConfig::warm_reopen_value`] is `false`, or the
+    ///    fingerprint index is on, which no snapshot format covers.
     /// 2. `"mode"`: the cache's mode never replays a snapshot
     ///    ([`ReopenGate::mode_allows_warm`]).
     /// 3. `"no_snapshot"`: no trusted snapshot (missing, truncated, bad
@@ -215,7 +216,7 @@ impl SpillTier {
             .and_then(|()| validate_cache_name(cache_name))
             .map_err(|reason| io::Error::new(io::ErrorKind::InvalidInput, reason))?;
 
-        if !cfg.warm_reopen_value() {
+        if !cfg.warm_reopen_value() || cfg.fingerprint_index_value() {
             return Self::reopen_cold_fallback(cfg, cache_name, "disabled", 0, 0);
         }
         if !gate.mode_allows_warm {
@@ -226,7 +227,7 @@ impl SpillTier {
         let region_bytes = cfg.region_bytes_value();
         // See open_impl's copy of this conversion.
         let region_bytes_u32 = u32::try_from(region_bytes).unwrap_or(u32::MAX);
-        let region_count = region_count_for(cfg.capacity_bytes, region_bytes).max(2);
+        let region_count = cfg.region_count();
 
         let (_header, snapshot_entries) = match snapshot_eligibility(
             &dir,
@@ -332,6 +333,7 @@ impl SpillTier {
             cache_name: cache_name.to_string(),
             dir: dir.clone(),
             warm_reopen: cfg.warm_reopen_value(),
+            fingerprint_index: cfg.fingerprint_index_value(),
             flush_queue_bytes,
             spill_wait_timeout: cfg.spill_wait_timeout_value(),
             admit: Semaphore::new(admit_permits),

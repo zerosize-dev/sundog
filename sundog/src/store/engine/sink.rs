@@ -15,10 +15,11 @@ use crate::store::entry_fingerprint;
 use crate::store::spill::SpillTier;
 use crate::store::spill::{ReclaimRef, SpillLoc, SpillSink, Unreadable, spilled_is_current};
 
-use super::expiry::encode_expiry;
+use super::cold::freezes;
+use super::expiry::{decode_expiry, encode_expiry};
 use super::keys::{digest_slot, hasher_for, part_index_from_hash, stripe_index_from_hash};
 use super::record::{build_key_only_record, record_key, set_record};
-use super::{Engine, EntryState, Live, SlabEntry};
+use super::{Engine, EntryState, Live, SlabEntry, Stripe};
 
 /// The engine-side callback surface [`SpillTier`]'s flusher drives, so
 /// installing a flushed record and reclaiming a rotated-out region both flip
@@ -34,7 +35,9 @@ where
 {
     /// Resolves the job either way: `weight` leaves `pending_spill_weight`
     /// whether the flip happens or the key moved on, so a write, tombstone,
-    /// or expiry that displaced a pending key never strands its share.
+    /// or expiry that displaced a pending key never strands its share. In the
+    /// fingerprint layout the flip moves the entry to a cold row unless
+    /// [`freezes`] keeps its key.
     fn install(
         &self,
         stripe_idx: usize,
@@ -45,7 +48,10 @@ where
         weight: u32,
     ) -> bool {
         let flipped = {
-            let mut stripe = self.stripes[stripe_idx].write();
+            let mut guard = self.stripes[stripe_idx].write();
+            // One explicit reborrow, so the entry and the long-TTL map are
+            // disjoint field projections.
+            let stripe: &mut Stripe<K, V> = &mut guard;
             let stored_tombstone_ver = stripe.tombstones.get(key_bytes.as_ref()).map(|t| t.ver);
             match stripe
                 .live
@@ -56,11 +62,24 @@ where
                         && live.weight == 0
                         && matches!(live.state, EntryState::Resident) =>
                 {
-                    // A fresh copy of the key half, never a slice of the
-                    // record (which would keep its value bytes resident).
-                    let key_only = build_key_only_record(record_key(&live.record));
-                    set_record(live, key_only, self.resident_bytes.as_deref());
-                    live.state = EntryState::Spilled(loc);
+                    let cold_row = self.cold.get().is_some_and(|cold| {
+                        let expires_at_ms = decode_expiry(
+                            live.wall_ms,
+                            live.expiry,
+                            key_bytes.as_ref(),
+                            &stripe.long_ttl,
+                        );
+                        freezes(expires_at_ms, cold.policy().keeps_ttl_keys)
+                    });
+                    if cold_row {
+                        self.freeze(stripe, hash, key_bytes, loc, crate::store::now_ms());
+                    } else {
+                        // A fresh copy of the key half, never a slice of the
+                        // record (which would keep its value bytes resident).
+                        let key_only = build_key_only_record(record_key(&live.record));
+                        set_record(live, key_only, self.resident_bytes.as_deref());
+                        live.state = EntryState::Spilled(loc);
+                    }
                     true
                 }
                 _ => false,
@@ -160,6 +179,17 @@ where
         inserted
     }
 
+    fn holds_key(&self, stripe_idx: usize, hash: u64, loc: SpillLoc) -> bool {
+        self.stripes[stripe_idx]
+            .read()
+            .live
+            .find(
+                hash,
+                |l| matches!(&l.state, EntryState::Spilled(at) if *at == loc),
+            )
+            .is_some()
+    }
+
     fn batch_resolved(&self) {
         self.retry_capacity(crate::store::now_ms());
     }
@@ -189,7 +219,11 @@ where
     }
 
     fn reclaim(&self, region: u32, generation: u32, rows: &[ReclaimRef]) -> usize {
-        let mut removed = 0usize;
+        let mut removed = if self.is_cold_layout() {
+            self.reclaim_cold(region, generation)
+        } else {
+            0
+        };
         for row in rows {
             // Location identifies the entry: one record occupies one offset
             // of one region generation, so no key compare is needed, and an

@@ -8,6 +8,7 @@ use tokio::sync::Semaphore;
 use super::HEADER_LEN;
 #[cfg(doc)]
 use super::SpillTier;
+use super::rules::region_count_for;
 
 /// Region size a [`SpillConfig`] uses when [`SpillConfig::region_bytes`] is
 /// never called.
@@ -67,6 +68,8 @@ pub struct SpillConfig {
     spill_wait_timeout: Duration,
     /// See [`SpillConfig::warm_reopen`].
     warm_reopen: bool,
+    /// See [`SpillConfig::fingerprint_index`].
+    fingerprint_index: bool,
 }
 
 impl SpillConfig {
@@ -84,6 +87,7 @@ impl SpillConfig {
             flush_queue_bytes: None,
             spill_wait_timeout: DEFAULT_SPILL_WAIT_TIMEOUT,
             warm_reopen: false,
+            fingerprint_index: cfg!(feature = "spill-fingerprint-default"),
         }
     }
 
@@ -150,6 +154,37 @@ impl SpillConfig {
     pub fn warm_reopen(mut self, enabled: bool) -> Self {
         self.warm_reopen = enabled;
         self
+    }
+
+    /// Whether a spilled entry drops its key from RAM, keeping a fixed-size
+    /// row with the key's hash and the entry's digest fingerprint in its
+    /// place. An entry with an expiry keeps its key in a cache that leaves
+    /// tombstones for expired entries. Default off; the
+    /// `spill-fingerprint-default` test feature turns it on. The layout is
+    /// fixed for the life of a tier, and a tier with it on always opens cold.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "only tests choose a layout other than the default"
+        )
+    )]
+    #[must_use]
+    pub(crate) fn fingerprint_index(mut self, enabled: bool) -> Self {
+        self.fingerprint_index = enabled;
+        self
+    }
+
+    /// This config's [`SpillConfig::fingerprint_index`] setting.
+    #[must_use]
+    pub(crate) fn fingerprint_index_value(&self) -> bool {
+        self.fingerprint_index
+    }
+
+    /// How many region files a tier of this config holds: the capacity in
+    /// whole regions, and at least two.
+    pub(crate) fn region_count(&self) -> u32 {
+        region_count_for(self.capacity_bytes, self.region_bytes).max(2)
     }
 
     /// The region size currently in effect.

@@ -39,7 +39,8 @@
 //! the `Engine` methods for point reads, anti-entropy serving, invalidation
 //! and ownership release, loads, sweeping and compaction, and capacity
 //! eviction. `checkpoint`, `promote` and `sink` hold the spill-only
-//! methods, and `debug` the test-only accessors.
+//! methods, `cold` holds the fingerprint layout's cold rows, and `debug` the
+//! test-only accessors.
 
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -77,6 +78,8 @@ use super::{BUCKET_COUNT, PART_COUNT, Tombstone, Weigher, entry_fingerprint};
 mod apply;
 #[cfg(feature = "spill")]
 mod checkpoint;
+#[cfg(feature = "spill")]
+mod cold;
 #[cfg(test)]
 mod debug;
 mod evict;
@@ -110,6 +113,8 @@ use self::apply::apply_locked;
 pub(crate) use self::apply::{ApplyScope, Arrival};
 #[cfg(feature = "spill")]
 pub(crate) use self::checkpoint::CheckpointFinalizeCounts;
+#[cfg(feature = "spill")]
+pub(crate) use self::cold::ColdPolicy;
 #[cfg(doc)]
 use self::evict::VictimOutcome;
 #[cfg(doc)]
@@ -486,6 +491,11 @@ pub(crate) struct Stripe<K, V> {
     /// if none. A lower bound, not necessarily tight, since only
     /// [`Engine::sweep`] recomputes it exactly.
     next_expiry_ms: u64,
+    /// The stripe's index of cold rows, the spilled entries the fingerprint
+    /// layout keeps no key for. `None` until the first one, and always in the
+    /// classic layout.
+    #[cfg(feature = "spill")]
+    cold: Option<Box<cold::ColdIndex>>,
 }
 
 impl<K, V> Stripe<K, V> {
@@ -496,6 +506,27 @@ impl<K, V> Stripe<K, V> {
             inflight: HashMap::new(),
             long_ttl: HashMap::new(),
             next_expiry_ms: u64::MAX,
+            #[cfg(feature = "spill")]
+            cold: None,
+        }
+    }
+
+    /// How many cold rows this stripe indexes; `0` in a non-`spill` build.
+    #[cfg_attr(
+        not(feature = "spill"),
+        allow(
+            clippy::unused_self,
+            reason = "the index this counts only exists under feature = \"spill\""
+        )
+    )]
+    fn cold_len(&self) -> usize {
+        #[cfg(feature = "spill")]
+        {
+            self.cold.as_ref().map_or(0, |index| index.len())
+        }
+        #[cfg(not(feature = "spill"))]
+        {
+            0
         }
     }
 
@@ -508,6 +539,8 @@ impl<K, V> Stripe<K, V> {
             inflight: HashMap::new(),
             long_ttl: HashMap::new(),
             next_expiry_ms: u64::MAX,
+            #[cfg(feature = "spill")]
+            cold: None,
         }
     }
 }
@@ -635,6 +668,10 @@ pub(crate) struct Engine<K, V> {
     /// the tier attach afterward without needing exclusive access.
     #[cfg(feature = "spill")]
     spill: OnceLock<Arc<SpillTier>>,
+    /// The fingerprint layout's cold rows, once [`Engine::init_cold`] selects
+    /// that layout. Unset in the classic layout.
+    #[cfg(feature = "spill")]
+    cold: OnceLock<cold::ColdStore>,
     /// A `Mode::Distributed` shard's residency set, set by
     /// [`Engine::set_residency`]: a drop of an unreadable record marks the
     /// key's part damaged in it. A `OnceLock` since the shard shares the
@@ -772,6 +809,8 @@ where
             #[cfg(feature = "spill")]
             spill: OnceLock::new(),
             #[cfg(feature = "spill")]
+            cold: OnceLock::new(),
+            #[cfg(feature = "spill")]
             residency: OnceLock::new(),
             #[cfg(feature = "spill")]
             spill_entries_gauge: OnceLock::new(),
@@ -814,6 +853,11 @@ where
     /// has won its name in the cluster's shard registry, and the tier's
     /// flusher has started before this publishes the tier.
     ///
+    /// A tier with the fingerprint index on selects the fingerprint layout
+    /// ([`Engine::init_cold`]) if nothing has, under the policy that loses
+    /// nothing: expiring entries keep their keys, and no peer arrival drops
+    /// a stored entry.
+    ///
     /// # Panics
     ///
     /// Panics if called more than once on the same engine.
@@ -825,6 +869,15 @@ where
                 "cache" => tier.cache_name().to_string(),
             ))
             .unwrap_or_else(|_| panic!("invariant: set_spill runs at most once per engine"));
+        if tier.fingerprint_index() {
+            self.init_cold(
+                tier.region_count(),
+                ColdPolicy {
+                    keeps_ttl_keys: true,
+                    drops_on_peer_failure: false,
+                },
+            );
+        }
         self.spill
             .set(tier)
             .unwrap_or_else(|_| panic!("invariant: set_spill runs at most once per engine"));

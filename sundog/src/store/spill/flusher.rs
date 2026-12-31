@@ -301,12 +301,16 @@ fn write_segment(
         if sink.install(stripe_idx, &key_bytes, hash, ver, loc, weight) {
             installed_count += 1;
             installed_bytes += u64::from(loc.len);
-            newly_indexed.push(ReclaimRef::new(stripe_idx, hash, loc.offset));
+            // With the fingerprint index, an entry the install left without a
+            // key is found by its row, not by a reverse-index entry.
+            if !inner.fingerprint_index || sink.holds_key(stripe_idx, hash, loc) {
+                newly_indexed.push(ReclaimRef::new(stripe_idx, hash, loc.offset));
+            }
         } else {
             inner.record_dropped("obsolete");
         }
     }
-    if !newly_indexed.is_empty() {
+    if installed_count > 0 {
         region
             .used_bytes
             .fetch_add(installed_bytes, Ordering::AcqRel);

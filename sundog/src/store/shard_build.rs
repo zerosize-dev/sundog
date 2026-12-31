@@ -280,6 +280,10 @@ where
     pub fn with_resolver(mut self, resolver: Arc<dyn ConflictResolver>) -> Self {
         self.raw_resolver = resolver;
         self.rebuild_resolver();
+        // Whether the sweep leaves expiry tombstones depends on the resolver.
+        #[cfg(feature = "spill")]
+        self.engine
+            .set_keeps_ttl_keys(self.expiry_tombstones().is_some());
         self
     }
 

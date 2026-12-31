@@ -388,6 +388,33 @@ fn spill_config_defaults_are_64_mib_regions_16_way_read_concurrency_and_one_regi
 }
 
 #[test]
+fn fingerprint_index_is_off_by_default_and_the_builder_sets_it() {
+    let cfg = SpillConfig::new("/tmp/does-not-matter", 1 << 30);
+    assert_eq!(
+        cfg.fingerprint_index_value(),
+        cfg!(feature = "spill-fingerprint-default")
+    );
+    assert!(
+        cfg.clone()
+            .fingerprint_index(true)
+            .fingerprint_index_value()
+    );
+    assert!(!cfg.fingerprint_index(false).fingerprint_index_value());
+}
+
+#[test]
+fn a_config_holds_its_capacity_in_whole_regions_and_at_least_two() {
+    let cfg = SpillConfig::new("/tmp/does-not-matter", 10 * 4096 + 1).region_bytes(4096);
+    assert_eq!(cfg.region_count(), 10);
+    assert_eq!(
+        SpillConfig::new("/tmp/does-not-matter", 1)
+            .region_bytes(4096)
+            .region_count(),
+        2
+    );
+}
+
+#[test]
 fn spill_config_builder_methods_override_the_defaults() {
     let cfg = SpillConfig::new("/tmp/does-not-matter", 1 << 30)
         .region_bytes(4096)

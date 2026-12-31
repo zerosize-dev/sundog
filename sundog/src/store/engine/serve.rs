@@ -138,7 +138,7 @@ where
             return 0;
         }
         let stripe = self.stripes[usize::from(bucket)].read();
-        stripe.live.len() + stripe.tombstones.len()
+        stripe.live.len() + stripe.tombstones.len() + stripe.cold_len()
     }
 
     /// Every stripe's current `live` arena capacity, in stripe order.

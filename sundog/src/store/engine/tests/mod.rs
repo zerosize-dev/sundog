@@ -460,6 +460,11 @@ mod release;
 mod serve;
 mod tombstone_arrival;
 
+/// Coverage for the fingerprint layout's row store and for the engine
+/// methods that need no disk.
+#[cfg(feature = "spill")]
+mod cold;
+
 #[cfg(feature = "spill")]
 mod spill_payload;
 

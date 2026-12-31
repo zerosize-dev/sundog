@@ -40,7 +40,8 @@ pub(super) fn shrink_batch(cursor: usize, budget: usize) -> (usize, usize) {
 }
 
 impl<K, V> Stripe<K, V> {
-    /// Gives back the capacity a stripe holds far beyond its contents. The
+    /// Gives back the capacity a stripe holds far beyond its contents, the
+    /// cold index aside, which [`Engine::shrink_stripe`] handles. The
     /// arena and index shrink to [`stripe_shrink_target`], never below the
     /// engine's presize `floor`; the tombstone and long-ttl maps, which no
     /// hint presizes, shrink to fit once [`should_shrink_stripe`] finds
@@ -58,8 +59,14 @@ impl<K, V> Stripe<K, V> {
         }
     }
 
-    /// Whether [`Stripe::shrink_if_sparse`] would shrink anything.
+    /// Whether [`Engine::shrink_stripe`] would shrink anything.
     fn is_sparse(&self, floor: usize) -> bool {
+        #[cfg(feature = "spill")]
+        if self.cold.as_ref().is_some_and(|index| {
+            index.is_empty() || should_shrink_stripe(index.len(), index.capacity())
+        }) {
+            return true;
+        }
         stripe_shrink_target(self.live.len(), self.live.capacity(), floor).is_some()
             || should_shrink_stripe(self.tombstones.len(), self.tombstones.capacity())
             || should_shrink_stripe(self.long_ttl.len(), self.long_ttl.capacity())
@@ -298,7 +305,7 @@ where
                 }
             }
             stripe.next_expiry_ms = new_next;
-            stripe.shrink_if_sparse(self.stripe_floor);
+            self.shrink_stripe(stripe);
             drop(guard);
             if removed_weight > 0 {
                 self.total_weight
@@ -522,12 +529,21 @@ where
             }
             let mut stripe = self.stripes[idx].write();
             if stripe.is_sparse(self.stripe_floor) {
-                stripe.shrink_if_sparse(self.stripe_floor);
+                self.shrink_stripe(&mut stripe);
                 shrunk += 1;
             }
         }
         self.shrink_cursor.store(next, Ordering::Relaxed);
         shrunk
+    }
+
+    /// [`Stripe::shrink_if_sparse`] to this engine's presize floor, and the
+    /// same for the stripe's cold index. Callers hold the stripe's write
+    /// lock.
+    pub(super) fn shrink_stripe(&self, stripe: &mut Stripe<K, V>) {
+        stripe.shrink_if_sparse(self.stripe_floor);
+        #[cfg(feature = "spill")]
+        self.shrink_cold(stripe);
     }
 
     #[cfg_attr(not(test), allow(clippy::unused_self))]

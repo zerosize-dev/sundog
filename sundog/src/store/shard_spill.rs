@@ -194,6 +194,16 @@ where
         let sink = Arc::clone(&self.engine) as Arc<dyn spill::SpillSink>;
         let view = self.ownership.as_ref().map(OwnershipTracker::current);
         let owned = move |part: PartId| view.as_ref().is_none_or(|v| v.owns(part));
+        // An invalid config picks no layout: `reopen` rejects it.
+        if cfg.fingerprint_index_value() && cfg.validate().is_ok() {
+            self.engine.init_cold(
+                cfg.region_count(),
+                engine::ColdPolicy {
+                    keeps_ttl_keys: self.expiry_tombstones().is_some(),
+                    drops_on_peer_failure: matches!(self.mode, Mode::Invalidation),
+                },
+            );
+        }
         let outcome = spill::SpillTier::reopen(
             cfg,
             &self.name,

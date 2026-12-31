@@ -245,6 +245,45 @@ fn reopen_warm_reload_recovers_a_record_written_before_a_clean_close() {
 }
 
 #[test]
+fn a_fingerprint_tier_neither_checkpoints_nor_replays_a_snapshot() {
+    let dir = temp_dir("reopen-fingerprint");
+    let cfg = SpillConfig::new(&dir, 1 << 20)
+        .region_bytes(4096)
+        .warm_reopen(true)
+        .fingerprint_index(true);
+    let tier = SpillTier::open(&cfg, "cache-a").unwrap();
+    assert!(!tier.warm_reopen_value(), "a close takes no checkpoint");
+    let cache_dir = dir.join("cache-a");
+    let sink = Arc::new(RecordingSink::default());
+    flush_batch(&tier.inner, &*sink, vec![job("k", b"1", hlc(1, 0))]);
+    assert_eq!(
+        tier.reverse_index_len(0),
+        1,
+        "a sink that keeps every key has each install listed for reclaim"
+    );
+    tier.close();
+    let region_count = region_count_for(1 << 20, 4096);
+    write_snapshot_for_test(&cache_dir, &sink, 4096, region_count, 1_000, None);
+
+    let fresh_sink = RecordingSink::default();
+    let outcome = SpillTier::reopen(
+        &cfg,
+        "cache-a",
+        &fresh_sink,
+        1_500,
+        ReopenGate::new(600_000),
+        |_| true,
+    )
+    .expect("reopens cold");
+
+    assert!(!outcome.warm);
+    assert_eq!(outcome.reason, Some("disabled"));
+    assert_eq!(fresh_sink.install_new_count(), 0);
+    assert!(!snapshot_path(&cache_dir).exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn reopen_falls_back_cold_when_a_snapshot_entrys_record_fails_to_decode() {
     let dir = temp_dir("reopen-bad-record");
     let cfg = SpillConfig::new(&dir, 1 << 20)

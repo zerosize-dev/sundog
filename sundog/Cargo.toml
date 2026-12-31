@@ -99,6 +99,9 @@ fuzzing = ["dep:arbitrary"]
 # build without it has no region file and no flusher thread. No new
 # dependency.
 spill = []
+# Test-only, not for applications: turns the spill tier's fingerprint index on
+# in every `SpillConfig`, so a test run covers that layout.
+spill-fingerprint-default = ["spill"]
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 libc = "0.2.189"

@@ -2,6 +2,7 @@
 //! tier, and the tier is published only once its flusher runs.
 
 use super::*;
+use crate::crdt::PnCounterResolver;
 
 fn spill_dir(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -108,4 +109,79 @@ fn a_published_spill_tier_already_has_its_flusher() {
     );
     attaching.join().expect("the attach does not panic");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn attaching_a_fingerprint_tier_selects_the_layout_by_mode() {
+    let layout = |mode: Mode, enabled: bool, tag: &str| {
+        let dir = spill_dir(tag);
+        let cfg = spill::SpillConfig::new(&dir, 1 << 20)
+            .region_bytes(4096)
+            .fingerprint_index(enabled);
+        let shard =
+            Shard::<u32, String>::new(SmolStr::new(tag), mode, NodeId::from(1), 4, None, None);
+        shard.attach_spill(&cfg).expect("the tier attaches");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            shard.engine.debug_cold_regions(),
+            enabled.then_some(256),
+            "one row array per region of the tier"
+        );
+        shard.engine.debug_cold_policy()
+    };
+
+    assert_eq!(layout(Mode::Replicated, false, "layout-classic"), None);
+    assert_eq!(
+        layout(Mode::Replicated, true, "layout-replicated"),
+        Some(engine::ColdPolicy {
+            keeps_ttl_keys: true,
+            drops_on_peer_failure: false,
+        })
+    );
+    assert_eq!(
+        layout(Mode::Invalidation, true, "layout-invalidation"),
+        Some(engine::ColdPolicy {
+            keeps_ttl_keys: false,
+            drops_on_peer_failure: true,
+        })
+    );
+}
+
+#[test]
+fn an_invalid_fingerprint_config_selects_no_layout() {
+    let dir = spill_dir("layout-invalid");
+    let cfg = spill::SpillConfig::new(&dir, 1 << 20)
+        .region_bytes(0)
+        .fingerprint_index(true);
+    let shard = replicated("test-spill-attach-invalid", 4);
+
+    assert!(shard.attach_spill(&cfg).is_err());
+    assert_eq!(shard.engine.debug_cold_policy(), None);
+}
+
+#[test]
+fn with_resolver_after_the_attach_updates_which_entries_keep_their_key() {
+    for (enabled, tag) in [(false, "resolver-classic"), (true, "resolver-cold")] {
+        let dir = spill_dir(tag);
+        let cfg = spill::SpillConfig::new(&dir, 1 << 20)
+            .region_bytes(4096)
+            .fingerprint_index(enabled);
+        let keeps = |shard: &Shard<u32, String>| {
+            shard
+                .engine
+                .debug_cold_policy()
+                .map(|policy| policy.keeps_ttl_keys)
+        };
+
+        let shard = replicated(tag, 4).with_resolver(Arc::new(PnCounterResolver));
+        shard.attach_spill(&cfg).expect("the tier attaches");
+        assert_eq!(keeps(&shard), enabled.then_some(false));
+
+        let shard = shard.with_resolver(Arc::new(LwwResolver));
+        assert_eq!(keeps(&shard), enabled.then_some(true));
+
+        let shard = shard.with_resolver(Arc::new(PnCounterResolver));
+        assert_eq!(keeps(&shard), enabled.then_some(false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

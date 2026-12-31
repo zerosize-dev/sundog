@@ -254,6 +254,15 @@ pub(crate) trait SpillSink: Send + Sync + 'static {
         true
     }
 
+    /// Whether the entry [`SpillSink::install`] just flipped to `loc`, of
+    /// key hash `hash` in stripe `stripe_idx`, still holds its key, so the
+    /// region's reverse index has to list it. Asked only of a tier with the
+    /// fingerprint index, whose sink moves other entries to rows it walks by
+    /// itself. Default: `true`.
+    fn holds_key(&self, _stripe_idx: usize, _hash: u64, _loc: SpillLoc) -> bool {
+        true
+    }
+
     /// The flusher resolved a batch, installing or abandoning each job in
     /// it. A sink whose eviction left refused victims resident (see
     /// [`SpillTier::keep_resident_when_refused`]) re-checks its capacity
@@ -264,7 +273,9 @@ pub(crate) trait SpillSink: Send + Sync + 'static {
     /// write lock, remove every listed entry whose payload is still
     /// `Spilled(loc)` with `loc.region == region && loc.generation ==
     /// generation && loc.offset == row.offset`, XOR its fingerprint out of
-    /// the digest, and decrement `live_count`. Returns the count removed.
+    /// the digest, and decrement `live_count`. A sink with cold rows removes
+    /// those of this region and generation the same way, listed or not.
+    /// Returns the count removed.
     fn reclaim(&self, region: u32, generation: u32, rows: &[ReclaimRef]) -> usize;
 
     /// A queued job for `key_bytes` is never installed: its region write
@@ -330,8 +341,10 @@ struct SnapshotEntry {
 /// Per-region mutable state: the pre-opened file handle, one syscall per
 /// read/write with no `open()` on the hot path, the write cursor, the
 /// generation, and the reverse index of entries written into this region.
-/// That index is populated on every install that returns `true`, and
-/// drained whenever this region is reclaimed.
+/// That index is populated on every install that returns `true`, or, with
+/// the fingerprint index, on each that leaves the entry its key
+/// ([`SpillSink::holds_key`]), and drained whenever this region is
+/// reclaimed.
 struct RegionState {
     file: File,
     write_cursor: AtomicU32,
@@ -361,8 +374,12 @@ struct Inner {
     /// with no `SpillConfig` in hand.
     dir: PathBuf,
     /// [`SpillConfig::warm_reopen_value`], validated, read by
-    /// [`SpillTier::warm_reopen_value`] at close time.
+    /// [`SpillTier::warm_reopen_value`] at close time. `false` with the
+    /// fingerprint index on, whose rows no snapshot holds.
     warm_reopen: bool,
+    /// [`SpillConfig::fingerprint_index_value`]: the layout of the entries
+    /// this tier's records stand behind.
+    fingerprint_index: bool,
     /// `SpillConfig::flush_queue_bytes_value()`, validated: the byte
     /// budget `admit`'s permits encode, read back by [`SpillTier::attach`]
     /// and [`SpillTier::queued_bytes`]. A job costs the larger of its record
@@ -748,6 +765,25 @@ impl SpillTier {
     /// Whether [`SpillConfig::warm_reopen`] is on for this tier.
     pub(crate) fn warm_reopen_value(&self) -> bool {
         self.inner.warm_reopen
+    }
+
+    /// Whether this tier was opened with the fingerprint index on.
+    pub(crate) fn fingerprint_index(&self) -> bool {
+        self.inner.fingerprint_index
+    }
+
+    /// How many region files this tier holds.
+    pub(crate) fn region_count(&self) -> u32 {
+        u32::try_from(self.inner.regions.len()).unwrap_or(u32::MAX)
+    }
+
+    /// How many entries `region`'s reverse index lists.
+    #[cfg(test)]
+    pub(crate) fn reverse_index_len(&self, region: u32) -> usize {
+        self.inner.regions[region as usize]
+            .reverse_index
+            .lock()
+            .len()
     }
 
     /// Whether [`SpillTier::close`] has run. Test-facing: production code

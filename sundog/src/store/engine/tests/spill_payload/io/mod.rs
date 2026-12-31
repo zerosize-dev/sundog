@@ -7,6 +7,7 @@ use crate::ownership::ResidencySet;
 use crate::store::PartId;
 use crate::store::spill::{SpillReadAt, Unreadable};
 
+mod cold;
 mod flush_slots;
 mod held_only;
 mod overage;

@@ -108,10 +108,16 @@ where
                     }
                 }
                 let removed_tombstones = stripe.tombstones.len();
+                #[cfg(feature = "spill")]
+                {
+                    let cold = self.release_cold(&mut stripe, |_| true);
+                    removed_live += cold as u64;
+                    removed_spilled += cold;
+                }
                 stripe.tombstones.clear();
                 stripe.long_ttl.clear();
                 stripe.next_expiry_ms = u64::MAX;
-                stripe.shrink_if_sparse(self.stripe_floor);
+                self.shrink_stripe(&mut stripe);
                 // Zeroed under the guard: a removal folds its digest change
                 // in under the same guard, so none lands after this store.
                 for part in 0..PART_COUNT {
@@ -175,11 +181,19 @@ where
                         true
                     }
                 });
+                #[cfg(feature = "spill")]
+                {
+                    let cold = self.release_cold(&mut stripe, |hash| {
+                        mask & (1u64 << part_index_from_hash(hash)) != 0
+                    });
+                    removed_live += cold as u64;
+                    removed_spilled += cold;
+                }
                 let before = stripe.tombstones.len();
                 stripe.tombstones.retain(|key, _| !released(key));
                 let removed_tombstones = before - stripe.tombstones.len();
                 stripe.long_ttl.retain(|key, _| !released(key));
-                stripe.shrink_if_sparse(self.stripe_floor);
+                self.shrink_stripe(&mut stripe);
                 // Zeroed under the guard, as in `release_buckets`.
                 for part in 0..PART_COUNT {
                     if mask & (1u64 << part) != 0 {
@@ -215,8 +229,12 @@ where
         let mut held = PartSet::new();
         for stripe in &*self.stripes {
             let stripe = stripe.read();
-            if stripe.live.len() == 0 && stripe.tombstones.is_empty() {
+            if stripe.live.len() == 0 && stripe.tombstones.is_empty() && stripe.cold_len() == 0 {
                 continue;
+            }
+            #[cfg(feature = "spill")]
+            for hash in self.cold_hashes(&stripe) {
+                held.insert(PartId::from_hash(hash));
             }
             for live in stripe.live.iter() {
                 held.insert(PartId::from_hash(hash_key_bytes(record_key(&live.record))));

@@ -15,8 +15,12 @@ use crate::store::spill::SpillLoc;
 use crate::store::spill::SpillTier;
 use crate::store::{BUCKET_COUNT, PART_COUNT, entry_fingerprint};
 
+#[cfg(feature = "spill-fingerprint-default")]
+use super::ColdPolicy;
 #[cfg(feature = "spill")]
-use super::expiry::encode_expiry;
+use super::cold::freezes;
+#[cfg(feature = "spill")]
+use super::expiry::{encode_expiry, touch_stamp};
 #[cfg(feature = "spill")]
 use super::keys::hasher_for;
 use super::keys::{digest_slot, hash_key_bytes, part_index_from_hash, stripe_index_from_hash};
@@ -36,6 +40,11 @@ type DebugLive = (Bytes, Bytes, Hlc);
 /// version.
 #[cfg(test)]
 type DebugTombstone = (Bytes, Hlc);
+
+/// The regions [`Engine::debug_insert_spilled`] gives the cold rows of an
+/// engine with no tier, past any region a test's pointer or tier names.
+#[cfg(all(test, feature = "spill-fingerprint-default"))]
+const DEBUG_COLD_REGIONS: u32 = 1024;
 
 #[cfg(test)]
 impl<K, V> Engine<K, V>
@@ -59,6 +68,13 @@ where
                 let part = part_index_from_hash(hash_key_bytes(key_bytes));
                 out[digest_slot(idx, part)] ^= entry_fingerprint(key_bytes, t.ver);
             }
+            #[cfg(feature = "spill")]
+            if let (Some(cold), Some(index)) = (self.cold.get(), stripe.cold.as_ref()) {
+                for &r in index.iter() {
+                    let hit = cold.hit(r);
+                    out[digest_slot(idx, part_index_from_hash(hit.hash))] ^= hit.fingerprint;
+                }
+            }
         }
         out
     }
@@ -72,6 +88,12 @@ where
         let mut tomb_out = Vec::new();
         for stripe_lock in &self.stripes {
             let stripe = stripe_lock.read();
+            assert_eq!(
+                stripe.cold_len(),
+                0,
+                "debug_snapshot: no key or value for a cold row; this helper is for tests that \
+                 never configure a spill tier"
+            );
             for live in stripe.live.iter() {
                 assert!(
                     is_resident(live),
@@ -125,7 +147,10 @@ where
     pub(crate) fn recompute_live_entry_count(&self) -> u64 {
         self.stripes
             .iter()
-            .map(|s| u64::try_from(s.read().live.len()).unwrap_or(u64::MAX))
+            .map(|s| {
+                let stripe = s.read();
+                u64::try_from(stripe.live.len() + stripe.cold_len()).unwrap_or(u64::MAX)
+            })
             .fold(0u64, u64::saturating_add)
     }
 
@@ -155,7 +180,8 @@ where
     /// Test-only: inserts a live entry already pointing at `loc`, with the
     /// same digest/`live_count`/`sundog_spill_entries` bookkeeping a genuine
     /// spill install would have left behind, bypassing the normal
-    /// Resident-only write path. Lets mutation tests exercise a spilled key
+    /// Resident-only write path. In the fingerprint layout an entry
+    /// [`freezes`] gives up its key for is filed as a cold row. Lets mutation tests exercise a spilled key
     /// with no real disk I/O and no dependency on a real [`SpillTier`]'s
     /// flusher thread. Takes no decoded key: `Live` carries none, so the
     /// caller only ever needs `key_bytes`.
@@ -171,7 +197,30 @@ where
         let hash = hash_key_bytes(key_bytes.as_ref());
         let bucket = stripe_index_from_hash(hash);
         let part = part_index_from_hash(hash);
-        {
+        #[cfg(feature = "spill-fingerprint-default")]
+        self.init_cold(
+            DEBUG_COLD_REGIONS,
+            ColdPolicy {
+                keeps_ttl_keys: true,
+                drops_on_peer_failure: false,
+            },
+        );
+        let cold_row = self
+            .cold
+            .get()
+            .is_some_and(|cold| freezes(expires_at_ms, cold.policy().keeps_ttl_keys));
+        if cold_row {
+            let mut stripe = self.stripes[bucket].write();
+            self.file_row(
+                &mut stripe,
+                hash,
+                entry_fingerprint(key_bytes.as_ref(), ver),
+                loc,
+                expires_at_ms,
+                touch_stamp(now_ms),
+                now_ms,
+            );
+        } else {
             let mut stripe = self.stripes[bucket].write();
             let (expiry, long_ttl_value) = encode_expiry(ver.wall_ms, expires_at_ms);
             if let Some(deadline) = long_ttl_value {
@@ -201,6 +250,18 @@ where
         self.note_spill_arrival();
     }
 
+    /// The fingerprint layout's settings, `None` in the classic layout.
+    #[cfg(feature = "spill")]
+    pub(crate) fn debug_cold_policy(&self) -> Option<super::ColdPolicy> {
+        self.cold.get().map(super::cold::ColdStore::policy)
+    }
+
+    /// How many regions the cold rows cover, `None` in the classic layout.
+    #[cfg(all(feature = "spill", test))]
+    pub(crate) fn debug_cold_regions(&self) -> Option<usize> {
+        self.cold.get().map(super::cold::ColdStore::region_count)
+    }
+
     /// This engine's current `sundog_spill_entries{cache}` value, mirrored
     /// through [`Engine::note_spill_arrival`]/[`Engine::note_spill_departures`]
     /// regardless of whether a real gauge, and thus a real metrics
@@ -226,7 +287,20 @@ where
     pub(crate) fn recount_resident_bytes(&self) -> u64 {
         self.stripes
             .iter()
-            .map(|stripe| stripe.read().live.iter().map(entry_bytes).sum::<u64>())
+            .map(|stripe| {
+                let stripe = stripe.read();
+                let slab = stripe.live.iter().map(entry_bytes).sum::<u64>();
+                #[cfg(feature = "spill")]
+                let slab = slab
+                    + self
+                        .cold
+                        .get()
+                        .zip(stripe.cold.as_deref())
+                        .map_or(0, |(cold, index)| {
+                            index.iter().map(|&r| cold.charge(r)).sum::<u64>()
+                        });
+                slab
+            })
             .sum()
     }
 }
