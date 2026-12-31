@@ -1,4 +1,4 @@
-//! Tests for the fingerprint layout over a real spill tier: install, resident bytes, reclaim and release.
+//! Tests for the fingerprint layout over a real spill tier: install, resident bytes, sweep, reclaim and release.
 
 use std::path::Path;
 
@@ -7,7 +7,9 @@ use super::super::super::super::cold::{
 };
 use super::super::super::super::expiry::touch_stamp;
 use super::super::super::super::record::entry_bytes;
+use super::unreadable::damage;
 use super::*;
+use crate::store::engine::{Arrival, TombstoneRetention};
 use crate::store::now_ms;
 
 /// The bytes of each value [`Rig::spill`] writes: three records fill a
@@ -405,4 +407,129 @@ fn holds_key_is_true_only_for_a_keyed_entry_at_the_pointer() {
         cold.hash,
         cold.loc
     ));
+}
+
+/// The retention the sweep tests leave expiry tombstones under.
+const RETENTION: TombstoneRetention = TombstoneRetention { ttl_ms: 3_600_000 };
+
+/// The version and the expiry of `key`'s tombstone, if it has one.
+fn tombstone_of(rig: &Rig, key: u32) -> Option<(Hlc, Option<u64>)> {
+    let kb = key_bytes(key);
+    rig.engine
+        .stripe_lock(stripe_index_from_hash(hash_key_bytes(kb.as_ref())))
+        .read()
+        .tombstones
+        .get(kb.as_ref())
+        .map(|tombstone| (tombstone.ver, tombstone.expired_at_ms))
+}
+
+#[test]
+fn sweep_drops_an_expired_or_idle_cold_row_without_a_read() {
+    let tti = Duration::from_secs(3_600);
+    let rig = Rig::with_tti("cold-sweep", false, Some(tti));
+    let residency = Arc::new(ResidencySet::new());
+    rig.engine.set_residency(Arc::clone(&residency));
+    let start = now_ms();
+    let deadline = start + 1_000;
+    let sweep_at = start + 3_600_000;
+    rig.spill(1, Some(deadline));
+    rig.spill(2, None);
+    rig.spill(3, None);
+    let cold = rig.engine.cold.get().expect("cold layout");
+    // Key 1 is read just before the sweep and only its deadline has passed,
+    // key 2 is idle and key 3 is neither.
+    for (key, stamp) in [(1, sweep_at - 1), (2, start), (3, sweep_at - 1)] {
+        cold.touch(rig.row(key).expect("cold").0, touch_stamp(stamp));
+    }
+    let _ = rig.engine.debug_take_read_threads();
+
+    rig.engine.sweep(sweep_at, Some(RETENTION));
+
+    assert!(rig.engine.debug_take_read_threads().is_empty(), "no read");
+    for key in [1, 2] {
+        assert!(rig.row(key).is_none(), "key {key}");
+        assert_eq!(tombstone_of(&rig, key), None, "key {key}");
+    }
+    assert!(rig.row(3).is_some());
+    assert_eq!(rig.engine.tombstone_count(), 0);
+    assert!(residency.damaged_parts().is_empty());
+    rig.assert_counts(1);
+}
+
+#[test]
+fn an_expired_and_idle_keyed_entry_still_leaves_a_tombstone() {
+    let tti = Duration::from_secs(3_600);
+    let rig = Rig::with_tti("cold-sweep-keyed", true, Some(tti));
+    let start = now_ms();
+    let deadline = start + 1_000;
+    rig.spill(1, Some(deadline));
+    let kb = key_bytes(1);
+    let hash = hash_key_bytes(kb.as_ref());
+    rig.engine
+        .stripe_lock(stripe_index_from_hash(hash))
+        .read()
+        .live
+        .find(hash, |l| record_key(&l.record) == kb.as_ref())
+        .expect("a keyed entry")
+        .last_access_ms
+        .store(touch_stamp(start), Ordering::Relaxed);
+
+    rig.engine.sweep(start + 3_600_000, Some(RETENTION));
+
+    assert_eq!(rig.slab_bytes(1), 0);
+    assert_eq!(tombstone_of(&rig, 1), Some((hlc(2, 1), Some(deadline))));
+    assert_eq!(rig.engine.live_entry_count(), 0);
+    assert_eq!(rig.engine.debug_spill_entries_count(), 0);
+    assert_eq!(rig.engine.digests(), rig.engine.recompute_digests_paired());
+}
+
+/// The sweep builds the tombstone of a keyed entry from the key and version in
+/// RAM, so a damaged record and the rotation of its region leave the delete in
+/// place.
+#[test]
+fn an_expired_spilled_entry_leaves_a_tombstone_though_its_record_is_unreadable() {
+    let rig = Rig::new("cold-sweep-unreadable", true);
+    let deadline = now_ms() + 3_600_000;
+    rig.spill(1, Some(deadline));
+    damage(&rig.dir, "x".repeat(VALUE_LEN).as_bytes());
+
+    rig.engine.sweep(deadline, Some(RETENTION));
+
+    let tombstone = Some((hlc(2, 1), Some(deadline)));
+    assert_eq!(tombstone_of(&rig, 1), tombstone);
+    // Three records fill a region of two, so the seventh write rotates into
+    // the first region again.
+    for key in 2..=7 {
+        rig.spill(key, None);
+    }
+    assert_eq!(rig.row(7).expect("cold").1.loc.region, 0, "rotated");
+    assert_eq!(tombstone_of(&rig, 1), tombstone);
+
+    let kb = key_bytes(1);
+    let hash = hash_key_bytes(kb.as_ref());
+    let value = "older".to_string();
+    let outcomes = rig.engine.apply_many(
+        Arrival::Peer,
+        stripe_index_from_hash(hash),
+        vec![(
+            hash,
+            1,
+            kb,
+            hlc(1, 1),
+            Incoming::Put {
+                encoded: Bytes::from(postcard::to_stdvec(&value).expect("encodes")),
+                value,
+                expires_at_ms: None,
+            },
+        )],
+        &LwwResolver,
+        60_000,
+        600_000,
+        deadline,
+    );
+
+    assert!(matches!(outcomes.as_slice(), [ApplyOutcome::Rejected]));
+    assert!(rig.row(1).is_none());
+    assert_eq!(tombstone_of(&rig, 1), tombstone);
+    assert_eq!(rig.engine.digests(), rig.engine.recompute_digests_paired());
 }

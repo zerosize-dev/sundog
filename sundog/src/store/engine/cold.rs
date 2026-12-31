@@ -1,4 +1,4 @@
-//! The cold rows of the spill tier's fingerprint layout: the per-region row arrays, the per-stripe index into them, and the engine methods that file, kill and reclaim a row.
+//! The cold rows of the spill tier's fingerprint layout: the per-region row arrays, the per-stripe index into them, and the engine methods that file, kill, sweep and reclaim a row.
 //!
 //! A cold row stands for one spilled entry and holds no key bytes and no
 //! version: its key's hash, the entry's digest fingerprint, its record's
@@ -413,6 +413,13 @@ pub(super) fn freezes(expires_at_ms: Option<u64>, keeps_ttl_keys: bool) -> bool 
     !(keeps_ttl_keys && expires_at_ms.is_some())
 }
 
+/// Whether a cold row no longer reads at `now_ms`: its deadline has passed,
+/// or it is `idle`. The sweep removes such a row and leaves no tombstone.
+/// Pure; unit tested directly.
+pub(super) fn cold_row_lapsed(expires_at_ms: Option<u64>, idle: bool, now_ms: u64) -> bool {
+    idle || expires_at_ms.is_some_and(|deadline| now_ms >= deadline)
+}
+
 impl<K, V> Engine<K, V>
 where
     K: Hash + Eq + Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
@@ -603,6 +610,36 @@ where
             .collect();
         refs.into_iter()
             .filter(|&r| self.kill_row(stripe, r))
+            .count()
+    }
+
+    /// Removes the entry of every row of stripe `idx` that is lapsed at
+    /// `now_ms` ([`cold_row_lapsed`]), lowers `next` to the earliest deadline
+    /// among the rows that stay, and returns how many entries it removed.
+    /// Reads no disk and leaves no tombstone: a row has no key or version to
+    /// build one from. The spill gauge is the caller's.
+    pub(super) fn sweep_cold_locked(
+        &self,
+        stripe: &mut Stripe<K, V>,
+        idx: usize,
+        now_ms: u64,
+        next: &mut u64,
+    ) -> usize {
+        let (Some(cold), Some(index)) = (self.cold.get(), stripe.cold.as_ref()) else {
+            return 0;
+        };
+        let mut lapsed = Vec::new();
+        for &r in index.iter() {
+            let hit = cold.hit(r);
+            if self.row_lapsed(r, &hit, now_ms) {
+                lapsed.push(r);
+            } else if let Some(deadline) = hit.expires_at_ms {
+                *next = (*next).min(deadline);
+            }
+        }
+        lapsed
+            .into_iter()
+            .filter(|&r| self.drop_row(stripe, idx, r, false))
             .count()
     }
 

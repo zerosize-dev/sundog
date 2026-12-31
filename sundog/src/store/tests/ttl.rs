@@ -698,3 +698,123 @@ async fn a_load_over_an_expired_unswept_entry_emits_created() {
         "a load over an expired entry is a creation"
     );
 }
+
+/// A shard over a spill tier in the fingerprint layout, on a clock the test
+/// sets, that keeps one entry resident, with its scratch directory.
+#[cfg(feature = "spill")]
+fn cold_clocked_shard(
+    label: &str,
+    mode: Mode,
+    resolver: Arc<dyn ConflictResolver>,
+    clock: &Arc<std::sync::atomic::AtomicU64>,
+) -> (Shard<u32, String>, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!(
+        "sundog-shard-ttl-{label}-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id(),
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cfg = spill::SpillConfig::new(&dir, 1 << 20)
+        .region_bytes(4096)
+        .fingerprint_index(true);
+    let reader = Arc::clone(clock);
+    let shard =
+        Shard::<u32, String>::new(SmolStr::new(label), mode, NodeId::from(1), 1, None, None)
+            .with_clock(Arc::new(move || {
+                reader.load(std::sync::atomic::Ordering::SeqCst)
+            }))
+            .with_resolver(resolver)
+            .with_spill(&cfg)
+            .expect("tier opens");
+    (shard, dir)
+}
+
+/// Waits until every hand-off to `shard`'s spill tier has settled.
+#[cfg(feature = "spill")]
+async fn settle_hand_offs(shard: &Shard<u32, String>) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while shard.engine.debug_pending_spill_weight() != 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the flusher installs every hand-off"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// How many of `keys` have a cold row in `shard`.
+#[cfg(feature = "spill")]
+fn cold_rows_of(shard: &Shard<u32, String>, keys: std::ops::Range<u32>) -> usize {
+    keys.map(|key| {
+        let hash = engine::hash_key_bytes(key_bytes(&key).as_ref());
+        shard.engine.debug_cold_rows(hash).len()
+    })
+    .sum()
+}
+
+#[cfg(feature = "spill")]
+#[tokio::test]
+async fn entry_count_reflects_cold_expiries() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let clock = Arc::new(AtomicU64::new(1_000_000));
+    let (s, dir) = cold_clocked_shard("cold-count", Mode::Local, Arc::new(LwwResolver), &clock);
+    for key in 0..8 {
+        s.insert_with_ttl(key, "brief".into(), Duration::from_secs(30))
+            .await
+            .expect("insert");
+    }
+    for key in 8..16 {
+        s.insert(key, "kept".into()).await.expect("insert");
+    }
+    settle_hand_offs(&s).await;
+    assert!(cold_rows_of(&s, 0..8) > 0, "expiring entries reach rows");
+    assert_eq!(s.entry_count().await, 16);
+
+    clock.store(1_030_000, Ordering::SeqCst);
+    let _ = s.engine.debug_take_read_threads();
+
+    assert_eq!(s.entry_count().await, 8);
+    assert!(s.engine.debug_take_read_threads().is_empty(), "no read");
+    assert_eq!(cold_rows_of(&s, 0..8), 0);
+    assert_eq!(s.tombstone_count(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "spill")]
+#[tokio::test]
+async fn a_row_frozen_under_a_merging_resolver_expires_with_no_tombstone_after_a_change() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let clock = Arc::new(AtomicU64::new(1_000_000));
+    let (s, dir) = cold_clocked_shard(
+        "cold-resolver-change",
+        Mode::Replicated,
+        Arc::new(crate::crdt::PnCounterResolver),
+        &clock,
+    );
+    for key in 0..8 {
+        s.insert_with_ttl(key, "brief".into(), Duration::from_secs(30))
+            .await
+            .expect("insert");
+    }
+    settle_hand_offs(&s).await;
+    let rows = cold_rows_of(&s, 0..8);
+    assert!(rows > 0, "a merging resolver frees an expiring entry's key");
+
+    let s = s.with_resolver(Arc::new(LwwResolver));
+    assert!(s.expiry_tombstones().is_some());
+    assert_eq!(cold_rows_of(&s, 0..8), rows, "a row stays keyless");
+    clock.store(1_030_000, Ordering::SeqCst);
+    let _ = s.engine.debug_take_read_threads();
+
+    assert_eq!(s.entry_count().await, 0);
+    assert!(s.engine.debug_take_read_threads().is_empty(), "no read");
+    assert_eq!(cold_rows_of(&s, 0..8), 0);
+    assert_eq!(
+        s.tombstone_count(),
+        8 - rows as u64,
+        "only an entry that kept its key leaves a tombstone"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

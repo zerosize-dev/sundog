@@ -278,6 +278,14 @@ where
     /// Overrides the [`ConflictResolver`] `Shard::apply` consults whenever an
     /// incoming record's version differs from what's stored. Defaults to
     /// [`LwwResolver`].
+    ///
+    /// Set the resolver before the shard takes writes. Where the spill tier
+    /// keeps a fingerprint in place of a spilled entry's key, the resolver in
+    /// force when an entry reaches disk decides whether an entry with a TTL
+    /// keeps its key in RAM, and a later change does not revisit it. An entry
+    /// that reaches disk without its key under a merging resolver stays that
+    /// way under a resolver that picks a side: it expires with no tombstone,
+    /// even where the sweep leaves one for every other expired entry.
     #[must_use]
     pub fn with_resolver(mut self, resolver: Arc<dyn ConflictResolver>) -> Self {
         self.raw_resolver = resolver;

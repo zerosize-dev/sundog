@@ -224,6 +224,13 @@ where
     /// removes expired/idle live entries, corrects the digest and total
     /// weight, and recomputes `next_expiry_ms` exactly.
     ///
+    /// The cold rows of the spill tier's fingerprint layout are judged from
+    /// the row alone: an expired or idle one is removed with no disk read and
+    /// no tombstone. An entry with an expiry that reaches disk while the sweep
+    /// leaves tombstones keeps its key and is a slab entry, not a cold row. A
+    /// row filed under a merging resolver stays a row across a resolver change
+    /// (see `Shard::with_resolver`).
+    ///
     /// With `expiry_tombstones` set, an entry removed for having passed its
     /// expiry leaves a tombstone at its own version, anchored on that
     /// expiry (see [`sweep_fate`]): a replica that missed the entry's
@@ -284,6 +291,10 @@ where
             });
             for key_bytes in &cleared_long_ttl {
                 stripe.long_ttl.remove(key_bytes.as_ref());
+            }
+            #[cfg(feature = "spill")]
+            {
+                removed_spilled += self.sweep_cold_locked(stripe, idx, now_ms, &mut new_next);
             }
             if let Some(retention) = expiry_tombstones {
                 for (key_bytes, ver, lapsed_at) in expired {

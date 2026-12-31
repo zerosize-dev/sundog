@@ -1,7 +1,8 @@
 //! Tests for the fingerprint layout's row store, and for the engine's cold rows filed without a disk.
 
 use super::super::cold::{
-    COLD_ENTRY_OVERHEAD_BYTES, COLD_LONG_EXPIRY_BYTES, ColdRef, ColdStore, ROWS_PER_CHUNK, freezes,
+    COLD_ENTRY_OVERHEAD_BYTES, COLD_LONG_EXPIRY_BYTES, ColdRef, ColdStore, ROWS_PER_CHUNK,
+    cold_row_lapsed, freezes,
 };
 use super::super::expiry::touch_stamp;
 use super::super::record::entry_bytes;
@@ -319,4 +320,60 @@ fn shrinking_a_stripe_shrinks_and_then_drops_its_cold_index() {
     }
     assert_eq!(engine.shrink_pass(crate::store::BUCKET_COUNT), 1);
     assert_eq!(capacity(&engine), None);
+}
+
+#[test]
+fn cold_row_lapsed_covers_expiry_and_idle() {
+    for (expires_at_ms, idle, now_ms, want) in [
+        (None, false, u64::MAX, false),
+        (None, true, 0, true),
+        (Some(100), false, 99, false),
+        (Some(100), false, 100, true),
+        (Some(100), false, 101, true),
+        (Some(100), true, 0, true),
+        (Some(100), true, 200, true),
+    ] {
+        assert_eq!(
+            cold_row_lapsed(expires_at_ms, idle, now_ms),
+            want,
+            "{expires_at_ms:?} idle={idle} at {now_ms}"
+        );
+    }
+}
+
+/// The sweep recomputes a stripe's next expiry from the rows that stay, so a
+/// later deadline is swept in its turn.
+#[test]
+fn sweeping_cold_rows_keeps_the_next_deadline_of_a_survivor() {
+    let engine = cold_engine(FREEZES_ALL);
+    let (bucket, keys) = keys_of_one_bucket(3);
+    for (offset, (&key, expires_at_ms)) in
+        (0u32..).zip(keys.iter().zip([Some(100), Some(200), None]))
+    {
+        engine.debug_insert_spilled(
+            &key_bytes(key),
+            hlc(1, 1),
+            expires_at_ms,
+            at(0, offset * 8, 0),
+            0,
+        );
+    }
+    let next = || engine.stripe_lock(bucket).read().next_expiry_ms;
+    assert_eq!(next(), 100);
+
+    engine.sweep(100, None);
+
+    assert_eq!(next(), 200);
+    assert_eq!(engine.live_entry_count(), 2);
+
+    engine.sweep(200, None);
+
+    assert_eq!(next(), u64::MAX);
+    assert_eq!(engine.live_entry_count(), 1);
+    assert_eq!(engine.debug_spill_entries_count(), 1);
+    assert_eq!(engine.digests(), engine.recompute_digests_paired());
+    assert_eq!(
+        engine.resident_bytes(),
+        Some(engine.recount_resident_bytes())
+    );
 }

@@ -23,7 +23,7 @@ use crate::store::spill::{SpillLoc, SpillReadKeyed, SpillTier, Unreadable};
 use crate::store::{ConflictResolver, entry_fingerprint};
 
 use super::apply::Arrival;
-use super::cold::{ColdHit, ColdRef};
+use super::cold::{ColdHit, ColdRef, cold_row_lapsed};
 use super::expiry::{encode_expiry, idle_elapsed_ms, touch_stamp};
 use super::keys::{hasher_for, stripe_index_from_hash};
 use super::prefold::{BatchEntry, PrefoldSeed};
@@ -533,13 +533,13 @@ where
 
     /// Whether the row `r`, copied as `hit`, is past its expiry, or idle for
     /// `tti_ms`, at `now_ms`.
-    fn row_lapsed(&self, r: ColdRef, hit: &ColdHit, now_ms: u64) -> bool {
-        hit.expires_at_ms.is_some_and(|deadline| now_ms >= deadline)
-            || self.tti_ms.is_some_and(|tti| {
-                self.cold
-                    .get()
-                    .is_some_and(|cold| idle_elapsed_ms(now_ms, cold.last_access(r)) >= tti)
-            })
+    pub(super) fn row_lapsed(&self, r: ColdRef, hit: &ColdHit, now_ms: u64) -> bool {
+        let idle = self.tti_ms.is_some_and(|tti| {
+            self.cold
+                .get()
+                .is_some_and(|cold| idle_elapsed_ms(now_ms, cold.last_access(r)) >= tti)
+        });
+        cold_row_lapsed(hit.expires_at_ms, idle, now_ms)
     }
 
     /// The rows of `stripe` whose key hashes to `hash`, each with whether it

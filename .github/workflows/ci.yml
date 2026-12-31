@@ -148,7 +148,7 @@ jobs:
       # which that layout does not do.
       - name: cargo test (spill-fingerprint-default feature)
         run: >-
-          cargo test --package sundog --features spill,prometheus,spill-fingerprint-default --lib -- store::tests::spill_reads store::engine::tests::spill_payload store::tests::spill_lifecycle
+          cargo test --package sundog --features spill,prometheus,spill-fingerprint-default --lib -- store::tests::spill_reads store::engine::tests::spill_payload store::tests::spill_lifecycle store::tests::ttl store::engine::tests::expiry_tombstone
           --skip store::tests::spill_lifecycle::a_checkpointed_close_dropped_at_its_first_wait_is_waited_for_by_the_next_call
           --skip store::tests::spill_lifecycle::a_checkpointed_close_dropped_in_a_blocking_stage_is_not_run_twice
           --skip store::tests::spill_lifecycle::a_checkpointed_close_replays_every_live_entry_and_never_a_tombstoned_key
