@@ -36,6 +36,7 @@ use super::ShardOps;
 #[cfg(feature = "spill")]
 pub(crate) struct AttachSpillOutcome {
     pub(crate) warm_parts: HashSet<PartId>,
+    pub(crate) replayed_parts: HashSet<PartId>,
 }
 
 /// Whether a cache of `mode` may replay a spill snapshot at reopen. An
@@ -167,7 +168,9 @@ where
     /// `SpillConfig::warm_reopen` is on and a checkpoint is still inside
     /// `ClusterConfig::tombstone_ttl`, replaying it instead of wiping the
     /// region files, filtered to [`Shard::with_ownership`]'s owned parts.
-    /// Returns [`AttachSpillOutcome::warm_parts`], the subset it replayed.
+    /// Returns [`AttachSpillOutcome::replayed_parts`], the parts it replayed
+    /// an entry into, and [`AttachSpillOutcome::warm_parts`], the ones among
+    /// them it replayed every entry of.
     /// A warm-reloaded part still counts as cold per
     /// [`ShardOps::is_cold_part`] until the caller clears it.
     ///
@@ -292,6 +295,7 @@ where
         self.inbound_held.store(false, Ordering::Release);
         Ok(AttachSpillOutcome {
             warm_parts: outcome.warm_parts,
+            replayed_parts: outcome.replayed_parts,
         })
     }
 
@@ -866,38 +870,51 @@ async fn checkpoint_and_close_spill<K, V>(
         record_checkpoint_stage(&name, "dropped_gone", finalize_counts.dropped_gone);
         record_checkpoint_stage(&name, "dropped_expired", finalize_counts.dropped_expired);
 
+        // A tier with the fingerprint index records its entries without keys.
+        let keyless = tier.fingerprint_index();
         let list_engine = Arc::clone(&engine);
-        let entries = tokio::task::spawn_blocking(move || list_engine.snapshot_spilled(now))
-            .await
-            .unwrap_or_else(|err| {
-                tracing::warn!(
-                    cache = %name,
-                    error = %err,
-                    "sundog spill: spilled-pointer scan task panicked; the \
-                     checkpoint below covers only entries this checkpoint just wrote",
-                );
-                Vec::new()
-            });
+        let (entries, hits) = tokio::task::spawn_blocking(move || {
+            if keyless {
+                (Vec::new(), list_engine.snapshot_hits(now))
+            } else {
+                (list_engine.snapshot_spilled(now), Vec::new())
+            }
+        })
+        .await
+        .unwrap_or_else(|err| {
+            tracing::warn!(
+                cache = %name,
+                error = %err,
+                "sundog spill: spilled-pointer scan task panicked; the \
+                 checkpoint below covers only entries this checkpoint just wrote",
+            );
+            (Vec::new(), Vec::new())
+        });
+        let listed = entries.len() + hits.len();
         tracing::info!(
             cache = %name,
-            count = entries.len(),
+            count = listed,
             "sundog spill: checkpoint listed already-spilled entries",
         );
-        record_checkpoint_stage(&name, "listed", entries.len() as u64);
+        record_checkpoint_stage(&name, "listed", listed as u64);
 
-        // `entries` already includes every survivor:
-        // `finalize_checkpoint_writes` flipped each to `Spilled` before this
+        // The list already includes every survivor:
+        // `finalize_checkpoint_writes` flipped each to spilled before this
         // scan ran, so extending again would double-count.
         tracing::info!(
             cache = %name,
-            count = entries.len(),
+            count = listed,
             "sundog spill: checkpoint snapshot total",
         );
-        record_checkpoint_stage(&name, "snapshot", entries.len() as u64);
+        record_checkpoint_stage(&name, "snapshot", listed as u64);
 
         let snapshot_tier = Arc::clone(&tier);
         let closed = tokio::task::spawn_blocking(move || {
-            snapshot_tier.write_checkpoint_snapshot(&entries, now);
+            if keyless {
+                snapshot_tier.write_cold_snapshot(&hits, now);
+            } else {
+                snapshot_tier.write_checkpoint_snapshot(&entries, now);
+            }
             snapshot_tier.close_and_zero_gauges();
         })
         .await;

@@ -8,19 +8,21 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::hlc::Hlc;
+#[cfg(feature = "spill")]
+use crate::store::entry_fingerprint;
 #[cfg(doc)]
 use crate::store::spill::SpillTier;
 use crate::wire::WireRecord;
 
+#[cfg(feature = "spill")]
+use super::ColdHit;
 #[cfg(feature = "spill")]
 use super::Lapsed;
 #[cfg(feature = "spill")]
 use super::Live;
 use super::expiry::decode_expiry;
 use super::keys::{hash_key_bytes, stripe_index_from_hash};
-use super::record::{
-    build_key_only_record, record_key, record_key_bytes, record_value_bytes, set_record,
-};
+use super::record::{record_key, record_key_bytes, record_value_bytes};
 use super::{Engine, EntryState, SpilledPointer, Stripe, is_resident};
 
 /// [`Engine::finalize_checkpoint_writes`]'s outcome for one entry.
@@ -113,6 +115,34 @@ where
         out
     }
 
+    /// [`Engine::snapshot_spilled`] for the fingerprint layout: every live
+    /// spilled entry, cold row or keyed, as what a keyless snapshot records of
+    /// it, snapshotted under each stripe's read lock.
+    #[cfg(feature = "spill")]
+    pub(crate) fn snapshot_hits(&self, now_ms: u64) -> Vec<ColdHit> {
+        let mut out = Vec::new();
+        for stripe_lock in &self.stripes {
+            let stripe = stripe_lock.read();
+            out.extend(
+                stripe
+                    .live
+                    .iter()
+                    .filter(|live| {
+                        !self.is_absent(live, record_key(&live.record), &stripe.long_ttl, now_ms)
+                    })
+                    .filter_map(|live| spilled_pointer(live, &stripe))
+                    .map(|(key, ver, expires_at_ms, loc)| ColdHit {
+                        hash: hash_key_bytes(&key),
+                        fingerprint: entry_fingerprint(&key, ver),
+                        expires_at_ms,
+                        loc,
+                    }),
+            );
+            out.extend(self.stripe_cold_hits(&stripe, now_ms));
+        }
+        out
+    }
+
     /// Everything a [`super::super::ShardOps::snapshot_chunks`] sends: every
     /// resident live entry and tombstone as [`WireRecord`]s, and every spilled
     /// live entry's pointer, for the caller to read off-lock. One read lock per
@@ -180,8 +210,9 @@ where
     /// window for a racing `Cache` clone to remove, tombstone, or overwrite
     /// the key before this call. Keeps only entries still `Resident` at
     /// exactly the captured version with no tombstone, flips each survivor
-    /// to [`EntryState::Spilled`] in the same lock (dropping `total_weight`
-    /// by its weight, zeroing the entry's own weight), and leaves
+    /// to [`EntryState::Spilled`], or to a cold row in the fingerprint layout,
+    /// in the same lock (dropping `total_weight` by its weight, zeroing the
+    /// entry's own weight), and leaves
     /// `pending_spill_weight` untouched since these writes never entered
     /// that accounting. `now_ms` is the timestamp already captured before
     /// this call, so an entry that expired during the write is excluded.
@@ -216,10 +247,8 @@ where
                         FinalizeWriteOutcome::DroppedExpired
                     } else {
                         let weight = live.weight;
-                        let key_only = build_key_only_record(record_key(&live.record));
-                        set_record(live, key_only, self.resident_bytes.as_deref());
-                        live.state = EntryState::Spilled(loc);
                         live.weight = 0;
+                        self.flip_to_spilled(stripe, hash, key_bytes.as_ref(), loc, now_ms);
                         FinalizeWriteOutcome::Kept(weight)
                     }
                 } else {

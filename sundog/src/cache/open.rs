@@ -30,8 +30,10 @@ use super::{Cache, CacheBuilder};
 use crate::store::ConflictResolver;
 
 /// [`CacheBuilder::open`]'s spill-attach step: a no-op when `spill` is
-/// `None`, otherwise [`Shard::attach_spill`], recording the warm-reloaded
-/// parts into `distributed`'s [`DistributedContext::warm_reloaded_parts`].
+/// `None`, otherwise [`Shard::attach_spill`], marking every replayed part
+/// unverified and recording into `distributed` the warm-reloaded parts
+/// ([`DistributedContext::warm_reloaded_parts`]) and how many parts were
+/// replayed ([`DistributedContext::replayed_parts`]).
 ///
 /// # Errors
 ///
@@ -53,8 +55,9 @@ where
     if let Some(ctx) = distributed.as_mut() {
         // Every part this warm reopen replayed is unverified until
         // `reconcile_warm_buckets` or an ordinary cold pull lands fresh data.
-        let warm: Vec<PartId> = outcome.warm_parts.iter().copied().collect();
-        ctx.residency.mark_unverified(&warm);
+        let replayed: Vec<PartId> = outcome.replayed_parts.iter().copied().collect();
+        ctx.residency.mark_unverified(&replayed);
+        ctx.replayed_parts = replayed.len();
         ctx.warm_reloaded_parts = outcome.warm_parts;
     }
     Ok(())
@@ -185,13 +188,17 @@ pub(super) struct DistributedContext {
     pub(super) view_tx: watch::Sender<Arc<OwnershipView>>,
     pub(super) residency: Arc<ResidencySet>,
     pub(super) owners: NonZeroU8,
-    /// The parts `Shard::attach_spill` warm-reloaded at least one record
-    /// for. Empty here (the spill tier attaches only after the shard is
+    /// The parts `Shard::attach_spill` warm-reloaded every record of. Empty
+    /// here (the spill tier attaches only after the shard is
     /// shared); `CacheBuilder::open` fills it in before
     /// `spawn_cache_tasks` runs, for `distributed_warm_and_rebalance` to
     /// intersect with the initially owned parts and pick eager
     /// reconciliation candidates over an ordinary cold pull.
     pub(super) warm_reloaded_parts: HashSet<PartId>,
+    /// How many parts `Shard::attach_spill` replayed at least one record
+    /// into, including any it could not replay in full. `0` until
+    /// `CacheBuilder::open` fills it in.
+    pub(super) replayed_parts: usize,
 }
 
 /// The cap [`await_initial_peers`] never waits past: long enough for a
@@ -360,6 +367,7 @@ where
             residency,
             owners,
             warm_reloaded_parts: HashSet::new(),
+            replayed_parts: 0,
         }),
     )
 }

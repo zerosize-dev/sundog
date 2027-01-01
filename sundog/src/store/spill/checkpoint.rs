@@ -7,13 +7,14 @@ use bytes::Bytes;
 use zerocopy::IntoBytes;
 
 use crate::hlc::Hlc;
+use crate::store::engine::ColdHit;
 
 #[cfg(doc)]
 use super::flusher::flush_batch;
 use super::flusher::rotate;
 use super::record::{pwrite_all, record_checksum};
 use super::rules::{next_region_index, record_too_large, records_fitting_region, spill_record_len};
-use super::snapshot::{build_snapshot_bytes, write_snapshot_atomic};
+use super::snapshot::{build_keyless_snapshot_bytes, build_snapshot_bytes, write_snapshot_atomic};
 use super::{
     CheckpointFlushOutcome, HEADER_LEN, Inner, SPILL_MAGIC, SpillLoc, SpillRecordHeader, SpillSink,
     SpillTier,
@@ -24,6 +25,23 @@ impl SpillTier {
     #[cfg(test)]
     pub(crate) fn checkpoint_flushes(&self) -> u64 {
         self.inner.checkpoint_flushes.load(Ordering::Relaxed)
+    }
+
+    /// Test-only: each region's write cursor, generation and used bytes, in
+    /// region order.
+    #[cfg(test)]
+    pub(crate) fn region_states(&self) -> Vec<(u32, u32, u64)> {
+        self.inner
+            .regions
+            .iter()
+            .map(|region| {
+                (
+                    region.write_cursor.load(Ordering::Acquire),
+                    region.generation.load(Ordering::Acquire),
+                    region.used_bytes.load(Ordering::Acquire),
+                )
+            })
+            .collect()
     }
 
     /// Test-only: how many times [`SpillTier::read_record`] has been called.
@@ -104,7 +122,9 @@ impl SpillTier {
     /// Serializes `entries`, every live spilled pointer the caller's
     /// checkpoint gathered, into this directory's checkpoint snapshot file
     /// atomically (see [`write_snapshot_atomic`]). Called once, right
-    /// before [`SpillTier::close`], only when `warm_reopen` is on.
+    /// before [`SpillTier::close`], only when `warm_reopen` is on. A tier
+    /// with the fingerprint index writes [`SpillTier::write_cold_snapshot`]
+    /// instead.
     pub(crate) fn write_checkpoint_snapshot(
         &self,
         entries: &[(Bytes, Hlc, Option<u64>, SpillLoc)],
@@ -113,6 +133,16 @@ impl SpillTier {
         let region_bytes = u64::from(self.inner.region_bytes);
         let region_count = u32::try_from(self.inner.regions.len()).unwrap_or(u32::MAX);
         let bytes = build_snapshot_bytes(entries, region_bytes, region_count, now_ms);
+        write_snapshot_atomic(&self.inner.dir, &bytes);
+    }
+
+    /// [`SpillTier::write_checkpoint_snapshot`] for the fingerprint layout:
+    /// `hits`, every live spilled entry the caller's checkpoint gathered, go
+    /// into a snapshot that names no key and no version.
+    pub(crate) fn write_cold_snapshot(&self, hits: &[ColdHit], now_ms: u64) {
+        let region_bytes = u64::from(self.inner.region_bytes);
+        let region_count = u32::try_from(self.inner.regions.len()).unwrap_or(u32::MAX);
+        let bytes = build_keyless_snapshot_bytes(hits, region_bytes, region_count, now_ms);
         write_snapshot_atomic(&self.inner.dir, &bytes);
     }
 }

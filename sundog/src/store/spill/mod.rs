@@ -21,8 +21,9 @@
 //!
 //! With `SpillConfig::warm_reopen` on, a clean close writes every resident
 //! live record into the region ring, then a checkpoint snapshot (key,
-//! version, expiry, and on-disk location per live entry) next to the
-//! region files. `SpillTier::reopen` trusts that snapshot alone, falling
+//! version, expiry, and on-disk location per live entry, or, with the
+//! fingerprint index, the key's hash and the entry's fingerprint in place of
+//! key and version) next to the region files. `SpillTier::reopen` trusts that snapshot alone, falling
 //! back to `SpillTier::open`'s cold path once the tier sat closed longer
 //! than the tombstone TTL. A crash, a close with `warm_reopen` off, or a
 //! successful reopen (which deletes the snapshot it replayed) all leave
@@ -68,6 +69,8 @@ use rules::{FLUSH_QUEUE_CAPACITY, record_too_large, refusal_drop_reason};
 
 #[cfg(all(test, not(feature = "sim")))]
 pub(crate) use flusher::ATTACH_PAUSE;
+#[cfg(all(test, not(feature = "sim")))]
+pub(crate) use open::REOPEN_FAIL_READS;
 #[cfg(test)]
 use record::decode_record;
 use record::{decode_record_with_key, pread_exact};
@@ -243,7 +246,8 @@ pub(crate) trait SpillSink: Send + Sync + 'static {
     /// already-present entry. Used by [`SpillTier::reopen`]'s replay.
     /// Under the stripe write lock: leaves an already-present key
     /// untouched and returns `false` (never resurrects or clobbers);
-    /// otherwise inserts at `Payload::Spilled(loc)`, folds its fingerprint
+    /// otherwise inserts at `Payload::Spilled(loc)`, or, in a sink with cold
+    /// rows that drops this entry's key, files a row, folds its fingerprint
     /// into the digest, and returns `true`. `now_ms` starts the entry's idle
     /// clock: the replayed entry counts as last accessed at the reopen.
     #[allow(clippy::too_many_arguments)]
@@ -341,7 +345,7 @@ struct SnapshotHeader {
     region_count: u32,
 }
 
-/// One live entry a checkpoint recorded, enough for
+/// One live entry a checkpoint of the classic layout recorded, enough for
 /// [`SpillSink::install_new`]. Tombstones and expired entries are never
 /// written here; see [`SpillTier::write_checkpoint_snapshot`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -388,8 +392,7 @@ struct Inner {
     /// with no `SpillConfig` in hand.
     dir: PathBuf,
     /// [`SpillConfig::warm_reopen_value`], validated, read by
-    /// [`SpillTier::warm_reopen_value`] at close time. `false` with the
-    /// fingerprint index on, whose rows no snapshot holds.
+    /// [`SpillTier::warm_reopen_value`] at close time.
     warm_reopen: bool,
     /// [`SpillConfig::fingerprint_index_value`]: the layout of the entries
     /// this tier's records stand behind.

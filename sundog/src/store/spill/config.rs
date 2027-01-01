@@ -161,7 +161,9 @@ impl SpillConfig {
     /// place. An entry with an expiry keeps its key in a cache that leaves
     /// tombstones for expired entries. Default off; the
     /// `spill-fingerprint-default` test feature turns it on. The layout is
-    /// fixed for the life of a tier, and a tier with it on always opens cold.
+    /// fixed for the life of a tier. A warm reopen replays only a snapshot
+    /// written in the same layout: a setting changed between the close and
+    /// the open opens cold.
     #[cfg_attr(
         not(test),
         expect(

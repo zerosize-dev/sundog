@@ -3,26 +3,39 @@
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use bytes::Bytes;
 use parking_lot::Mutex;
 use tokio::sync::Semaphore;
 
 use crate::hlc::Hlc;
+use crate::store::engine::{ColdHit, hash_key_bytes};
+use crate::store::{PartId, entry_fingerprint};
 
 use super::config::validate_cache_name;
 use super::record::{
     decode_record_with_key, pread_exact, region_file_name, remove_stale_region_files,
 };
 use super::rules::admit_permits_for;
-#[cfg(doc)]
-use super::snapshot::SNAPSHOT_FORMAT_VERSION;
-use super::snapshot::{delete_snapshot, remove_stale_snapshot_files, snapshot_eligibility};
-use super::{
-    Inner, ReclaimRef, RegionState, SnapshotEntry, SpillConfig, SpillLoc, SpillSink, SpillTier,
+use super::snapshot::{
+    SNAPSHOT_FORMAT_KEYLESS, SNAPSHOT_FORMAT_VERSION, SnapshotEntries, delete_snapshot,
+    remove_stale_snapshot_files, snapshot_eligibility,
 };
+use super::{
+    Inner, ReclaimRef, RegionState, SnapshotEntry, SpillConfig, SpillLoc, SpillReadKeyed,
+    SpillSink, SpillTier, SpilledBytes,
+};
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: how many record reads fail in the next warm reopen on this
+    /// thread once every entry has been validated, so the pass that installs
+    /// the entries of a keyless snapshot meets them.
+    pub(crate) static REOPEN_FAIL_READS: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
 
 impl SpillTier {
     /// Opens, or reopens, the tier at `cfg.dir.join(cache_name)`.
@@ -121,20 +134,40 @@ impl SpillTier {
             });
         }
 
+        Ok(Self::from_regions(
+            cfg,
+            cache_name,
+            dir,
+            regions,
+            region_bytes_u32,
+            0,
+        ))
+    }
+
+    /// A tier over `regions`, the opened region files of `dir`, holding
+    /// `bytes_used` live bytes, with no flusher.
+    fn from_regions(
+        cfg: &SpillConfig,
+        cache_name: &str,
+        dir: PathBuf,
+        regions: Vec<RegionState>,
+        region_bytes: u32,
+        bytes_used: u64,
+    ) -> Self {
         let flush_queue_bytes = cfg.flush_queue_bytes_value();
         // Clamped to tokio's permit limit, so `Semaphore::new` cannot panic
         // on an unvalidated config.
         let admit_permits = admit_permits_for(flush_queue_bytes);
         let inner = Arc::new(Inner {
             regions: regions.into_boxed_slice(),
-            region_bytes: region_bytes_u32,
+            region_bytes,
             active: AtomicU32::new(0),
-            bytes_used: AtomicU64::new(0),
+            bytes_used: AtomicU64::new(bytes_used),
             bytes_gauge: OnceLock::new(),
             closed: AtomicBool::new(false),
             cache_name: cache_name.to_string(),
             dir,
-            warm_reopen: cfg.warm_reopen_value() && !cfg.fingerprint_index_value(),
+            warm_reopen: cfg.warm_reopen_value(),
             fingerprint_index: cfg.fingerprint_index_value(),
             flush_queue_bytes,
             spill_wait_timeout: cfg.spill_wait_timeout_value(),
@@ -157,11 +190,11 @@ impl SpillTier {
             flusher_jobs_abandoned: AtomicU64::new(0),
         });
 
-        Ok(Self {
+        Self {
             inner,
             sender: Mutex::new(None),
             flusher_handle: Mutex::new(None),
-        })
+        }
     }
 
     /// Opens the tier at `cfg.dir.join(cache_name)`, preferring to replay a
@@ -172,13 +205,14 @@ impl SpillTier {
     /// would hit. [`ReopenOutcome::reason`] names whichever eligibility
     /// check first rules out a warm reopen:
     ///
-    /// 1. `"disabled"`: [`SpillConfig::warm_reopen_value`] is `false`, or the
-    ///    fingerprint index is on, which no snapshot format covers.
+    /// 1. `"disabled"`: [`SpillConfig::warm_reopen_value`] is `false`.
     /// 2. `"mode"`: the cache's mode never replays a snapshot
     ///    ([`ReopenGate::mode_allows_warm`]).
     /// 3. `"no_snapshot"`: no trusted snapshot (missing, truncated, bad
     ///    checksum).
-    /// 4. `"stale_snapshot"`: an older [`SNAPSHOT_FORMAT_VERSION`].
+    /// 4. `"stale_snapshot"`: a format version other than the one the
+    ///    config's layout writes, [`SNAPSHOT_FORMAT_VERSION`] or, with the
+    ///    fingerprint index, [`SNAPSHOT_FORMAT_KEYLESS`].
     /// 5. `"config_mismatch"`: `region_bytes`/`region_count` don't match
     ///    `cfg`, meaning the tier was resized.
     /// 6. `"downtime_exceeded"`: closed longer ago than
@@ -195,6 +229,14 @@ impl SpillTier {
     /// a second open with no intervening clean close is cold.
     /// [`ReopenOutcome::max_ver`] reports the greatest version the snapshot
     /// recorded, which the caller folds into its clock.
+    ///
+    /// A keyless snapshot names no key or version, so its replay reads every
+    /// record twice: once to validate them all, and once, one record at a
+    /// time, to install each under the key it names. An entry the second
+    /// read cannot serve is skipped, and its part is left out of
+    /// [`ReopenOutcome::warm_parts`], so the node pulls it. The part's other
+    /// entries stay installed, and [`ReopenOutcome::replayed_parts`] names
+    /// it, so a caller trusts none of them before that pull.
     ///
     /// # Errors
     ///
@@ -216,7 +258,7 @@ impl SpillTier {
             .and_then(|()| validate_cache_name(cache_name))
             .map_err(|reason| io::Error::new(io::ErrorKind::InvalidInput, reason))?;
 
-        if !cfg.warm_reopen_value() || cfg.fingerprint_index_value() {
+        if !cfg.warm_reopen_value() {
             return Self::reopen_cold_fallback(cfg, cache_name, "disabled", 0, 0);
         }
         if !gate.mode_allows_warm {
@@ -236,6 +278,11 @@ impl SpillTier {
             now_ms,
             gate.tombstone_ttl_ms,
             gate.clock_slack_ms,
+            if cfg.fingerprint_index_value() {
+                SNAPSHOT_FORMAT_KEYLESS
+            } else {
+                SNAPSHOT_FORMAT_VERSION
+            },
         ) {
             Ok(snapshot) => snapshot,
             Err(reason) => return Self::reopen_cold_fallback(cfg, cache_name, reason, 0, 0),
@@ -260,13 +307,19 @@ impl SpillTier {
             }
         };
 
-        let (region_states, dropped_bad) = validate_snapshot_entries(
-            &region_files,
-            region_bytes_u32,
-            region_count,
-            &snapshot_entries,
-        );
-        let Some(region_states) = region_states else {
+        let Validated {
+            states,
+            dropped_bad,
+            max_ver,
+        } = match &snapshot_entries {
+            SnapshotEntries::Keyed(entries) => {
+                validate_snapshot_entries(&region_files, region_bytes_u32, region_count, entries)
+            }
+            SnapshotEntries::Keyless(hits) => {
+                validate_keyless_entries(&region_files, region_bytes_u32, region_count, hits)
+            }
+        };
+        let Some(region_states) = states else {
             tracing::info!(
                 cache = %cache_name,
                 dropped_bad,
@@ -281,17 +334,46 @@ impl SpillTier {
             );
         };
 
-        let max_ver = max_snapshot_version(&snapshot_entries);
+        let regions: Vec<RegionState> = region_files
+            .into_iter()
+            .zip(region_states)
+            .map(|(file, state)| RegionState {
+                file,
+                write_cursor: AtomicU32::new(state.write_cursor),
+                generation: AtomicU32::new(state.generation),
+                used_bytes: AtomicU64::new(0),
+                reverse_index: Mutex::new(Vec::new()),
+            })
+            .collect();
+        let tier = Self::from_regions(cfg, cache_name, dir.clone(), regions, region_bytes_u32, 0);
+        #[cfg(test)]
+        tier.fail_next_reads(REOPEN_FAIL_READS.take());
         let InstalledRecords {
             reverse_index_by_region,
             used_bytes_by_region,
             records_installed,
             parts_installed,
+            unread_parts,
             dropped_unowned,
             dropped_expired,
             refused_present,
             dropped_key_mismatch,
-        } = install_snapshot_entries(snapshot_entries, region_count, sink, now_ms, owned);
+            dropped_unread,
+        } = match snapshot_entries {
+            SnapshotEntries::Keyed(entries) => {
+                install_snapshot_entries(entries, region_count, sink, now_ms, owned)
+            }
+            SnapshotEntries::Keyless(hits) => {
+                tier.install_keyless_entries(hits, sink, now_ms, owned)
+            }
+        };
+        if dropped_unread > 0 {
+            tracing::warn!(
+                cache = %cache_name,
+                dropped = dropped_unread,
+                "sundog spill: reopen could not read every entry again; their parts open cold",
+            );
+        }
         tracing::info!(
             cache = %cache_name,
             dropped_unowned,
@@ -302,81 +384,101 @@ impl SpillTier {
             "sundog spill: reopen installed snapshot entries",
         );
 
-        let mut bytes_used_total = 0u64;
-        let mut regions = Vec::with_capacity(region_count as usize);
-        for (((file, state), used), reverse_index) in region_files
-            .into_iter()
-            .zip(region_states)
+        for ((region, used), reverse_index) in tier
+            .inner
+            .regions
+            .iter()
             .zip(used_bytes_by_region)
             .zip(reverse_index_by_region)
         {
-            bytes_used_total += used;
-            regions.push(RegionState {
-                file,
-                write_cursor: AtomicU32::new(state.write_cursor),
-                generation: AtomicU32::new(state.generation),
-                used_bytes: AtomicU64::new(used),
-                reverse_index: Mutex::new(reverse_index),
-            });
+            region.used_bytes.store(used, Ordering::Release);
+            tier.inner.bytes_used.fetch_add(used, Ordering::AcqRel);
+            *region.reverse_index.lock() = reverse_index;
         }
-
-        let flush_queue_bytes = cfg.flush_queue_bytes_value();
-        let admit_permits = admit_permits_for(flush_queue_bytes);
-
-        let inner = Arc::new(Inner {
-            regions: regions.into_boxed_slice(),
-            region_bytes: region_bytes_u32,
-            active: AtomicU32::new(0),
-            bytes_used: AtomicU64::new(bytes_used_total),
-            bytes_gauge: OnceLock::new(),
-            closed: AtomicBool::new(false),
-            cache_name: cache_name.to_string(),
-            dir: dir.clone(),
-            warm_reopen: cfg.warm_reopen_value(),
-            fingerprint_index: cfg.fingerprint_index_value(),
-            flush_queue_bytes,
-            spill_wait_timeout: cfg.spill_wait_timeout_value(),
-            admit: Semaphore::new(admit_permits),
-            keep_resident_when_refused: AtomicBool::new(false),
-            unreadable_warned: AtomicBool::new(false),
-            #[cfg(test)]
-            flusher_paused: AtomicBool::new(false),
-            #[cfg(test)]
-            checkpoint_flushes: AtomicU64::new(0),
-            #[cfg(test)]
-            read_calls: AtomicU64::new(0),
-            #[cfg(test)]
-            fail_reads: AtomicBool::new(false),
-            #[cfg(test)]
-            rotate_reads: AtomicBool::new(false),
-            #[cfg(test)]
-            fail_next_reads: std::sync::atomic::AtomicI64::new(0),
-            flusher_jobs_drained: AtomicU64::new(0),
-            flusher_jobs_abandoned: AtomicU64::new(0),
-        });
 
         // Only safe to remove now that every entry is installed; a crash
         // before this line leaves it for the next attempt to replay.
         delete_snapshot(&dir);
 
         Ok(ReopenOutcome {
-            tier: Self {
-                inner,
-                sender: Mutex::new(None),
-                flusher_handle: Mutex::new(None),
-            },
+            tier,
             warm: true,
             reason: None,
             records_installed,
-            warm_parts: parts_installed,
+            warm_parts: parts_installed.difference(&unread_parts).copied().collect(),
+            replayed_parts: parts_installed,
             entries_read,
             dropped_unowned,
             dropped_expired,
-            dropped_bad,
+            dropped_bad: dropped_unread,
             refused_present,
             dropped_key_mismatch,
             max_ver,
         })
+    }
+
+    /// The second pass of a keyless snapshot's replay. Drops an entry that
+    /// is expired at `now_ms` or whose part `owned` disallows from the entry
+    /// alone, then reads each remaining record, one at a time, for the key
+    /// and version to install it under. A read that fails, or a record that
+    /// does not verify against its entry, skips the entry and records its
+    /// part as unread.
+    fn install_keyless_entries(
+        &self,
+        hits: Vec<ColdHit>,
+        sink: &dyn SpillSink,
+        now_ms: u64,
+        owned: impl Fn(PartId) -> bool,
+    ) -> InstalledRecords {
+        let mut installed = InstalledRecords::new(self.inner.regions.len());
+        for hit in hits {
+            if hit
+                .expires_at_ms
+                .is_some_and(|expires_at_ms| expires_at_ms <= now_ms)
+            {
+                installed.dropped_expired += 1;
+                continue;
+            }
+            let part = PartId::from_hash(hit.hash);
+            if !owned(part) {
+                installed.dropped_unowned += 1;
+                continue;
+            }
+            let record = match self.read_record_with_key(hit.loc) {
+                Ok(SpillReadKeyed::Found(key, record))
+                    if entry_fingerprint(&key, record.ver) == hit.fingerprint =>
+                {
+                    Some((key, record.ver))
+                }
+                _ => None,
+            };
+            let Some((key, ver)) = record else {
+                installed.dropped_unread += 1;
+                installed.unread_parts.insert(part);
+                continue;
+            };
+            if !sink.key_round_trips(&key) {
+                installed.dropped_key_mismatch += 1;
+                continue;
+            }
+            let stripe_idx = usize::from(part.bucket());
+            if sink.install_new(
+                stripe_idx,
+                &key,
+                hit.hash,
+                ver,
+                hit.expires_at_ms,
+                hit.loc,
+                0,
+                now_ms,
+            ) {
+                let keyed = sink.holds_key(stripe_idx, hit.hash, hit.loc);
+                installed.count(part, stripe_idx, hit.hash, hit.loc, keyed);
+            } else {
+                installed.refused_present += 1;
+            }
+        }
+        installed
     }
 
     /// [`SpillTier::reopen`]'s fallback: [`SpillTier::open_impl`] wrapped
@@ -397,6 +499,7 @@ impl SpillTier {
             reason: Some(reason),
             records_installed: 0,
             warm_parts: HashSet::new(),
+            replayed_parts: HashSet::new(),
             entries_read,
             dropped_unowned: 0,
             dropped_expired: 0,
@@ -442,7 +545,7 @@ impl ReopenGate {
 /// [`SpillTier::reopen`]'s outcome: the tier itself, ready to use like
 /// [`SpillTier::open`]'s, alongside whether the warm path was taken and,
 /// when not, [`ReopenOutcome::reason`] naming why. Every count below is
-/// `0` (and `warm_parts` empty) for a cold fallback.
+/// `0` (and both part sets empty) for a cold fallback.
 pub(crate) struct ReopenOutcome {
     pub(crate) tier: SpillTier,
     /// `true` once every eligibility check passed and every snapshot
@@ -453,10 +556,13 @@ pub(crate) struct ReopenOutcome {
     pub(crate) reason: Option<&'static str>,
     /// Records [`SpillSink::install_new`] accepted during a warm replay.
     pub(crate) records_installed: u64,
-    /// Distinct parts `records_installed` came from, so the caller can
-    /// narrow eager reconciliation to these parts instead of every owned
-    /// part.
+    /// The parts of [`ReopenOutcome::replayed_parts`] whose every entry was
+    /// read, so the caller can narrow eager reconciliation to these parts
+    /// instead of every owned part.
     pub(crate) warm_parts: HashSet<crate::store::PartId>,
+    /// Distinct parts `records_installed` came from: the ones holding
+    /// entries no peer has vouched for.
+    pub(crate) replayed_parts: HashSet<crate::store::PartId>,
     /// Total entries the snapshot named, before any filter ran.
     pub(crate) entries_read: u64,
     /// Entries dropped because `owned` no longer allows their part.
@@ -464,8 +570,10 @@ pub(crate) struct ReopenOutcome {
     /// Entries dropped because their `expires_at_ms` was already past
     /// `now_ms`.
     pub(crate) dropped_expired: u64,
-    /// Entries [`validate_snapshot_entries`] rejected; nonzero here is why
-    /// this reopen fell back cold under `reason = "bad_region"`.
+    /// Entries rejected as bad. On a cold fallback, the ones the validation
+    /// refused, which is why the reopen fell back under
+    /// `reason = "bad_region"`. On a warm reopen, the entries of a keyless
+    /// snapshot that could not be read a second time.
     pub(crate) dropped_bad: u64,
     /// Entries [`SpillSink::install_new`] refused because the key was
     /// already present, live or tombstoned.
@@ -474,8 +582,9 @@ pub(crate) struct ReopenOutcome {
     /// type and re-encode to the same bytes: the tier was written under
     /// another key type or encoding.
     pub(crate) dropped_key_mismatch: u64,
-    /// The greatest version the snapshot recorded across every validated
-    /// entry, including ones the replay then dropped as expired or unowned:
+    /// The greatest version across every validated entry, as a keyed
+    /// snapshot names it or a keyless snapshot's record carries it,
+    /// including ones the replay then dropped as expired or unowned:
     /// those stamps are this node's own history. `None` for a cold
     /// fallback or an empty snapshot. The caller folds it into its clock so
     /// a later local stamp exceeds every replayed version.
@@ -542,42 +651,107 @@ pub(super) fn snapshot_loc_end(loc: SpillLoc, region_bytes: u32, region_count: u
         .filter(|&end| end <= region_bytes)
 }
 
+/// What a snapshot's validation found.
+struct Validated {
+    /// Every region's replayed cursor and generation, `None` once an entry is
+    /// bad.
+    states: Option<Vec<RegionReplayState>>,
+    /// How many entries are bad.
+    dropped_bad: u64,
+    /// The greatest version among the entries.
+    max_ver: Option<Hlc>,
+}
+
 /// Validates each `entries` item: `region` must be real, `offset + len`
 /// must fit `region_bytes`, [`decode_record_with_key`] at that offset must
 /// match the entry's key/version, and every entry naming a region must
 /// agree on its generation. Scans all of them so the returned count is
-/// exact for `sundog_spill_reopen_entries_total{stage="dropped_bad"}`; the
-/// first element is `None` once that count is nonzero (one bad entry
-/// falls the whole tier back cold), `Some` otherwise, naming every
-/// region's replayed cursor and generation.
+/// exact for `sundog_spill_reopen_entries_total{stage="dropped_bad"}`; one
+/// bad entry falls the whole tier back cold.
 fn validate_snapshot_entries(
     region_files: &[File],
     region_bytes: u32,
     region_count: u32,
     entries: &[SnapshotEntry],
+) -> Validated {
+    let (states, dropped_bad) = validate_locations(
+        region_files,
+        region_bytes,
+        region_count,
+        entries,
+        |entry| entry.loc,
+        |entry, key, record| key == entry.key && record.ver == entry.ver,
+    );
+    Validated {
+        states,
+        dropped_bad,
+        max_ver: max_snapshot_version(entries),
+    }
+}
+
+/// [`validate_snapshot_entries`] for a keyless snapshot: each record must
+/// verify against its entry's fingerprint, which covers its key and version.
+/// The versions come from the records, one read at a time, so no key stays in
+/// RAM.
+fn validate_keyless_entries(
+    region_files: &[File],
+    region_bytes: u32,
+    region_count: u32,
+    hits: &[ColdHit],
+) -> Validated {
+    let mut max_ver = None;
+    let (states, dropped_bad) = validate_locations(
+        region_files,
+        region_bytes,
+        region_count,
+        hits,
+        |hit| hit.loc,
+        |hit, key, record| {
+            max_ver = max_ver.max(Some(record.ver));
+            entry_fingerprint(&key, record.ver) == hit.fingerprint
+        },
+    );
+    Validated {
+        states,
+        dropped_bad,
+        max_ver,
+    }
+}
+
+/// Reads the record of every one of `entries` at the place `loc_of` names,
+/// asks `matches` whether it is the entry's, and derives each region's
+/// cursor and generation. Returns them, or `None` once any entry is bad, with
+/// how many are.
+fn validate_locations<E>(
+    region_files: &[File],
+    region_bytes: u32,
+    region_count: u32,
+    entries: &[E],
+    loc_of: impl Fn(&E) -> SpillLoc,
+    mut matches: impl FnMut(&E, Bytes, &SpilledBytes) -> bool,
 ) -> (Option<Vec<RegionReplayState>>, u64) {
     let mut states: Vec<Option<RegionReplayState>> = vec![None; region_count as usize];
     let mut bad = 0u64;
     for entry in entries {
         let valid = (|| -> Option<()> {
-            let region_idx = entry.loc.region;
-            let end = snapshot_loc_end(entry.loc, region_bytes, region_count)?;
-            let file = region_files.get(region_idx as usize)?;
-            let mut buf = vec![0u8; entry.loc.len as usize];
-            pread_exact(file, &mut buf, u64::from(entry.loc.offset)).ok()?;
-            let (decoded_key, decoded) = decode_record_with_key(&buf)?;
-            if decoded_key != entry.key || decoded.ver != entry.ver {
+            let loc = loc_of(entry);
+            let end = snapshot_loc_end(loc, region_bytes, region_count)?;
+            let file = region_files.get(loc.region as usize)?;
+            let mut buf = vec![0u8; loc.len as usize];
+            pread_exact(file, &mut buf, u64::from(loc.offset)).ok()?;
+            let (key, record) = decode_record_with_key(&buf)?;
+            if !matches(entry, key, &record) {
                 return None;
             }
-            let slot = &mut states[region_idx as usize];
+            let slot = &mut states[loc.region as usize];
             match slot {
-                Some(existing) if existing.generation == entry.loc.generation => {
+                Some(existing) if existing.generation == loc.generation => {
                     existing.write_cursor = existing.write_cursor.max(end);
                 }
                 Some(_) => return None,
                 None => {
                     *slot = Some(RegionReplayState {
-                        generation: entry.loc.generation,
+                        generation: loc.generation,
                         write_cursor: end,
                     });
                 }
@@ -598,7 +772,8 @@ fn validate_snapshot_entries(
     }
 }
 
-/// [`install_snapshot_entries`]'s result: each region's reverse index and
+/// [`install_snapshot_entries`]'s and
+/// [`SpillTier::install_keyless_entries`]'s result: each region's reverse index and
 /// used-byte total, the overall accepted count and the distinct parts it
 /// came from, plus a per-reason breakdown of everything dropped instead.
 struct InstalledRecords {
@@ -606,6 +781,9 @@ struct InstalledRecords {
     used_bytes_by_region: Vec<u64>,
     records_installed: u64,
     parts_installed: HashSet<crate::store::PartId>,
+    /// Parts with a keyless entry whose record could not be read a second
+    /// time.
+    unread_parts: HashSet<crate::store::PartId>,
     /// Entries dropped because `owned` no longer allows their part.
     dropped_unowned: u64,
     /// Entries dropped because their `expires_at_ms` was already past
@@ -617,6 +795,39 @@ struct InstalledRecords {
     /// Entries dropped because [`SpillSink::key_round_trips`] refused their
     /// key.
     dropped_key_mismatch: u64,
+    /// Keyless entries whose records could not be read a second time.
+    dropped_unread: u64,
+}
+
+impl InstalledRecords {
+    /// Nothing installed, over `region_count` regions.
+    fn new(region_count: usize) -> Self {
+        Self {
+            reverse_index_by_region: (0..region_count).map(|_| Vec::new()).collect(),
+            used_bytes_by_region: vec![0u64; region_count],
+            records_installed: 0,
+            parts_installed: HashSet::new(),
+            unread_parts: HashSet::new(),
+            dropped_unowned: 0,
+            dropped_expired: 0,
+            refused_present: 0,
+            dropped_key_mismatch: 0,
+            dropped_unread: 0,
+        }
+    }
+
+    /// Counts one installed entry of `part` at `loc`, listing it in its
+    /// region's reverse index when its sink holds its key (`keyed`).
+    fn count(&mut self, part: PartId, stripe_idx: usize, hash: u64, loc: SpillLoc, keyed: bool) {
+        self.records_installed += 1;
+        self.parts_installed.insert(part);
+        let region = loc.region as usize;
+        self.used_bytes_by_region[region] += u64::from(loc.len);
+        if keyed {
+            self.reverse_index_by_region[region]
+                .push(ReclaimRef::new(stripe_idx, hash, loc.offset));
+        }
+    }
 }
 
 /// Installs every validated snapshot entry via [`SpillSink::install_new`],
@@ -629,34 +840,25 @@ fn install_snapshot_entries(
     region_count: u32,
     sink: &dyn SpillSink,
     now_ms: u64,
-    owned: impl Fn(crate::store::PartId) -> bool,
+    owned: impl Fn(PartId) -> bool,
 ) -> InstalledRecords {
-    let mut reverse_index_by_region: Vec<Vec<ReclaimRef>> =
-        (0..region_count).map(|_| Vec::new()).collect();
-    let mut used_bytes_by_region = vec![0u64; region_count as usize];
-    let mut records_installed = 0u64;
-    let mut parts_installed: HashSet<crate::store::PartId> = HashSet::new();
-    let mut dropped_unowned = 0u64;
-    let mut dropped_expired = 0u64;
-    let mut refused_present = 0u64;
-    let mut dropped_key_mismatch = 0u64;
-
+    let mut installed = InstalledRecords::new(region_count as usize);
     for entry in entries {
         if entry
             .expires_at_ms
             .is_some_and(|expires_at_ms| expires_at_ms <= now_ms)
         {
-            dropped_expired += 1;
+            installed.dropped_expired += 1;
             continue;
         }
         if !sink.key_round_trips(&entry.key) {
-            dropped_key_mismatch += 1;
+            installed.dropped_key_mismatch += 1;
             continue;
         }
-        let hash = crate::store::engine::hash_key_bytes(&entry.key);
-        let part = crate::store::PartId::from_hash(hash);
+        let hash = hash_key_bytes(&entry.key);
+        let part = PartId::from_hash(hash);
         if !owned(part) {
-            dropped_unowned += 1;
+            installed.dropped_unowned += 1;
             continue;
         }
         let stripe_idx = usize::from(part.bucket());
@@ -670,28 +872,10 @@ fn install_snapshot_entries(
             0,
             now_ms,
         ) {
-            records_installed += 1;
-            parts_installed.insert(part);
-            let region_idx = entry.loc.region as usize;
-            used_bytes_by_region[region_idx] += u64::from(entry.loc.len);
-            reverse_index_by_region[region_idx].push(ReclaimRef::new(
-                stripe_idx,
-                hash,
-                entry.loc.offset,
-            ));
+            installed.count(part, stripe_idx, hash, entry.loc, true);
         } else {
-            refused_present += 1;
+            installed.refused_present += 1;
         }
     }
-
-    InstalledRecords {
-        reverse_index_by_region,
-        used_bytes_by_region,
-        records_installed,
-        parts_installed,
-        dropped_unowned,
-        dropped_expired,
-        refused_present,
-        dropped_key_mismatch,
-    }
+    installed
 }

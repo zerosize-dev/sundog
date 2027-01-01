@@ -144,31 +144,10 @@ jobs:
       - name: cargo test (spill,prometheus features)
         run: cargo test --package sundog --features spill,prometheus
       # The spill suites with every tier keeping a fingerprint for a spilled
-      # entry. Each skipped test checkpoints a tier or reopens one warm, which
-      # that layout does not do.
+      # entry.
       - name: cargo test (spill-fingerprint-default feature)
         run: >-
-          cargo test --package sundog --features spill,prometheus,spill-fingerprint-default --lib -- store::tests store::engine::tests::spill_payload store::engine::tests::expiry_tombstone
-          --skip store::tests::spill_lifecycle::a_checkpointed_close_dropped_at_its_first_wait_is_waited_for_by_the_next_call
-          --skip store::tests::spill_lifecycle::a_checkpointed_close_dropped_in_a_blocking_stage_is_not_run_twice
-          --skip store::tests::spill_lifecycle::a_checkpointed_close_replays_every_live_entry_and_never_a_tombstoned_key
-          --skip store::tests::spill_lifecycle::a_checkpointed_close_whose_task_panics_is_run_by_the_next_call
-          --skip store::tests::spill_lifecycle::a_local_insert_after_a_warm_reopen_stamps_past_the_replayed_version
-          --skip store::tests::spill_lifecycle::a_local_remove_after_a_warm_reopen_outvotes_the_replayed_version
-          --skip store::tests::spill_lifecycle::a_merge_after_a_warm_reopen_stamps_past_the_replayed_version
-          --skip store::tests::spill_lifecycle::a_second_checkpointed_close_does_not_checkpoint_again
-          --skip store::tests::spill_lifecycle::a_warm_reopen_seeds_the_clock_so_every_later_stamp_exceeds_the_replayed_one
-          --skip store::tests::spill_lifecycle::attach_spill_records_a_stale_snapshot_cold_fallback_under_its_metric
-          --skip store::tests::spill_lifecycle::attach_spill_twice_with_no_close_between_falls_back_cold_with_reason_no_snapshot
-          --skip store::tests::spill_lifecycle::attach_spill_via_a_warm_reopen_leaves_the_reloaded_buckets_cold_until_reconciliation
-          --skip store::tests::spill_lifecycle::close_spill_checkpoint_counts_a_surviving_resident_entry_toward_the_spill_entries_metric
-          --skip store::tests::spill_lifecycle::invalidation_mode_opens_cold_and_local_mode_opens_warm
-          --skip store::tests::spill_lifecycle::overlapping_checkpointed_closes_checkpoint_once
-          --skip store::tests::spill_lifecycle::spill_gauges_count_the_entries_a_warm_reopen_replays
-          --skip store::tests::spill_reads::unreadable::a_batch_read_after_a_warm_reopen_across_a_value_type_change_drops_the_entry
-          --skip store::tests::spill_reads::unreadable::a_get_after_a_warm_reopen_across_a_value_type_change_drops_the_entry
-          --skip store::tests::spill_reads::unreadable::a_peer_write_below_a_spilled_record_of_another_value_type_drops_it_and_lands
-          --skip store::tests::spill_reads::unreadable::the_first_unreadable_drop_in_a_cache_warns_and_later_ones_log_at_debug
+          cargo test --package sundog --features spill,prometheus,spill-fingerprint-default --lib -- store::tests store::engine::tests::spill_payload store::engine::tests::expiry_tombstone store::spill
 
   # Container-backed multi-node suite, exclusively through the `rightsize`
   # crate — no docker CLI, no bollard. Separate job because it needs the

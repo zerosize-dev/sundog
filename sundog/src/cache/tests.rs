@@ -47,6 +47,8 @@ mod startup;
 mod transfer_unreadable;
 mod tti_clock;
 mod warm_reconcile;
+#[cfg(all(feature = "spill", not(feature = "sim")))]
+mod warm_unread;
 mod writes;
 
 use std::collections::HashSet;

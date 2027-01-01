@@ -323,6 +323,7 @@ pub(super) async fn distributed_warm_and_rebalance(
         residency,
         owners,
         warm_reloaded_parts,
+        replayed_parts,
     } = distributed;
 
     let budget = cluster.config().state_transfer_budget;
@@ -380,7 +381,7 @@ pub(super) async fn distributed_warm_and_rebalance(
         .into_iter()
         .filter(|part| !reconciled.contains(part))
         .collect();
-    let trust_sole_owner = trust_sole_owner_at_open(membership_settled, warm_reloaded_parts.len());
+    let trust_sole_owner = trust_sole_owner_at_open(membership_settled, replayed_parts);
     let outcome = crate::cluster::rebalance::PullRequest {
         cluster,
         shard: &shard_ops,

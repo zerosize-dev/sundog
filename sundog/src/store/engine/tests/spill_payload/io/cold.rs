@@ -533,3 +533,92 @@ fn an_expired_spilled_entry_leaves_a_tombstone_though_its_record_is_unreadable()
     assert_eq!(tombstone_of(&rig, 1), tombstone);
     assert_eq!(rig.engine.digests(), rig.engine.recompute_digests_paired());
 }
+
+#[test]
+fn install_new_files_a_row_or_a_keyed_entry_and_refuses_what_is_already_there() {
+    let rig = Rig::new("cold-install-new", true);
+    let deadline = now_ms() + 3_600_000;
+    let at = |offset: u32| SpillLoc {
+        region: 0,
+        offset,
+        len: 64,
+        generation: 0,
+    };
+    let install = |key: u32, ver: Hlc, expires_at_ms: Option<u64>, offset: u32| {
+        let kb = key_bytes(key);
+        let hash = hash_key_bytes(kb.as_ref());
+        SpillSink::install_new(
+            &*rig.engine,
+            stripe_index_from_hash(hash),
+            &kb,
+            hash,
+            ver,
+            expires_at_ms,
+            at(offset),
+            0,
+            now_ms(),
+        )
+    };
+
+    assert!(install(1, hlc(2, 1), None, 0));
+    assert!(install(2, hlc(3, 1), Some(deadline), 64));
+    let (_, hit) = rig.row(1).expect("a row");
+    assert_eq!(hit.loc, at(0));
+    assert_eq!(
+        hit.fingerprint,
+        entry_fingerprint(key_bytes(1).as_ref(), hlc(2, 1))
+    );
+    assert!(rig.row(2).is_none(), "an expiring entry keeps its key");
+    assert!(is_spilled(&rig.engine, &key_bytes(2)));
+    assert!(SpillSink::holds_key(
+        &*rig.engine,
+        stripe_index_from_hash(hash_key_bytes(key_bytes(2).as_ref())),
+        hash_key_bytes(key_bytes(2).as_ref()),
+        at(64),
+    ));
+    rig.assert_counts(2);
+
+    assert!(!install(1, hlc(2, 1), None, 128), "a live row of the entry");
+    assert!(!install(2, hlc(9, 1), None, 128), "a key in the slab");
+    let bucket = stripe_index_from_hash(hash_key_bytes(key_bytes(3).as_ref()));
+    tombstone(&rig.engine, 3, key_bytes(3), hlc(5, 1), 0);
+    assert!(!install(3, hlc(4, 1), None, 128), "a tombstoned key");
+    assert!(
+        rig.engine
+            .stripe_lock(bucket)
+            .read()
+            .tombstones
+            .contains_key(key_bytes(3).as_ref())
+    );
+    assert!(rig.row(3).is_none());
+    rig.assert_counts(2);
+}
+
+#[test]
+fn snapshot_hits_lists_cold_rows_and_keyed_entries() {
+    let rig = Rig::new("cold-snapshot-hits", true);
+    let deadline = now_ms() + 3_600_000;
+    rig.spill(1, None);
+    rig.spill(2, Some(deadline));
+
+    let mut hits = rig.engine.snapshot_hits(now_ms());
+
+    hits.sort_unstable_by_key(|hit| (hit.loc.region, hit.loc.offset));
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0], rig.row(1).expect("a row").1);
+    assert_eq!(
+        hits[1].hash,
+        hash_key_bytes(key_bytes(2).as_ref()),
+        "the keyed entry"
+    );
+    assert_eq!(
+        hits[1].fingerprint,
+        entry_fingerprint(key_bytes(2).as_ref(), hlc(3, 1))
+    );
+    assert_eq!(hits[1].expires_at_ms, Some(deadline));
+    assert_eq!(
+        rig.engine.snapshot_hits(deadline + 1).len(),
+        1,
+        "an expired entry is left out"
+    );
+}

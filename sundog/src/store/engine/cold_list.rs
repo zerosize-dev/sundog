@@ -194,7 +194,7 @@ where
     V: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
 {
     /// The rows of `stripe` that are not lapsed at `now_ms`.
-    fn stripe_cold_hits(&self, stripe: &Stripe<K, V>, now_ms: u64) -> Vec<ColdHit> {
+    pub(super) fn stripe_cold_hits(&self, stripe: &Stripe<K, V>, now_ms: u64) -> Vec<ColdHit> {
         let (Some(cold), Some(index)) = (self.cold.get(), stripe.cold.as_ref()) else {
             return Vec::new();
         };

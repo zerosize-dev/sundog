@@ -9,6 +9,7 @@ use xxhash_rust::xxh3::Xxh3Default;
 
 use crate::hlc::Hlc;
 use crate::node::NodeId;
+use crate::store::engine::ColdHit;
 
 #[cfg(doc)]
 use super::open::ReopenOutcome;
@@ -20,10 +21,14 @@ use super::{SnapshotEntry, SnapshotHeader, SpillLoc};
 /// distinct from [`SPILL_MAGIC`] so a snapshot and a region file can't be
 /// confused even if misnamed.
 const SNAPSHOT_MAGIC: u32 = u32::from_le_bytes(*b"SPLS");
-/// Format version stamped into every snapshot, bumped when its binary
-/// layout changes. A mismatch is `"stale_snapshot"`, distinct from
+/// Format version of a snapshot whose entries name their keys and versions,
+/// the classic layout's, bumped when its binary layout changes. A version
+/// other than the tier's layout writes is `"stale_snapshot"`, distinct from
 /// `"no_snapshot"` (fails to parse at all).
 pub(super) const SNAPSHOT_FORMAT_VERSION: u32 = 1;
+/// Format version of a snapshot whose entries name no key and no version,
+/// the fingerprint layout's. Its header is [`SNAPSHOT_FORMAT_VERSION`]'s.
+pub(super) const SNAPSHOT_FORMAT_KEYLESS: u32 = 2;
 /// File name a tier's checkpoint snapshot is written under, inside
 /// `cfg.dir.join(cache_name)`.
 const SNAPSHOT_FILE_NAME: &str = "snapshot";
@@ -40,6 +45,44 @@ const SNAPSHOT_HEADER_LEN: usize = 44;
 /// `expires_at_ms`(8) + `region`(4) + `offset`(4) + `len`(4) +
 /// `generation`(4) + `key_len`(4).
 const SNAPSHOT_ENTRY_FIXED_LEN: usize = 48;
+/// Byte length of one keyless entry: `hash`(8) + `fingerprint`(8) +
+/// `expires_at_ms`(8) + `region`(4) + `offset`(4) + `len`(4) +
+/// `generation`(4).
+const SNAPSHOT_KEYLESS_ENTRY_LEN: usize = 40;
+
+/// The entries of a parsed snapshot, in the form its format version writes.
+#[derive(Debug)]
+pub(super) enum SnapshotEntries {
+    /// Each entry's key, version, expiry and location.
+    Keyed(Vec<SnapshotEntry>),
+    /// Each entry's key hash, fingerprint, expiry and location.
+    Keyless(Vec<ColdHit>),
+}
+
+impl SnapshotEntries {
+    /// How many entries the snapshot names.
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Keyed(entries) => entries.len(),
+            Self::Keyless(entries) => entries.len(),
+        }
+    }
+
+    /// Whether the snapshot names no entry.
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The entries that name their keys, `None` for a keyless snapshot.
+    #[cfg(test)]
+    pub(super) fn keyed(self) -> Option<Vec<SnapshotEntry>> {
+        match self {
+            Self::Keyed(entries) => Some(entries),
+            Self::Keyless(_) => None,
+        }
+    }
+}
 
 /// Removes a leftover checkpoint snapshot, temp name included, since a
 /// cold open recreates every region from scratch. A missing file is not
@@ -78,8 +121,7 @@ fn snapshot_checksum(buf: &[u8]) -> u64 {
 /// one snapshot buffer: a fixed [`SnapshotHeader`] naming
 /// `region_bytes`/`region_count`/`closed_at_ms`, followed by one
 /// variable-length record per entry. Manual serialization, not
-/// `zerocopy`, since keys vary in length. `checksum` is computed last and
-/// patched into the first eight bytes.
+/// `zerocopy`, since keys vary in length.
 pub(super) fn build_snapshot_bytes(
     entries: &[(Bytes, Hlc, Option<u64>, SpillLoc)],
     region_bytes: u64,
@@ -88,26 +130,83 @@ pub(super) fn build_snapshot_bytes(
 ) -> Vec<u8> {
     let mut buf =
         Vec::with_capacity(SNAPSHOT_HEADER_LEN + entries.len() * (SNAPSHOT_ENTRY_FIXED_LEN + 16));
-    buf.extend_from_slice(&0u64.to_le_bytes()); // checksum placeholder
-    buf.extend_from_slice(&SNAPSHOT_MAGIC.to_le_bytes());
-    buf.extend_from_slice(&SNAPSHOT_FORMAT_VERSION.to_le_bytes());
-    buf.extend_from_slice(&region_bytes.to_le_bytes());
-    buf.extend_from_slice(&region_count.to_le_bytes());
-    buf.extend_from_slice(&closed_at_ms.to_le_bytes());
-    buf.extend_from_slice(&(entries.len() as u64).to_le_bytes());
-    debug_assert_eq!(buf.len(), SNAPSHOT_HEADER_LEN);
+    push_header(
+        &mut buf,
+        SNAPSHOT_FORMAT_VERSION,
+        region_bytes,
+        region_count,
+        closed_at_ms,
+        entries.len(),
+    );
     for (key, ver, expires_at_ms, loc) in entries {
         buf.extend_from_slice(&ver.wall_ms.to_le_bytes());
         buf.extend_from_slice(&ver.logical.to_le_bytes());
         buf.extend_from_slice(&ver.node.as_u64().to_le_bytes());
         buf.extend_from_slice(&expires_at_ms.unwrap_or(u64::MAX).to_le_bytes());
-        buf.extend_from_slice(&loc.region.to_le_bytes());
-        buf.extend_from_slice(&loc.offset.to_le_bytes());
-        buf.extend_from_slice(&loc.len.to_le_bytes());
-        buf.extend_from_slice(&loc.generation.to_le_bytes());
+        push_loc(&mut buf, *loc);
         buf.extend_from_slice(&(u32::try_from(key.len()).unwrap_or(u32::MAX)).to_le_bytes());
         buf.extend_from_slice(key);
     }
+    seal(buf)
+}
+
+/// [`build_snapshot_bytes`] for the fingerprint layout: the same header under
+/// [`SNAPSHOT_FORMAT_KEYLESS`], followed by one fixed-size record per entry
+/// of `hits`, which names no key and no version.
+pub(super) fn build_keyless_snapshot_bytes(
+    hits: &[ColdHit],
+    region_bytes: u64,
+    region_count: u32,
+    closed_at_ms: u64,
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(SNAPSHOT_HEADER_LEN + hits.len() * SNAPSHOT_KEYLESS_ENTRY_LEN);
+    push_header(
+        &mut buf,
+        SNAPSHOT_FORMAT_KEYLESS,
+        region_bytes,
+        region_count,
+        closed_at_ms,
+        hits.len(),
+    );
+    for hit in hits {
+        buf.extend_from_slice(&hit.hash.to_le_bytes());
+        buf.extend_from_slice(&hit.fingerprint.to_le_bytes());
+        buf.extend_from_slice(&hit.expires_at_ms.unwrap_or(u64::MAX).to_le_bytes());
+        push_loc(&mut buf, hit.loc);
+    }
+    seal(buf)
+}
+
+/// Appends a [`SnapshotHeader`] to `buf`, its checksum left for [`seal`].
+fn push_header(
+    buf: &mut Vec<u8>,
+    format_version: u32,
+    region_bytes: u64,
+    region_count: u32,
+    closed_at_ms: u64,
+    entry_count: usize,
+) {
+    buf.extend_from_slice(&0u64.to_le_bytes()); // checksum placeholder
+    buf.extend_from_slice(&SNAPSHOT_MAGIC.to_le_bytes());
+    buf.extend_from_slice(&format_version.to_le_bytes());
+    buf.extend_from_slice(&region_bytes.to_le_bytes());
+    buf.extend_from_slice(&region_count.to_le_bytes());
+    buf.extend_from_slice(&closed_at_ms.to_le_bytes());
+    buf.extend_from_slice(&(entry_count as u64).to_le_bytes());
+    debug_assert_eq!(buf.len(), SNAPSHOT_HEADER_LEN);
+}
+
+/// Appends an entry's location to `buf`.
+fn push_loc(buf: &mut Vec<u8>, loc: SpillLoc) {
+    buf.extend_from_slice(&loc.region.to_le_bytes());
+    buf.extend_from_slice(&loc.offset.to_le_bytes());
+    buf.extend_from_slice(&loc.len.to_le_bytes());
+    buf.extend_from_slice(&loc.generation.to_le_bytes());
+}
+
+/// Patches the checksum of `buf`, a whole snapshot, into its first eight
+/// bytes.
+fn seal(mut buf: Vec<u8>) -> Vec<u8> {
     let checksum = snapshot_checksum(&buf);
     buf[..size_of::<u64>()].copy_from_slice(&checksum.to_le_bytes());
     buf
@@ -154,11 +253,25 @@ pub(super) fn delete_snapshot(dir: &Path) {
 }
 
 /// Parses `buf`, a whole snapshot file's bytes, into a [`SnapshotHeader`]
-/// and its [`SnapshotEntry`] list, or `None` if it doesn't check out (too
-/// short, bad checksum/magic, truncated). `format_version` isn't checked
-/// here, since a future format may not even parse;
-/// [`snapshot_eligibility`] checks it after parsing succeeds.
-pub(super) fn parse_snapshot(buf: &[u8]) -> Option<(SnapshotHeader, Vec<SnapshotEntry>)> {
+/// and its entries, or `None` if it doesn't check out (too short, bad
+/// checksum/magic, truncated). The header's version picks the entry parser:
+/// [`SNAPSHOT_FORMAT_KEYLESS`]'s, and [`parse_keyed_entries`] for every
+/// other. Whether the version is the one wanted is
+/// [`snapshot_eligibility`]'s check, made after parsing succeeds.
+pub(super) fn parse_snapshot(buf: &[u8]) -> Option<(SnapshotHeader, SnapshotEntries)> {
+    let (header, entry_count) = parse_header(buf)?;
+    let body = &buf[SNAPSHOT_HEADER_LEN..];
+    let entries = if header.format_version == SNAPSHOT_FORMAT_KEYLESS {
+        SnapshotEntries::Keyless(parse_keyless_entries(body, entry_count)?)
+    } else {
+        SnapshotEntries::Keyed(parse_keyed_entries(body, entry_count)?)
+    };
+    Some((header, entries))
+}
+
+/// The header of `buf` and the entry count it names, or `None` for a buffer
+/// too short for one, or with a bad checksum or magic.
+pub(super) fn parse_header(buf: &[u8]) -> Option<(SnapshotHeader, u64)> {
     if buf.len() < SNAPSHOT_HEADER_LEN {
         return None;
     }
@@ -175,8 +288,21 @@ pub(super) fn parse_snapshot(buf: &[u8]) -> Option<(SnapshotHeader, Vec<Snapshot
     let region_count = u32::from_le_bytes(buf[24..28].try_into().ok()?);
     let closed_at_ms = u64::from_le_bytes(buf[28..36].try_into().ok()?);
     let entry_count = u64::from_le_bytes(buf[36..44].try_into().ok()?);
+    Some((
+        SnapshotHeader {
+            region_bytes,
+            closed_at_ms,
+            format_version,
+            region_count,
+        },
+        entry_count,
+    ))
+}
 
-    let mut pos = SNAPSHOT_HEADER_LEN;
+/// Parses `entry_count` [`SNAPSHOT_FORMAT_VERSION`] entries from `buf`, the
+/// bytes after the header, or `None` if they run past its end.
+pub(super) fn parse_keyed_entries(buf: &[u8], entry_count: u64) -> Option<Vec<SnapshotEntry>> {
+    let mut pos = 0;
     let mut entries = Vec::new();
     for _ in 0..entry_count {
         if buf.len() < pos + SNAPSHOT_ENTRY_FIXED_LEN {
@@ -190,14 +316,8 @@ pub(super) fn parse_snapshot(buf: &[u8]) -> Option<(SnapshotHeader, Vec<Snapshot
         pos += 8;
         let expires_raw = u64::from_le_bytes(buf[pos..pos + 8].try_into().ok()?);
         pos += 8;
-        let region = u32::from_le_bytes(buf[pos..pos + 4].try_into().ok()?);
-        pos += 4;
-        let offset = u32::from_le_bytes(buf[pos..pos + 4].try_into().ok()?);
-        pos += 4;
-        let len = u32::from_le_bytes(buf[pos..pos + 4].try_into().ok()?);
-        pos += 4;
-        let generation = u32::from_le_bytes(buf[pos..pos + 4].try_into().ok()?);
-        pos += 4;
+        let loc = parse_loc(&buf[pos..pos + 16])?;
+        pos += 16;
         let key_len = u32::from_le_bytes(buf[pos..pos + 4].try_into().ok()?) as usize;
         pos += 4;
         if buf.len() < pos + key_len {
@@ -213,27 +333,43 @@ pub(super) fn parse_snapshot(buf: &[u8]) -> Option<(SnapshotHeader, Vec<Snapshot
                 node: NodeId::from(node),
             },
             expires_at_ms: (expires_raw != u64::MAX).then_some(expires_raw),
-            loc: SpillLoc {
-                region,
-                offset,
-                len,
-                generation,
-            },
+            loc,
         });
     }
-
-    Some((
-        SnapshotHeader {
-            region_bytes,
-            closed_at_ms,
-            format_version,
-            region_count,
-        },
-        entries,
-    ))
+    Some(entries)
 }
 
-/// Test-only: writes `dir` a snapshot stale by one format version,
+/// Parses `entry_count` [`SNAPSHOT_FORMAT_KEYLESS`] entries from `buf`, the
+/// bytes after the header, or `None` if they run past its end.
+fn parse_keyless_entries(buf: &[u8], entry_count: u64) -> Option<Vec<ColdHit>> {
+    let mut records = buf.as_chunks::<SNAPSHOT_KEYLESS_ENTRY_LEN>().0.iter();
+    let mut entries = Vec::new();
+    for _ in 0..entry_count {
+        let record = records.next()?;
+        let hash = u64::from_le_bytes(record[0..8].try_into().ok()?);
+        let fingerprint = u64::from_le_bytes(record[8..16].try_into().ok()?);
+        let expires_raw = u64::from_le_bytes(record[16..24].try_into().ok()?);
+        entries.push(ColdHit {
+            hash,
+            fingerprint,
+            expires_at_ms: (expires_raw != u64::MAX).then_some(expires_raw),
+            loc: parse_loc(&record[24..40])?,
+        });
+    }
+    Some(entries)
+}
+
+/// The location in `buf`'s sixteen bytes, as [`push_loc`] writes it.
+fn parse_loc(buf: &[u8]) -> Option<SpillLoc> {
+    Some(SpillLoc {
+        region: u32::from_le_bytes(buf.get(0..4)?.try_into().ok()?),
+        offset: u32::from_le_bytes(buf.get(4..8)?.try_into().ok()?),
+        len: u32::from_le_bytes(buf.get(8..12)?.try_into().ok()?),
+        generation: u32::from_le_bytes(buf.get(12..16)?.try_into().ok()?),
+    })
+}
+
+/// Test-only: writes `dir` a snapshot of a format version no layout writes,
 /// everything else intact, so only [`snapshot_eligibility`]'s
 /// `"stale_snapshot"` check can fail against it. Used to prove
 /// `Shard::attach_spill`'s metric recording hits `reason="stale_snapshot"`
@@ -246,15 +382,15 @@ pub(crate) fn write_stale_snapshot_for_test(
     closed_at_ms: u64,
 ) {
     let mut bytes = build_snapshot_bytes(&[], region_bytes, region_count, closed_at_ms);
-    bytes[12..16].copy_from_slice(&SNAPSHOT_FORMAT_VERSION.wrapping_add(1).to_le_bytes());
+    bytes[12..16].copy_from_slice(&SNAPSHOT_FORMAT_KEYLESS.wrapping_add(1).to_le_bytes());
     let checksum = snapshot_checksum(&bytes);
     bytes[..8].copy_from_slice(&checksum.to_le_bytes());
     write_snapshot_atomic(dir, &bytes);
 }
 
 /// [`SpillTier::reopen`]'s eligibility check: a snapshot must be present
-/// and parse cleanly (`"no_snapshot"` otherwise), name the current
-/// [`SNAPSHOT_FORMAT_VERSION`] (`"stale_snapshot"`), match
+/// and parse cleanly (`"no_snapshot"` otherwise), name `expected_version`,
+/// the one the tier's layout writes (`"stale_snapshot"`), match
 /// `region_bytes`/`region_count` (`"config_mismatch"`), and have closed
 /// within `tombstone_ttl_ms` of `now_ms` (`"downtime_exceeded"`) and not
 /// stamped more than `clock_slack_ms` ahead of `now_ms`
@@ -268,10 +404,11 @@ pub(super) fn snapshot_eligibility(
     now_ms: u64,
     tombstone_ttl_ms: u64,
     clock_slack_ms: u64,
-) -> Result<(SnapshotHeader, Vec<SnapshotEntry>), &'static str> {
+    expected_version: u32,
+) -> Result<(SnapshotHeader, SnapshotEntries), &'static str> {
     let bytes = fs::read(snapshot_path(dir)).map_err(|_| "no_snapshot")?;
     let (header, entries) = parse_snapshot(&bytes).ok_or("no_snapshot")?;
-    if header.format_version != SNAPSHOT_FORMAT_VERSION {
+    if header.format_version != expected_version {
         return Err("stale_snapshot");
     }
     if header.region_bytes != region_bytes || header.region_count != region_count {

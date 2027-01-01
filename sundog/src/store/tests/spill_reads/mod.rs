@@ -9,6 +9,7 @@ mod get_many;
 mod mutations;
 mod pressure;
 mod unreadable;
+mod warm;
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicUsize;

@@ -16,7 +16,7 @@ use crate::store::spill::SpillTier;
 use crate::store::spill::{ReclaimRef, SpillLoc, SpillSink, Unreadable, spilled_is_current};
 
 use super::cold::freezes;
-use super::expiry::{decode_expiry, encode_expiry};
+use super::expiry::{decode_expiry, encode_expiry, touch_stamp};
 use super::keys::{digest_slot, hasher_for, part_index_from_hash, stripe_index_from_hash};
 use super::record::{build_key_only_record, record_key, set_record};
 use super::{Engine, EntryState, Live, SlabEntry, Stripe};
@@ -62,24 +62,7 @@ where
                         && live.weight == 0
                         && matches!(live.state, EntryState::Resident) =>
                 {
-                    let cold_row = self.cold.get().is_some_and(|cold| {
-                        let expires_at_ms = decode_expiry(
-                            live.wall_ms,
-                            live.expiry,
-                            key_bytes.as_ref(),
-                            &stripe.long_ttl,
-                        );
-                        freezes(expires_at_ms, cold.policy().keeps_ttl_keys)
-                    });
-                    if cold_row {
-                        self.freeze(stripe, hash, key_bytes, loc, crate::store::now_ms());
-                    } else {
-                        // A fresh copy of the key half, never a slice of the
-                        // record (which would keep its value bytes resident).
-                        let key_only = build_key_only_record(record_key(&live.record));
-                        set_record(live, key_only, self.resident_bytes.as_deref());
-                        live.state = EntryState::Spilled(loc);
-                    }
+                    self.flip_to_spilled(stripe, hash, key_bytes, loc, crate::store::now_ms());
                     true
                 }
                 _ => false,
@@ -91,6 +74,14 @@ where
             self.note_spill_arrival();
         }
         flipped
+    }
+
+    /// Whether `key_bytes` decode as `K` and re-encode to the same bytes.
+    fn key_round_trips(&self, key_bytes: &[u8]) -> bool {
+        postcard::from_bytes::<K>(key_bytes)
+            .ok()
+            .and_then(|key| postcard::to_allocvec(&key).ok())
+            .is_some_and(|encoded| encoded == key_bytes)
     }
 
     /// Originates a fresh entry straight from an on-disk [`SpillLoc`], with
@@ -110,14 +101,9 @@ where
     /// Never overwrites a key already present, live or tombstoned: `false`
     /// and a no-op either way, so this can never resurrect a deleted key or
     /// clobber a fresher write. Folds the fresh entry's fingerprint into
-    /// the bucket's digest like every other insert path.
-    fn key_round_trips(&self, key_bytes: &[u8]) -> bool {
-        postcard::from_bytes::<K>(key_bytes)
-            .ok()
-            .and_then(|key| postcard::to_allocvec(&key).ok())
-            .is_some_and(|encoded| encoded == key_bytes)
-    }
-
+    /// the bucket's digest like every other insert path. In the fingerprint
+    /// layout the entry is a cold row unless [`freezes`] keeps its key, and a
+    /// live row of the same hash and fingerprint refuses it too.
     #[allow(clippy::too_many_arguments)]
     fn install_new(
         &self,
@@ -134,6 +120,7 @@ where
             return false;
         }
         let part = part_index_from_hash(hash);
+        let fingerprint = entry_fingerprint(key_bytes.as_ref(), ver);
         let inserted = {
             let mut stripe = self.stripes[stripe_idx].write();
             if stripe.tombstones.contains_key(key_bytes.as_ref())
@@ -141,8 +128,30 @@ where
                     .live
                     .find(hash, |l| record_key(&l.record) == key_bytes.as_ref())
                     .is_some()
+                || self.cold.get().is_some_and(|cold| {
+                    self.cold_refs(&stripe, hash)
+                        .into_iter()
+                        .any(|r| cold.hit(r).fingerprint == fingerprint)
+                })
             {
                 false
+            } else if self
+                .cold
+                .get()
+                .is_some_and(|cold| freezes(expires_at_ms, cold.policy().keeps_ttl_keys))
+            {
+                self.file_row(
+                    &mut stripe,
+                    hash,
+                    fingerprint,
+                    loc,
+                    expires_at_ms,
+                    touch_stamp(now_ms),
+                    now_ms,
+                );
+                self.digest[digest_slot(stripe_idx, part)]
+                    .fetch_xor(fingerprint, Ordering::Relaxed);
+                true
             } else {
                 let (expiry, long_ttl_value) = encode_expiry(ver.wall_ms, expires_at_ms);
                 if let Some(deadline) = long_ttl_value {
@@ -165,10 +174,8 @@ where
                 }
                 // Under the guard, so a release of the part cannot zero the
                 // digest between the insert and this XOR.
-                self.digest[digest_slot(stripe_idx, part)].fetch_xor(
-                    entry_fingerprint(key_bytes.as_ref(), ver),
-                    Ordering::Relaxed,
-                );
+                self.digest[digest_slot(stripe_idx, part)]
+                    .fetch_xor(fingerprint, Ordering::Relaxed);
                 true
             }
         };
@@ -257,6 +264,40 @@ where
     K: Hash + Eq + Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
     V: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
 {
+    /// Turns the resident entry of `key_bytes`, hashed `hash`, whose value is
+    /// on disk at `loc`, into its spilled form in `stripe`: a cold row where
+    /// [`freezes`] gives up its key, the key-only slab entry otherwise.
+    /// Weights, counts, digests and the spill gauge are the caller's.
+    pub(super) fn flip_to_spilled(
+        &self,
+        stripe: &mut Stripe<K, V>,
+        hash: u64,
+        key_bytes: &[u8],
+        loc: SpillLoc,
+        now_ms: u64,
+    ) {
+        let Some(live) = stripe
+            .live
+            .find_mut(hash, |l| record_key(&l.record) == key_bytes)
+        else {
+            return;
+        };
+        let cold_row = self.cold.get().is_some_and(|cold| {
+            let expires_at_ms =
+                decode_expiry(live.wall_ms, live.expiry, key_bytes, &stripe.long_ttl);
+            freezes(expires_at_ms, cold.policy().keeps_ttl_keys)
+        });
+        if cold_row {
+            self.freeze(stripe, hash, key_bytes, loc, now_ms);
+        } else {
+            // A fresh copy of the key half, never a slice of the record
+            // (which would keep its value bytes resident).
+            let key_only = build_key_only_record(record_key(&live.record));
+            set_record(live, key_only, self.resident_bytes.as_deref());
+            live.state = EntryState::Spilled(loc);
+        }
+    }
+
     /// Drops `key_bytes`'s entry, found by `hash`, if it is still spilled at
     /// `loc`, the pointer a read found unreadable for the reason `why`. The
     /// entry leaves the digests, the live count and the spill gauge as a

@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 use super::flusher::{flush_batch, flusher_loop};
 use super::record::{pwrite_all, region_file_name};
 use super::snapshot::{
-    SNAPSHOT_FORMAT_VERSION, build_snapshot_bytes, parse_snapshot, snapshot_eligibility,
-    snapshot_path, snapshot_tmp_path, write_snapshot_atomic,
+    SNAPSHOT_FORMAT_KEYLESS, SNAPSHOT_FORMAT_VERSION, SnapshotEntries,
+    build_keyless_snapshot_bytes, build_snapshot_bytes, parse_header, parse_keyed_entries,
+    parse_snapshot, snapshot_eligibility, snapshot_path, snapshot_tmp_path, write_snapshot_atomic,
 };
 use super::*;
 
@@ -449,7 +450,8 @@ fn checkpoint_write_resident_drops_entries_its_own_wraparound_overwrites_and_reo
     let region_bytes = record_len;
     let cfg = SpillConfig::new(&dir, region_bytes * 2)
         .region_bytes(region_bytes)
-        .warm_reopen(true);
+        .warm_reopen(true)
+        .fingerprint_index(false);
     let tier = SpillTier::open(&cfg, "cache-a").unwrap();
     let sink = RecordingSink::default();
 
@@ -544,6 +546,73 @@ fn checkpoint_write_resident_drops_entries_its_own_wraparound_overwrites_and_reo
          mid-checkpoint)"
     );
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The fingerprint layout's checkpoint writes the same ring, and its keyless
+/// snapshot replays exactly the records that survive the wraparound.
+#[test]
+fn a_keyless_reopen_replays_the_survivors_of_a_checkpoint_wraparound() {
+    let dir = temp_dir("checkpoint-wraparound-keyless");
+    let region_bytes = HEADER_LEN as u64 + 5 + 4;
+    let cfg = SpillConfig::new(&dir, region_bytes * 2)
+        .region_bytes(region_bytes)
+        .warm_reopen(true)
+        .fingerprint_index(true);
+    let tier = SpillTier::open(&cfg, "cache-a").unwrap();
+    let sink = RecordingSink::default();
+    let entries: Vec<(Bytes, Hlc, Option<u64>, Bytes)> = ["res-0", "res-1", "res-2"]
+        .iter()
+        .zip(10u64..)
+        .map(|(key, wall_ms)| {
+            (
+                Bytes::from(key.as_bytes().to_vec()),
+                hlc(wall_ms, 0),
+                None,
+                Bytes::from_static(b"1234"),
+            )
+        })
+        .collect();
+    let written = tier.checkpoint_flush(&sink, entries).written;
+    let hits: Vec<crate::store::engine::ColdHit> = written
+        .iter()
+        .map(
+            |(key, ver, expires_at_ms, loc)| crate::store::engine::ColdHit {
+                hash: crate::store::engine::hash_key_bytes(key),
+                fingerprint: crate::store::entry_fingerprint(key, *ver),
+                expires_at_ms: *expires_at_ms,
+                loc: *loc,
+            },
+        )
+        .collect();
+    tier.write_cold_snapshot(&hits, 1_000);
+    tier.close();
+
+    let fresh_sink = RecordingSink::default();
+    let outcome = SpillTier::reopen(
+        &cfg,
+        "cache-a",
+        &fresh_sink,
+        1_500,
+        ReopenGate::new(600_000),
+        |_| true,
+    )
+    .expect("reopens");
+
+    assert!(outcome.warm, "{:?}", outcome.reason);
+    assert_eq!(outcome.records_installed, 2);
+    let mut installed: Vec<Bytes> = fresh_sink
+        .install_news
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, key, ..)| key.clone())
+        .collect();
+    installed.sort();
+    assert_eq!(
+        installed,
+        [Bytes::from_static(b"res-1"), Bytes::from_static(b"res-2")]
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 

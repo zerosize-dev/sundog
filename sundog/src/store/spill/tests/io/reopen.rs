@@ -1,6 +1,8 @@
 //! Tests for snapshot serialization, `install_new` and warm `reopen`.
 
 use super::*;
+use crate::store::engine::{ColdHit, hash_key_bytes};
+use crate::store::entry_fingerprint;
 use crate::store::spill::open::ReopenOutcome;
 use crate::store::spill::open::max_snapshot_version;
 
@@ -27,6 +29,7 @@ fn snapshot_bytes_round_trip_through_parse_snapshot() {
 
     let bytes = build_snapshot_bytes(&entries, 1 << 20, 7, 123_456);
     let (header, parsed) = parse_snapshot(&bytes).expect("a freshly built snapshot parses");
+    let parsed = parsed.keyed().expect("a version 1 snapshot names its keys");
 
     assert_eq!(header.region_bytes, 1 << 20);
     assert_eq!(header.region_count, 7);
@@ -55,8 +58,16 @@ fn write_snapshot_atomic_then_snapshot_eligibility_round_trips() {
         !snapshot_tmp_path(&dir).exists(),
         "the temporary file is renamed away, never left behind on success"
     );
-    let (header, entries) = snapshot_eligibility(&dir, 4096, 3, 1_500, 600_000, 60_000)
-        .expect("a freshly written snapshot within tombstone_ttl is eligible");
+    let (header, entries) = snapshot_eligibility(
+        &dir,
+        4096,
+        3,
+        1_500,
+        600_000,
+        60_000,
+        SNAPSHOT_FORMAT_VERSION,
+    )
+    .expect("a freshly written snapshot within tombstone_ttl is eligible");
     assert_eq!(header.closed_at_ms, 1_000);
     assert!(entries.is_empty(), "{entries:?}");
 
@@ -192,7 +203,8 @@ fn reopen_warm_reload_recovers_a_record_written_before_a_clean_close() {
     let dir = temp_dir("reopen-warm-basic");
     let cfg = SpillConfig::new(&dir, 1 << 20)
         .region_bytes(4096)
-        .warm_reopen(true);
+        .warm_reopen(true)
+        .fingerprint_index(false);
     let tier = SpillTier::open(&cfg, "cache-a").unwrap();
     let cache_dir = dir.join("cache-a");
     let sink = Arc::new(RecordingSink::default());
@@ -245,14 +257,14 @@ fn reopen_warm_reload_recovers_a_record_written_before_a_clean_close() {
 }
 
 #[test]
-fn a_fingerprint_tier_neither_checkpoints_nor_replays_a_snapshot() {
+fn a_fingerprint_tier_checkpoints_and_refuses_a_keyed_snapshot() {
     let dir = temp_dir("reopen-fingerprint");
     let cfg = SpillConfig::new(&dir, 1 << 20)
         .region_bytes(4096)
         .warm_reopen(true)
         .fingerprint_index(true);
     let tier = SpillTier::open(&cfg, "cache-a").unwrap();
-    assert!(!tier.warm_reopen_value(), "a close takes no checkpoint");
+    assert!(tier.warm_reopen_value(), "a close takes a checkpoint");
     let cache_dir = dir.join("cache-a");
     let sink = Arc::new(RecordingSink::default());
     flush_batch(&tier.inner, &*sink, vec![job("k", b"1", hlc(1, 0))]);
@@ -277,7 +289,7 @@ fn a_fingerprint_tier_neither_checkpoints_nor_replays_a_snapshot() {
     .expect("reopens cold");
 
     assert!(!outcome.warm);
-    assert_eq!(outcome.reason, Some("disabled"));
+    assert_eq!(outcome.reason, Some("stale_snapshot"));
     assert_eq!(fresh_sink.install_new_count(), 0);
     assert!(!snapshot_path(&cache_dir).exists());
     let _ = fs::remove_dir_all(&dir);
@@ -288,7 +300,8 @@ fn reopen_falls_back_cold_when_a_snapshot_entrys_record_fails_to_decode() {
     let dir = temp_dir("reopen-bad-record");
     let cfg = SpillConfig::new(&dir, 1 << 20)
         .region_bytes(4096)
-        .warm_reopen(true);
+        .warm_reopen(true)
+        .fingerprint_index(false);
     let tier = SpillTier::open(&cfg, "cache-a").unwrap();
     let cache_dir = dir.join("cache-a");
     let sink = Arc::new(RecordingSink::default());
@@ -331,7 +344,8 @@ fn reopen_falls_back_cold_when_a_snapshot_entry_points_past_its_region() {
     let dir = temp_dir("reopen-past-region");
     let cfg = SpillConfig::new(&dir, 1 << 20)
         .region_bytes(4096)
-        .warm_reopen(true);
+        .warm_reopen(true)
+        .fingerprint_index(false);
     let _tier = SpillTier::open(&cfg, "cache-a").unwrap();
     let cache_dir = dir.join("cache-a");
     let region_count = region_count_for(1 << 20, 4096);
@@ -439,7 +453,8 @@ fn reopen_refuses_past_tombstone_ttl_and_falls_back_to_open() {
     let dir = temp_dir("reopen-ttl-exceeded");
     let cfg = SpillConfig::new(&dir, 1 << 20)
         .region_bytes(4096)
-        .warm_reopen(true);
+        .warm_reopen(true)
+        .fingerprint_index(false);
     let tier = SpillTier::open(&cfg, "cache-a").unwrap();
     let cache_dir = dir.join("cache-a");
     let sink = Arc::new(RecordingSink::default());
@@ -509,7 +524,8 @@ fn reopen_refuses_on_a_region_bytes_or_region_count_mismatch_and_falls_back_to_o
     let region_len = HEADER_LEN as u64 + 1 + 1;
     let cfg = SpillConfig::new(&dir, 2 * region_len)
         .region_bytes(region_len)
-        .warm_reopen(true);
+        .warm_reopen(true)
+        .fingerprint_index(false);
     let tier = SpillTier::open(&cfg, "cache-a").unwrap();
     let cache_dir = dir.join("cache-a");
     let sink = Arc::new(RecordingSink::default());
@@ -528,7 +544,8 @@ fn reopen_refuses_on_a_region_bytes_or_region_count_mismatch_and_falls_back_to_o
     // A different region_bytes than the snapshot was written under.
     let resized_cfg = SpillConfig::new(&dir, 4 * region_len)
         .region_bytes(2 * region_len)
-        .warm_reopen(true);
+        .warm_reopen(true)
+        .fingerprint_index(false);
     let fresh_sink = RecordingSink::default();
     let outcome = SpillTier::reopen(
         &resized_cfg,
@@ -583,7 +600,8 @@ fn reopen_falls_back_to_open_when_a_region_file_is_missing() {
     let dir = temp_dir("reopen-missing-region");
     let cfg = SpillConfig::new(&dir, 1 << 20)
         .region_bytes(4096)
-        .warm_reopen(true);
+        .warm_reopen(true)
+        .fingerprint_index(false);
     let tier = SpillTier::open(&cfg, "cache-a").unwrap();
     let cache_dir = dir.join("cache-a");
     let sink = Arc::new(RecordingSink::default());
@@ -618,7 +636,8 @@ fn reopen_filters_out_a_bucket_this_node_no_longer_owns() {
     let dir = temp_dir("reopen-owned-filter");
     let cfg = SpillConfig::new(&dir, 1 << 20)
         .region_bytes(4096)
-        .warm_reopen(true);
+        .warm_reopen(true)
+        .fingerprint_index(false);
     let tier = SpillTier::open(&cfg, "cache-a").unwrap();
     let cache_dir = dir.join("cache-a");
     let sink = Arc::new(RecordingSink::default());
@@ -659,7 +678,8 @@ fn reopen_warm_buckets_names_only_the_buckets_a_record_survived_the_owned_filter
     let dir = temp_dir("reopen-owned-filter-partial");
     let cfg = SpillConfig::new(&dir, 1 << 20)
         .region_bytes(4096)
-        .warm_reopen(true);
+        .warm_reopen(true)
+        .fingerprint_index(false);
     let tier = SpillTier::open(&cfg, "cache-a").unwrap();
     let cache_dir = dir.join("cache-a");
     let sink = Arc::new(RecordingSink::default());
@@ -699,7 +719,8 @@ fn reopen_drops_an_already_expired_record() {
     let dir = temp_dir("reopen-expired");
     let cfg = SpillConfig::new(&dir, 1 << 20)
         .region_bytes(4096)
-        .warm_reopen(true);
+        .warm_reopen(true)
+        .fingerprint_index(false);
     let tier = SpillTier::open(&cfg, "cache-a").unwrap();
     let cache_dir = dir.join("cache-a");
     let sink = Arc::new(RecordingSink::default());
@@ -798,7 +819,8 @@ fn closed_tier_with(
     let dir = temp_dir(tag);
     let cfg = SpillConfig::new(&dir, 1 << 20)
         .region_bytes(4096)
-        .warm_reopen(true);
+        .warm_reopen(true)
+        .fingerprint_index(false);
     let tier = SpillTier::open(&cfg, "cache-a").unwrap();
     let cache_dir = dir.join("cache-a");
     let sink = Arc::new(RecordingSink::default());
@@ -938,7 +960,8 @@ fn reopen_snapshot_closed_at(
     let dir = temp_dir(label);
     let cfg = SpillConfig::new(&dir, 1 << 20)
         .region_bytes(4096)
-        .warm_reopen(true);
+        .warm_reopen(true)
+        .fingerprint_index(false);
     let tier = SpillTier::open(&cfg, "cache-a").unwrap();
     let cache_dir = dir.join("cache-a");
     let sink = Arc::new(RecordingSink::default());
@@ -1044,7 +1067,8 @@ fn reopen_drops_entries_whose_key_does_not_round_trip_and_counts_them() {
     let dir = temp_dir("reopen-key-mismatch");
     let cfg = SpillConfig::new(&dir, 1 << 20)
         .region_bytes(4096)
-        .warm_reopen(true);
+        .warm_reopen(true)
+        .fingerprint_index(false);
     let tier = SpillTier::open(&cfg, "cache-a").unwrap();
     let cache_dir = dir.join("cache-a");
     let sink = Arc::new(RecordingSink::default());
@@ -1072,4 +1096,494 @@ fn reopen_drops_entries_whose_key_does_not_round_trip_and_counts_them() {
     assert_eq!(outcome.records_installed, 1);
     assert_eq!(fresh.0.install_new_count(), 1);
     let _ = fs::remove_dir_all(&dir);
+}
+
+// --- Keyless snapshots, the fingerprint layout's ---
+
+/// The entry a keyless snapshot records for `key` at `ver`, stored at `loc`.
+fn keyless_hit(key: &[u8], ver: Hlc, expires_at_ms: Option<u64>, loc: SpillLoc) -> ColdHit {
+    ColdHit {
+        hash: hash_key_bytes(key),
+        fingerprint: entry_fingerprint(key, ver),
+        expires_at_ms,
+        loc,
+    }
+}
+
+#[test]
+fn keyless_snapshot_round_trips() {
+    let hits = vec![
+        keyless_hit(
+            b"a",
+            hlc(1, 0),
+            Some(999),
+            SpillLoc {
+                region: 1,
+                offset: 0,
+                len: 40,
+                generation: 0,
+            },
+        ),
+        keyless_hit(
+            b"bb",
+            hlc(2, 5),
+            None,
+            SpillLoc {
+                region: 2,
+                offset: 40,
+                len: 41,
+                generation: 3,
+            },
+        ),
+    ];
+
+    let bytes = build_keyless_snapshot_bytes(&hits, 1 << 20, 7, 123_456);
+    assert_eq!(bytes.len(), 44 + 2 * 40, "a header and two fixed entries");
+    let (header, parsed) = parse_snapshot(&bytes).expect("a freshly built snapshot parses");
+
+    assert_eq!(header.format_version, SNAPSHOT_FORMAT_KEYLESS);
+    assert_eq!(header.region_bytes, 1 << 20);
+    assert_eq!(header.region_count, 7);
+    assert_eq!(header.closed_at_ms, 123_456);
+    assert_eq!(parsed.len(), 2);
+    assert!(!parsed.is_empty());
+    let SnapshotEntries::Keyless(parsed) = parsed else {
+        panic!("a version 2 snapshot parses as keyless");
+    };
+    assert_eq!(parsed, hits);
+
+    let (_, empty) = parse_snapshot(&build_keyless_snapshot_bytes(&[], 4096, 2, 1))
+        .expect("an empty snapshot parses");
+    assert!(empty.is_empty());
+    assert!(empty.keyed().is_none(), "and names no key");
+}
+
+#[test]
+fn keyless_snapshot_rejects_truncation_and_bad_checksum() {
+    let hit = keyless_hit(
+        b"a",
+        hlc(1, 0),
+        None,
+        SpillLoc {
+            region: 0,
+            offset: 0,
+            len: 40,
+            generation: 0,
+        },
+    );
+    let bytes = build_keyless_snapshot_bytes(&[hit, hit], 4096, 3, 123_456);
+
+    for len in 0..bytes.len() {
+        assert!(
+            parse_snapshot(&bytes[..len]).is_none(),
+            "cut to {len} bytes"
+        );
+    }
+    for flip_at in [0, 12, 44, bytes.len() - 1] {
+        let mut flipped = bytes.clone();
+        flipped[flip_at] ^= 0x01;
+        assert!(parse_snapshot(&flipped).is_none(), "byte {flip_at} flipped");
+    }
+    // A count past the entries present is a truncation too, checksum and all.
+    let mut overcounted = bytes.clone();
+    overcounted[36..44].copy_from_slice(&3u64.to_le_bytes());
+    let checksum = xxhash_rust::xxh3::xxh3_64(&overcounted[8..]);
+    overcounted[..8].copy_from_slice(&checksum.to_le_bytes());
+    assert!(parse_snapshot(&overcounted).is_none());
+}
+
+/// The version 1 format, byte for byte: a snapshot of two entries, written
+/// out here field by field.
+#[test]
+fn a_classic_snapshot_matches_the_golden_version_1_bytes() {
+    #[rustfmt::skip]
+    let golden: &[u8] = &[
+        // checksum
+        0x43, 0xB1, 0xCD, 0x42, 0x1C, 0x25, 0x09, 0x5F,
+        // magic "SPLS", format version 1
+        b'S', b'P', b'L', b'S', 1, 0, 0, 0,
+        // region_bytes 1 MiB, region_count 7
+        0, 0, 0x10, 0, 0, 0, 0, 0, 7, 0, 0, 0,
+        // closed_at_ms 123_456, entry_count 2
+        0x40, 0xE2, 1, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0,
+        // entry 1: wall_ms 1, logical 2, node 7, expires_at_ms 999
+        1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0xE7, 3, 0, 0, 0, 0, 0, 0,
+        // region 1, offset 0, len 40, generation 0, key_len 1, key "a"
+        1, 0, 0, 0, 0, 0, 0, 0, 40, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, b'a',
+        // entry 2: wall_ms 3, logical 4, node 7, no expiry
+        3, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0,
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        // region 2, offset 40, len 41, generation 3, key_len 2, key "bb"
+        2, 0, 0, 0, 40, 0, 0, 0, 41, 0, 0, 0, 3, 0, 0, 0, 2, 0, 0, 0, b'b', b'b',
+    ];
+
+    let first = SpillLoc {
+        region: 1,
+        offset: 0,
+        len: 40,
+        generation: 0,
+    };
+    let second = SpillLoc {
+        region: 2,
+        offset: 40,
+        len: 41,
+        generation: 3,
+    };
+    let entries = vec![
+        (Bytes::from_static(b"a"), hlc(1, 2), Some(999), first),
+        (Bytes::from_static(b"bb"), hlc(3, 4), None, second),
+    ];
+    assert_eq!(
+        build_snapshot_bytes(&entries, 1 << 20, 7, 123_456),
+        golden,
+        "built"
+    );
+
+    let (header, parsed) = parse_snapshot(golden).expect("the golden bytes parse");
+    assert_eq!(header.format_version, 1);
+    assert_eq!(header.region_bytes, 1 << 20);
+    assert_eq!(header.region_count, 7);
+    assert_eq!(header.closed_at_ms, 123_456);
+    let parsed = parsed.keyed().expect("a version 1 snapshot names its keys");
+    let parsed: Vec<(Bytes, Hlc, Option<u64>, SpillLoc)> = parsed
+        .into_iter()
+        .map(|entry| (entry.key, entry.ver, entry.expires_at_ms, entry.loc))
+        .collect();
+    assert_eq!(parsed, entries, "parsed");
+}
+
+/// A reader of version 1 alone, which applies its entry rules whatever the
+/// header's version and then checks that version, refuses a keyless snapshot
+/// and so opens cold.
+#[test]
+fn the_version_1_rules_reject_a_keyless_snapshot() {
+    let hits: Vec<ColdHit> = (0..200u32)
+        .map(|i| {
+            keyless_hit(
+                &i.to_le_bytes(),
+                hlc(u64::from(i) + 1, 0),
+                None,
+                SpillLoc {
+                    region: 0,
+                    offset: i * 40,
+                    len: 40,
+                    generation: 0,
+                },
+            )
+        })
+        .collect();
+    let dir = temp_dir("v1-rules");
+    fs::create_dir_all(&dir).unwrap();
+    for count in [0, 1, hits.len()] {
+        let bytes = build_keyless_snapshot_bytes(&hits[..count], 4096, 3, 1_000);
+        let (header, entry_count) = parse_header(&bytes).expect("the header is version 1's");
+        assert_eq!(header.format_version, SNAPSHOT_FORMAT_KEYLESS);
+        // A keyless entry is shorter than a version 1 entry's fixed part, so
+        // the version 1 entry rules run past the end of any that is not empty.
+        assert_eq!(
+            parse_keyed_entries(&bytes[44..], entry_count).map(|entries| entries.len()),
+            (count == 0).then_some(0),
+            "{count} entries"
+        );
+
+        write_snapshot_atomic(&dir, &bytes);
+        let refused = snapshot_eligibility(
+            &dir,
+            4096,
+            3,
+            1_500,
+            600_000,
+            60_000,
+            SNAPSHOT_FORMAT_VERSION,
+        )
+        .err();
+        assert_eq!(refused, Some("stale_snapshot"), "{count} entries");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A closed fingerprint tier holding `records`, each flushed to disk, and the
+/// entries a keyless snapshot records of them in the order given.
+fn closed_keyless_tier(
+    tag: &str,
+    records: &[(&'static str, Hlc)],
+) -> (SpillConfig, PathBuf, Vec<ColdHit>) {
+    let dir = temp_dir(tag);
+    let cfg = SpillConfig::new(&dir, 1 << 20)
+        .region_bytes(4096)
+        .warm_reopen(true)
+        .fingerprint_index(true);
+    let tier = SpillTier::open(&cfg, "cache-a").unwrap();
+    let sink = RecordingSink::default();
+    flush_batch(
+        &tier.inner,
+        &sink,
+        records
+            .iter()
+            .map(|&(key, ver)| job(key, b"value", ver))
+            .collect(),
+    );
+    tier.close();
+    let live = sink.live.lock().unwrap();
+    let hits = records
+        .iter()
+        .map(|&(key, _)| {
+            let (ver, loc) = live[key.as_bytes()];
+            keyless_hit(key.as_bytes(), ver, None, loc)
+        })
+        .collect();
+    let cache_dir = dir.join("cache-a");
+    (cfg, cache_dir, hits)
+}
+
+/// Writes `hits` as the keyless snapshot of `cache_dir`, closed at
+/// `closed_at_ms`, and reopens `cfg` at `now_ms` into `sink`.
+fn reopen_keyless(
+    cfg: &SpillConfig,
+    cache_dir: &Path,
+    hits: &[ColdHit],
+    sink: &RecordingSink,
+    (closed_at_ms, now_ms): (u64, u64),
+    owned: impl Fn(crate::store::PartId) -> bool,
+) -> ReopenOutcome {
+    let region_count = region_count_for(1 << 20, 4096);
+    let bytes = build_keyless_snapshot_bytes(hits, 4096, region_count, closed_at_ms);
+    write_snapshot_atomic(cache_dir, &bytes);
+    SpillTier::reopen(
+        cfg,
+        "cache-a",
+        sink,
+        now_ms,
+        ReopenGate::new(600_000),
+        owned,
+    )
+    .expect("reopens")
+}
+
+#[test]
+fn keyless_reopen_opens_cold_on_one_bad_record() {
+    // Each case spoils one entry of three.
+    type Spoil = fn(&Path, &mut ColdHit);
+    let cases: [(&str, Spoil); 4] = [
+        ("damaged", |cache_dir, hit| {
+            let path = cache_dir.join(region_file_name(hit.loc.region));
+            let file = OpenOptions::new().write(true).open(path).unwrap();
+            pwrite_all(&file, b"!!!!", u64::from(hit.loc.offset + hit.loc.len - 4)).unwrap();
+        }),
+        ("fingerprint", |_, hit| hit.fingerprint ^= 1),
+        ("generation", |_, hit| hit.loc.generation += 1),
+        ("out-of-region", |_, hit| hit.loc.offset = 4_090),
+    ];
+    for (tag, spoil) in cases {
+        let (cfg, cache_dir, mut hits) = closed_keyless_tier(
+            &format!("keyless-bad-{tag}"),
+            &[("a", hlc(1, 0)), ("b", hlc(2, 0)), ("c", hlc(3, 0))],
+        );
+        spoil(&cache_dir, &mut hits[1]);
+        let sink = RecordingSink::default();
+        let outcome = reopen_keyless(&cfg, &cache_dir, &hits, &sink, (1_000, 1_500), |_| true);
+
+        assert!(!outcome.warm, "{tag}");
+        assert_eq!(outcome.reason, Some("bad_region"), "{tag}");
+        assert_eq!(outcome.entries_read, 3, "{tag}");
+        assert_eq!(outcome.dropped_bad, 1, "{tag}");
+        assert_eq!(sink.install_new_count(), 0, "{tag}");
+        assert!(outcome.warm_parts.is_empty(), "{tag}");
+        assert!(!snapshot_path(&cache_dir).exists(), "{tag}");
+    }
+}
+
+#[test]
+fn a_keyless_reopen_replays_the_keys_its_records_name_and_consumes_the_snapshot() {
+    let (cfg, cache_dir, mut hits) = closed_keyless_tier(
+        "keyless-replay",
+        &[("a", hlc(9, 0)), ("b", hlc(2, 0)), ("c", hlc(3, 0))],
+    );
+    // One entry is expired and one belongs to a part the node does not own; the
+    // greatest version is the expired one's.
+    hits[0].expires_at_ms = Some(1_200);
+    let unowned = crate::store::PartId::from_hash(hits[1].hash);
+    let sink = RecordingSink::default();
+    let outcome = reopen_keyless(&cfg, &cache_dir, &hits, &sink, (1_000, 1_500), |part| {
+        part != unowned
+    });
+
+    assert!(outcome.warm, "{:?}", outcome.reason);
+    assert_eq!(outcome.entries_read, 3);
+    assert_eq!(outcome.dropped_expired, 1);
+    assert_eq!(outcome.dropped_unowned, 1);
+    assert_eq!(outcome.dropped_bad, 0);
+    assert_eq!(outcome.records_installed, 1);
+    assert_eq!(outcome.max_ver, Some(hlc(9, 0)));
+    assert_eq!(
+        outcome.warm_parts,
+        HashSet::from([crate::store::PartId::from_hash(hits[2].hash)])
+    );
+    assert_eq!(
+        sink.install_news.lock().unwrap()[0].1.as_ref(),
+        b"c",
+        "installed under the key its record names"
+    );
+    let loc = hits[2].loc;
+    assert_eq!(
+        outcome.tier.region_states()[loc.region as usize].2,
+        u64::from(loc.len),
+        "the region counts the installed record alone"
+    );
+    assert_eq!(outcome.tier.bytes_used(), u64::from(loc.len));
+    assert!(
+        !snapshot_path(&cache_dir).exists(),
+        "the snapshot is consumed"
+    );
+    let _ = fs::remove_dir_all(cache_dir.parent().unwrap());
+}
+
+#[test]
+fn a_keyless_snapshot_too_old_or_ahead_of_the_clock_opens_cold() {
+    for (tag, clock, reason) in [
+        ("keyless-old", (1_000, 700_000), "downtime_exceeded"),
+        ("keyless-ahead", (700_000, 1_000), "clock_behind_snapshot"),
+    ] {
+        let (cfg, cache_dir, hits) = closed_keyless_tier(tag, &[("a", hlc(1, 0))]);
+        let sink = RecordingSink::default();
+        let outcome = reopen_keyless(&cfg, &cache_dir, &hits, &sink, clock, |_| true);
+        assert!(!outcome.warm, "{tag}");
+        assert_eq!(outcome.reason, Some(reason), "{tag}");
+        assert_eq!(sink.install_new_count(), 0, "{tag}");
+    }
+}
+
+#[test]
+fn write_cold_snapshot_names_the_tiers_regions() {
+    let dir = temp_dir("write-cold-snapshot");
+    let cfg = SpillConfig::new(&dir, 1 << 20)
+        .region_bytes(4096)
+        .fingerprint_index(true);
+    let tier = SpillTier::open(&cfg, "cache-a").unwrap();
+    let hit = keyless_hit(
+        b"a",
+        hlc(1, 0),
+        None,
+        SpillLoc {
+            region: 0,
+            offset: 0,
+            len: 40,
+            generation: 0,
+        },
+    );
+    tier.write_cold_snapshot(&[hit], 5_000);
+
+    let bytes = fs::read(snapshot_path(&dir.join("cache-a"))).unwrap();
+    assert_eq!(
+        bytes,
+        build_keyless_snapshot_bytes(&[hit], 4096, region_count_for(1 << 20, 4096), 5_000)
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_keyless_reopen_refuses_a_resized_tier_or_a_missing_region() {
+    let (cfg, cache_dir, hits) = closed_keyless_tier("keyless-resized", &[("a", hlc(1, 0))]);
+    let sink = RecordingSink::default();
+    let resized = cfg.clone().region_bytes(8192);
+    let region_count = region_count_for(1 << 20, 4096);
+    write_snapshot_atomic(
+        &cache_dir,
+        &build_keyless_snapshot_bytes(&hits, 4096, region_count, 1_000),
+    );
+    let outcome = SpillTier::reopen(
+        &resized,
+        "cache-a",
+        &sink,
+        1_500,
+        ReopenGate::new(600_000),
+        |_| true,
+    )
+    .expect("reopens");
+    assert_eq!(outcome.reason, Some("config_mismatch"));
+
+    let (cfg, cache_dir, hits) = closed_keyless_tier("keyless-missing", &[("a", hlc(1, 0))]);
+    fs::remove_file(cache_dir.join(region_file_name(0))).unwrap();
+    let outcome = reopen_keyless(&cfg, &cache_dir, &hits, &sink, (1_000, 1_500), |_| true);
+    assert_eq!(outcome.reason, Some("bad_region"));
+    assert_eq!(sink.install_new_count(), 0);
+}
+
+#[test]
+fn a_keyless_reopen_replays_within_the_clock_slack_and_reads_its_record() {
+    let (cfg, cache_dir, hits) = closed_keyless_tier("keyless-slack", &[("hello", hlc(4, 0))]);
+    let sink = RecordingSink::default();
+    let closed_ahead = 100_000 + ReopenGate::DEFAULT_CLOCK_SLACK_MS;
+    let outcome = reopen_keyless(
+        &cfg,
+        &cache_dir,
+        &hits,
+        &sink,
+        (closed_ahead, 100_000),
+        |_| true,
+    );
+
+    assert!(outcome.warm, "{:?}", outcome.reason);
+    let (ver, loc) = sink.live.lock().unwrap()[&Bytes::from_static(b"hello")];
+    assert_eq!((ver, loc), (hlc(4, 0), hits[0].loc));
+    assert!(matches!(
+        outcome.tier.read_record(loc),
+        Ok(SpillReadAt::Found(record)) if record.encoded.as_ref() == b"value"
+    ));
+    assert_eq!(outcome.tier.reverse_index_len(loc.region), 1);
+}
+
+#[test]
+fn a_keyless_reopen_drops_keys_that_do_not_round_trip_and_still_reports_their_versions() {
+    struct NoKeySink;
+    impl SpillSink for NoKeySink {
+        fn install(&self, _: usize, _: &Bytes, _: u64, _: Hlc, _: SpillLoc, _: u32) -> bool {
+            false
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn install_new(
+            &self,
+            _: usize,
+            _: &Bytes,
+            _: u64,
+            _: Hlc,
+            _: Option<u64>,
+            _: SpillLoc,
+            _: u32,
+            _: u64,
+        ) -> bool {
+            false
+        }
+        fn key_round_trips(&self, key_bytes: &[u8]) -> bool {
+            key_bytes != b"bad"
+        }
+        fn reclaim(&self, _: u32, _: u32, _: &[ReclaimRef]) -> usize {
+            0
+        }
+        fn abandon(&self, _: usize, _: &Bytes, _: u64, _: Hlc, _: u32) {}
+    }
+    let (cfg, cache_dir, hits) = closed_keyless_tier(
+        "keyless-mismatch",
+        &[("bad", hlc(8, 0)), ("good", hlc(2, 0))],
+    );
+    write_snapshot_atomic(
+        &cache_dir,
+        &build_keyless_snapshot_bytes(&hits, 4096, region_count_for(1 << 20, 4096), 1_000),
+    );
+    let outcome = SpillTier::reopen(
+        &cfg,
+        "cache-a",
+        &NoKeySink,
+        1_500,
+        ReopenGate::new(600_000),
+        |_| true,
+    )
+    .expect("reopens");
+
+    assert!(outcome.warm);
+    assert_eq!(outcome.dropped_key_mismatch, 1);
+    assert_eq!(outcome.refused_present, 1, "the sink refuses the other");
+    assert_eq!(outcome.records_installed, 0);
+    assert_eq!(outcome.max_ver, Some(hlc(8, 0)));
+    assert!(outcome.warm_parts.is_empty());
 }
