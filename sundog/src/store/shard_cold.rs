@@ -145,6 +145,7 @@ where
         &self,
         listed: Vec<(u16, Vec<KeyVersion>, Vec<ColdHit>)>,
         now_ms: u64,
+        usage: ColdUse,
     ) -> (Vec<(u16, Vec<KeyVersion>)>, Vec<u16>) {
         list_cold(
             Arc::clone(&self.engine),
@@ -152,6 +153,7 @@ where
             &self.name,
             listed,
             now_ms,
+            usage,
             |hash| PartId::from_hash(hash).bucket(),
         )
         .await
@@ -162,6 +164,7 @@ where
         &self,
         listed: Vec<(BucketPart, Vec<KeyVersion>, Vec<ColdHit>)>,
         now_ms: u64,
+        usage: ColdUse,
     ) -> (Vec<(BucketPart, Vec<KeyVersion>)>, Vec<BucketPart>) {
         list_cold(
             Arc::clone(&self.engine),
@@ -169,6 +172,7 @@ where
             &self.name,
             listed,
             now_ms,
+            usage,
             |hash| {
                 let part = PartId::from_hash(hash);
                 BucketPart {
@@ -604,7 +608,7 @@ where
             self.spill_read.get().cloned(),
             rows,
             now_ms,
-            true,
+            ColdUse::Serve,
             value_record,
         )
         .await;
@@ -678,7 +682,7 @@ where
         reader.clone(),
         rows,
         now_ms,
-        true,
+        ColdUse::Serve,
         value_record,
     )
     .await;
@@ -704,7 +708,7 @@ where
             reader.clone(),
             rows,
             now_ms,
-            true,
+            ColdUse::Serve,
             value_record,
         )
         .await;
@@ -777,12 +781,45 @@ fn count_outcome(spill_read: &SpillRead, read: &ColdRead, started: Instant) {
     spill_read.finish(outcome, started);
 }
 
-/// The observer of a pass of [`read_cold`]: counts each read in `counter`'s
-/// metrics, and none with no counter.
-fn observer(counter: Option<&SpillRead>) -> impl Fn(&ColdRead, Instant) + '_ {
+/// What a [`read_cold`] reads its rows for, which decides whether it takes
+/// the values and which of its reads `sundog_spill_reads_total` counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ColdUse {
+    /// The values are sent on, and each read counts.
+    Serve,
+    /// Keys and versions alone, for an anti-entropy listing: no read counts.
+    Listing,
+    /// Keys and versions alone, for the listing a state transfer's donor
+    /// serves from. The read of a value that follows counts each key listed,
+    /// so only a read that yields no record counts here. A row such a listing
+    /// cannot read is looked up and read once more, as the value read does.
+    DonorListing,
+}
+
+impl ColdUse {
+    /// Whether the values are read.
+    const fn values(self) -> bool {
+        matches!(self, Self::Serve)
+    }
+
+    /// Whether a read that found `read` counts. Pure; unit tested directly.
+    const fn counts(self, read: &ColdRead) -> bool {
+        match self {
+            Self::Serve => true,
+            Self::Listing => false,
+            Self::DonorListing => !matches!(read, ColdRead::Record { .. }),
+        }
+    }
+}
+
+/// The observer of a pass of [`read_cold`]: counts in `reader`'s metrics each
+/// read that `usage` counts, and none with no reader.
+fn observer(reader: Option<&SpillRead>, usage: ColdUse) -> impl Fn(&ColdRead, Instant) + '_ {
     move |read, started| {
-        if let Some(counter) = counter {
-            count_outcome(counter, read, started);
+        if let Some(reader) = reader
+            && usage.counts(read)
+        {
+            count_outcome(reader, read, started);
         }
     }
 }
@@ -873,10 +910,10 @@ pub(super) struct ColdServed<T> {
 /// each record's bytes are dropped as the next is read. One permit of
 /// `reader`'s semaphore covers each batch.
 ///
-/// With `values` the caller sends what it reads: a value that does not decode
-/// as `V` is damaged, each read is counted in the spill read metrics, a keyed
-/// entry is handed back to be read, and nothing is read without a permit.
-/// Without it no read is counted.
+/// Under [`ColdUse::Serve`] the caller sends what it reads: a value that does
+/// not decode as `V` is damaged, a keyed entry is handed back to be read, and
+/// nothing is read without a permit. `usage` says which reads are counted in
+/// the spill read metrics.
 ///
 /// A record that cannot be used drops its row. A row that rotated out before
 /// its read has its hash looked up again, and after [`SPILL_READ_ROUNDS`] such
@@ -887,7 +924,7 @@ pub(super) async fn read_cold<K, V, T>(
     reader: Option<SpillRead>,
     hits: Vec<ColdHit>,
     now_ms: u64,
-    values: bool,
+    usage: ColdUse,
     project: impl Fn(&Bytes, Hlc, Option<u64>, Option<&Bytes>) -> T + Send + Sync + 'static,
 ) -> ColdServed<T>
 where
@@ -895,6 +932,7 @@ where
     V: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
     T: Send + 'static,
 {
+    let values = usage.values();
     let project = Arc::new(project);
     let mut taken = Taken {
         seen: HashSet::new(),
@@ -909,7 +947,7 @@ where
         for batch in cold_batches(std::mem::take(&mut pending)) {
             let engine = Arc::clone(&engine);
             let project = Arc::clone(&project);
-            let counter = reader.clone().filter(|_| values);
+            let counter = reader.clone();
             let pass = read_batch(reader.as_ref(), taken, move |taken, permitted| {
                 if values && !permitted {
                     let mut pass = ListedPass::default();
@@ -918,7 +956,7 @@ where
                     }
                     return pass;
                 }
-                let observe = observer(counter.as_ref());
+                let observe = observer(counter.as_ref(), usage);
                 let reading = Reading {
                     values,
                     observe: &observe,
@@ -952,7 +990,7 @@ where
         } else {
             let engine = Arc::clone(&engine);
             let project = Arc::clone(&project);
-            let counter = reader.clone().filter(|_| values);
+            let counter = reader.clone();
             let (kept, pass) = read_batch(reader.as_ref(), taken, move |taken, permitted| {
                 if values && !permitted {
                     return engine.skip_listed(&moved, now_ms, &mut |key, ver, expires, value| {
@@ -960,7 +998,7 @@ where
                         taken.take(key, item);
                     });
                 }
-                let observe = observer(counter.as_ref());
+                let observe = observer(counter.as_ref(), usage);
                 let reading = Reading {
                     values,
                     observe: &observe,
@@ -1042,6 +1080,7 @@ pub(super) async fn list_cold<K, V, G>(
     cache: &str,
     listed: Vec<(G, Vec<KeyVersion>, Vec<ColdHit>)>,
     now_ms: u64,
+    usage: ColdUse,
     group_of: impl Fn(u64) -> G,
 ) -> (Vec<(G, Vec<KeyVersion>)>, Vec<G>)
 where
@@ -1060,27 +1099,48 @@ where
     if hits.is_empty() {
         return (out, Vec::new());
     }
-    let served = read_cold(engine, reader, hits, now_ms, false, |key, ver, _, _| {
-        KeyVersion {
-            key: key.clone(),
-            version: ver,
-        }
-    })
+    let listing = |key: &Bytes, ver: Hlc| KeyVersion {
+        key: key.clone(),
+        version: ver,
+    };
+    let project = move |key: &Bytes, ver: Hlc, _, _: Option<&Bytes>| listing(key, ver);
+    let mut served = read_cold(
+        Arc::clone(&engine),
+        reader.clone(),
+        hits,
+        now_ms,
+        usage,
+        project,
+    )
     .await;
+    let again = served.unread.hashes();
+    if usage == ColdUse::DonorListing && !again.is_empty() {
+        served.unread.warn(cache);
+        let rows = engine.resolve_moved(
+            &again,
+            now_ms,
+            false,
+            &mut served.keyed,
+            &mut |key, ver, _, _| served.items.push(listing(&key, ver)),
+        );
+        let second = read_cold(engine, reader, rows, now_ms, usage, project).await;
+        served.items.extend(second.items);
+        served.unread = second.unread;
+    }
     served.unread.warn(cache);
     let mut lacking: Vec<G> = served.unread.hashes().into_iter().map(&group_of).collect();
     lacking.sort_unstable();
     lacking.dedup();
     let read = served.items;
     // A row that moved can be listed from RAM already, under another key of
-    // its hash.
-    let held: HashSet<Bytes> = out
+    // its hash, and a second look can find a key the first one read.
+    let mut held: HashSet<Bytes> = out
         .iter()
         .flat_map(|(_, entries)| entries.iter().map(|entry| entry.key.clone()))
         .collect();
     out.sort_unstable_by_key(|&(group, _)| group);
     for entry in read {
-        if held.contains(&entry.key) {
+        if !held.insert(entry.key.clone()) {
             continue;
         }
         let group = group_of(engine::hash_key_bytes(&entry.key));
@@ -1177,6 +1237,35 @@ mod tests {
             .collect();
 
         assert_eq!(batches, [vec!["a"], vec!["b", "c"]]);
+    }
+
+    #[test]
+    fn a_cold_use_counts_every_served_read_and_only_a_donor_listing_s_failed_ones() {
+        let read = || ColdRead::Record {
+            key: Bytes::from_static(b"k"),
+            ver: Hlc {
+                wall_ms: 1,
+                logical: 0,
+                node: crate::node::NodeId::from(1u64),
+            },
+            encoded: None,
+        };
+        let failed = [
+            ColdRead::Damaged(Unreadable::Damaged),
+            ColdRead::Failed,
+            ColdRead::Rotated,
+        ];
+
+        assert!(ColdUse::Serve.values());
+        assert!(!ColdUse::Listing.values() && !ColdUse::DonorListing.values());
+        assert!(ColdUse::Serve.counts(&read()));
+        assert!(!ColdUse::Listing.counts(&read()));
+        assert!(!ColdUse::DonorListing.counts(&read()));
+        for found in &failed {
+            assert!(ColdUse::Serve.counts(found));
+            assert!(!ColdUse::Listing.counts(found));
+            assert!(ColdUse::DonorListing.counts(found));
+        }
     }
 
     #[test]

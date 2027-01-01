@@ -20,7 +20,7 @@ use super::SpillRead;
 use super::engine::Lapsed;
 use super::resolver::exchanges_both_records;
 #[cfg(feature = "spill")]
-use super::shard_cold::cold_snapshot;
+use super::shard_cold::{ColdUse, cold_snapshot};
 use super::shard_forward::{sort_group_answers, unread_entries};
 use super::shard_ops::{MaskedDigest, listed_records_for_hashes};
 use super::shard_oversize::Refused;
@@ -610,7 +610,11 @@ where
     /// The bucket listings of the fingerprint layout, and the buckets whose
     /// listing lacks a key that cannot be read off disk.
     #[cfg(feature = "spill")]
-    async fn cold_bucket_listings(&self, buckets: Vec<u16>) -> (BucketEntries, Vec<u16>) {
+    async fn cold_bucket_listings(
+        &self,
+        buckets: Vec<u16>,
+        usage: ColdUse,
+    ) -> (BucketEntries, Vec<u16>) {
         let now = self.now_ms();
         let listed = self.resident_backfill(
             buckets,
@@ -627,12 +631,16 @@ where
             .into_iter()
             .map(|(bucket, (entries, rows))| (bucket, entries, rows))
             .collect();
-        self.list_cold_buckets(listed, now).await
+        self.list_cold_buckets(listed, now, usage).await
     }
 
     /// [`Shard::cold_bucket_listings`] at part granularity.
     #[cfg(feature = "spill")]
-    async fn cold_part_listings(&self, parts: Vec<BucketPart>) -> (PartEntries, Vec<BucketPart>) {
+    async fn cold_part_listings(
+        &self,
+        parts: Vec<BucketPart>,
+        usage: ColdUse,
+    ) -> (PartEntries, Vec<BucketPart>) {
         let now = self.now_ms();
         let listed = self.resident_backfill(
             parts,
@@ -649,7 +657,7 @@ where
             .into_iter()
             .map(|(part, (entries, rows))| (part, entries, rows))
             .collect();
-        self.list_cold_parts(listed, now).await
+        self.list_cold_parts(listed, now, usage).await
     }
 
     /// The readable record view for callers that already hold typed `K`s:
@@ -1074,7 +1082,7 @@ where
             let now = self.now_ms();
             let listed = self.engine.collect_buckets_cold(&[bucket], now);
             return Box::pin(async move {
-                self.list_cold_buckets(listed, now)
+                self.list_cold_buckets(listed, now, ColdUse::Listing)
                     .await
                     .0
                     .pop()
@@ -1096,7 +1104,9 @@ where
         // learns to push even for buckets this peer holds nothing in.
         #[cfg(feature = "spill")]
         if self.engine.is_cold_layout() {
-            return Box::pin(async move { self.cold_bucket_listings(buckets).await.0 });
+            return Box::pin(async move {
+                self.cold_bucket_listings(buckets, ColdUse::Listing).await.0
+            });
         }
         let entries = self.resident_backfill(
             buckets,
@@ -1112,7 +1122,7 @@ where
     ) -> BoxFuture<'_, (BucketEntries, Vec<u16>)> {
         #[cfg(feature = "spill")]
         if self.engine.is_cold_layout() {
-            return Box::pin(self.cold_bucket_listings(buckets));
+            return Box::pin(self.cold_bucket_listings(buckets, ColdUse::DonorListing));
         }
         Box::pin(async move { (self.entries_for_buckets(buckets).await, Vec::new()) })
     }
@@ -1123,7 +1133,7 @@ where
     ) -> BoxFuture<'_, (PartEntries, Vec<BucketPart>)> {
         #[cfg(feature = "spill")]
         if self.engine.is_cold_layout() {
-            return Box::pin(self.cold_part_listings(parts));
+            return Box::pin(self.cold_part_listings(parts, ColdUse::DonorListing));
         }
         Box::pin(async move { (self.entries_for_parts(parts).await, Vec::new()) })
     }
@@ -1163,7 +1173,9 @@ where
     fn entries_for_parts(&self, parts: Vec<BucketPart>) -> BoxFuture<'_, PartEntries> {
         #[cfg(feature = "spill")]
         if self.engine.is_cold_layout() {
-            return Box::pin(async move { self.cold_part_listings(parts).await.0 });
+            return Box::pin(
+                async move { self.cold_part_listings(parts, ColdUse::Listing).await.0 },
+            );
         }
         let entries = self.resident_backfill(
             parts,

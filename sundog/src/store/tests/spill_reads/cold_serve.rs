@@ -669,3 +669,68 @@ async fn records_for_hashes_of_a_classic_shard_answers_from_its_listing() {
     assert_eq!(sent(&records), [(1, Some(encoded(1)))]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A state transfer's listing counts each read of a record it cannot list its
+/// key from, two for a record that stays unreadable. An anti-entropy listing
+/// counts none, and neither counts a record whose key the listing names.
+#[tokio::test]
+async fn a_donor_listing_counts_only_the_records_it_cannot_list() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let (shard, dir) = cold_shard("serve-donor-listing", 0);
+    let (bucket, keys) = keys_of_one_bucket(2);
+    spill_all(&shard, keys.clone()).await;
+    let _ = reads(&snapshotter);
+
+    let (listed, lacking) = ShardOps::donor_entries_for_buckets(shard.as_ref(), vec![bucket]).await;
+    assert_eq!(listed[0].1.len(), 2);
+    assert_eq!(lacking, Vec::<u16>::new());
+    assert_eq!(reads(&snapshotter), counts(&[]));
+
+    let parts: Vec<BucketPart> = keys
+        .iter()
+        .map(|key| {
+            let part = PartId::of_key(&key_bytes(key));
+            BucketPart {
+                bucket: part.bucket(),
+                part: part.part(),
+            }
+        })
+        .collect();
+    let mut wanted = parts.clone();
+    wanted.sort_unstable_by_key(|part| (part.bucket, part.part));
+    wanted.dedup();
+    let (listed, lacking) = ShardOps::donor_entries_for_parts(shard.as_ref(), wanted.clone()).await;
+    let named: usize = listed.iter().map(|(_, entries)| entries.len()).sum();
+    assert_eq!((named, lacking), (2, Vec::new()));
+    assert_eq!(reads(&snapshotter), counts(&[]));
+
+    // One failed read is looked at again, and the key is listed.
+    tier(&shard).fail_next_reads(1);
+    let (listed, lacking) = ShardOps::donor_entries_for_buckets(shard.as_ref(), vec![bucket]).await;
+    assert_eq!(listed[0].1.len(), 2);
+    assert_eq!(lacking, Vec::<u16>::new());
+    assert_eq!(reads(&snapshotter), counts(&[("io_error", 1)]));
+
+    tier(&shard).fail_reads(true);
+    let _ = ShardOps::entries_for_buckets(shard.as_ref(), vec![bucket]).await;
+    let _ = ShardOps::bucket_entries(shard.as_ref(), bucket).await;
+    let _ = ShardOps::entries_for_parts(shard.as_ref(), wanted.clone()).await;
+    assert_eq!(reads(&snapshotter), counts(&[]));
+    let (listed, lacking) = ShardOps::donor_entries_for_buckets(shard.as_ref(), vec![bucket]).await;
+    assert_eq!(listed[0].1, Vec::new());
+    assert_eq!(lacking, [bucket]);
+    assert_eq!(reads(&snapshotter), counts(&[("io_error", 4)]));
+    let (_, lacking) = ShardOps::donor_entries_for_parts(shard.as_ref(), wanted.clone()).await;
+    assert_eq!(lacking, wanted);
+    assert_eq!(reads(&snapshotter), counts(&[("io_error", 4)]));
+
+    tier(&shard).fail_reads(false);
+    corrupt_on_disk(&dir, &value(keys[0]));
+    let (listed, lacking) = ShardOps::donor_entries_for_buckets(shard.as_ref(), vec![bucket]).await;
+    assert_eq!(listed[0].1.len(), 1);
+    assert_eq!(lacking, Vec::<u16>::new(), "a damaged row is dropped");
+    assert_eq!(reads(&snapshotter), counts(&[("corrupt", 1)]));
+    let _ = std::fs::remove_dir_all(&dir);
+}

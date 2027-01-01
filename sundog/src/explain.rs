@@ -230,8 +230,12 @@ pub enum LocalRecord {
         version: Hlc,
         /// The absolute expiry in epoch milliseconds, `None` for none.
         expires_at_ms: Option<u64>,
-        /// Whether the value is in the spill tier on disk. Reported without
-        /// a disk read, so a read can still miss when that read fails.
+        /// Whether the value is in the spill tier on disk. A read of a
+        /// spilled value can still miss when the disk read fails. The answer
+        /// comes without a disk read, except under the spill tier's
+        /// fingerprint index, where the record of a key spilled without one is
+        /// read for its version, and a record that cannot be read leaves the
+        /// key [`LocalRecord::Absent`].
         spilled: bool,
     },
     /// An entry a read no longer returns, not yet swept.

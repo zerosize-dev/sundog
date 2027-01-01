@@ -37,12 +37,26 @@ async fn node_at(
 /// Donor `a`, the lowest id, holding [`KEYS`] in a `Mode::Replicated` cache
 /// with one resident and the returned two spilled under `dir`.
 async fn spilling_donor(name: &'static str, dir: &Path) -> (Cluster, Cache<u32, String>, Vec<u32>) {
+    let keyless = cfg!(feature = "spill-fingerprint-default");
+    spilling_donor_in(name, dir, keyless).await
+}
+
+/// [`spilling_donor`] with `a`'s fingerprint index set to `keyless`.
+async fn spilling_donor_in(
+    name: &'static str,
+    dir: &Path,
+    keyless: bool,
+) -> (Cluster, Cache<u32, String>, Vec<u32>) {
     let a = node_at(name, 1, None, donor_config()).await;
     let cache = a
         .cache::<u32, String>(name)
         .mode(Mode::Replicated)
         .max_capacity(1)
-        .spill(SpillConfig::new(dir, 1 << 20).region_bytes(4096))
+        .spill(
+            SpillConfig::new(dir, 1 << 20)
+                .region_bytes(4096)
+                .fingerprint_index(keyless),
+        )
         .open()
         .await
         .expect("a opens");
@@ -174,12 +188,23 @@ async fn a_joiner_whose_only_donor_cannot_read_a_key_stays_cold_until_the_disk_r
 
 #[tokio::test]
 async fn a_joiner_whose_only_donor_never_reads_a_key_warms_without_it_after_the_give_up() {
+    only_donor_never_reads_a_key("cache-it-transfer-only-donor-gives-up", false).await;
+}
+
+/// The same where the donor keeps no key for a spilled entry.
+#[tokio::test]
+async fn a_joiner_whose_only_donor_never_names_a_key_warms_without_it_after_the_give_up() {
+    only_donor_never_reads_a_key("cache-it-transfer-keyless-donor-gives-up", true).await;
+}
+
+/// Runs a joiner until its warm-up gives up on a donor that never reads its
+/// spilled keys. `keyless` turns the donor's fingerprint index on.
+async fn only_donor_never_reads_a_key(name: &'static str, keyless: bool) {
     let recorder = DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
     let _guard = metrics::set_default_local_recorder(&recorder);
-    let name = "cache-it-transfer-only-donor-gives-up";
     let dir = spill_dir(name);
-    let (a, cache_a, spilled) = spilling_donor(name, &dir).await;
+    let (a, cache_a, spilled) = spilling_donor_in(name, &dir, keyless).await;
     cache_a.shard.debug_fail_spill_reads(true);
 
     // Anti-entropy runs every 200 ms here, so the warm-up gives up once its
@@ -198,8 +223,28 @@ async fn a_joiner_whose_only_donor_never_reads_a_key_warms_without_it_after_the_
         holds(&cache, resident_of(&spilled)),
         "what a can read lands"
     );
+    let nothing_transferred = || {
+        let seen = snapshotter.snapshot().into_vec();
+        assert_eq!(transferred(&seen, name), 0, "no transfer completes");
+    };
+    // With no key in memory, the entries show only once the disk reads again,
+    // which lets a transfer through, so the joiner is looked at first.
+    if keyless {
+        for &key in &spilled {
+            assert_eq!(cache.get_sync(&key), None, "key {key}");
+            let key_bytes = encode_key(&key).expect("u32 encodes");
+            assert_eq!(
+                cache_a.shard.local_record(&key_bytes).1,
+                LocalRecord::Absent
+            );
+        }
+        nothing_transferred();
+        cache_a.shard.debug_fail_spill_reads(false);
+    }
     for &key in &spilled {
-        assert_eq!(cache.get_sync(&key), None, "key {key}");
+        if !keyless {
+            assert_eq!(cache.get_sync(&key), None, "key {key}");
+        }
         let key_bytes = encode_key(&key).expect("u32 encodes");
         assert!(
             matches!(
@@ -209,8 +254,9 @@ async fn a_joiner_whose_only_donor_never_reads_a_key_warms_without_it_after_the_
             "a still holds key {key}"
         );
     }
-    let seen = snapshotter.snapshot().into_vec();
-    assert_eq!(transferred(&seen, name), 0, "no transfer completes");
+    if !keyless {
+        nothing_transferred();
+    }
 
     joiner.shutdown().await;
     a.shutdown().await;

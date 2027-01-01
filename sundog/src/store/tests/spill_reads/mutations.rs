@@ -5,6 +5,7 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 use tracing_subscriber::layer::SubscriberExt as _;
 
 use serde::Deserialize;
@@ -1050,4 +1051,128 @@ async fn loads_reloads_and_other_async_writes_of_cold_keys_read_off_the_runtime_
     // The lifetime before the loader call, and the reload after it.
     assert_read_elsewhere(&shard, 2, "refresh");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A `Mode::Distributed` shard that owns every part with one other node, over
+/// a fingerprint tier that keeps nothing resident.
+fn owner_shard(label: &str) -> (Shard<u32, String>, PathBuf) {
+    let (me, other) = (NodeId::from(1u64), NodeId::from(2u64));
+    let owners = NonZeroU8::new(2).expect("nonzero");
+    let (tracker, views) =
+        OwnershipTracker::seed(me, &[], &HashMap::new(), &SmolStr::new(label), owners);
+    views
+        .send(Arc::new(OwnershipView::compute(
+            me,
+            vec![me, other],
+            owners,
+        )))
+        .expect("the tracker holds a receiver");
+    let dir = temp_dir(label);
+    let cfg = SpillConfig::new(&dir, 1 << 20)
+        .region_bytes(4096)
+        .fingerprint_index(true);
+    let shard = Shard::<u32, String>::new(
+        SmolStr::new(label),
+        Mode::Distributed { owners },
+        me,
+        0,
+        None,
+        None,
+    )
+    .with_ownership(tracker, Arc::new(ResidencySet::new()))
+    .with_spill(&cfg)
+    .expect("tier opens");
+    (shard, dir)
+}
+
+/// An owner that cannot read its own row forwards the re-armed record and
+/// keeps the row, whatever the record's age against the stored one. Once the
+/// disk reads, the record is taken here unless the stored one is newer. The
+/// record names no writer, so the ledger retains nothing of it.
+#[tokio::test]
+async fn an_owner_forwards_a_rearm_it_cannot_order_against_its_unreadable_row() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let lifetime = Lifetime::For(Duration::from_secs(60));
+    for (label, age) in [
+        ("older", std::cmp::Ordering::Less),
+        ("equal", std::cmp::Ordering::Equal),
+        ("newer", std::cmp::Ordering::Greater),
+    ] {
+        let (shard, dir) = owner_shard(&format!("rearm-forward-{label}"));
+        spill_all(&shard, [1]).await;
+        let held = row(&shard, 1).expect("a row");
+        let stored = ver_on_disk(&shard, &held);
+        let base = match age {
+            std::cmp::Ordering::Less => peer_put(1, &"theirs".to_string(), stale()),
+            std::cmp::Ordering::Equal => peer_put(1, &value(1), stored),
+            std::cmp::Ordering::Greater => peer_put(1, &"theirs".to_string(), newer()),
+        };
+        let _ = shard.take_and_retain_for_test();
+        let _ = snapshotter.snapshot();
+        let mut events = shard.events();
+        tier(&shard).fail_reads(true);
+
+        assert!(
+            shard
+                .forward_rearm(1, base.clone(), lifetime)
+                .await
+                .expect("rearm"),
+            "{label}"
+        );
+
+        assert_eq!(row(&shard, 1), Some(held), "{label}");
+        assert_counts(&shard, 1);
+        let items = shard.take_and_retain_for_test();
+        let [FanOutItem::Forward(rec)] = items.as_slice() else {
+            panic!("{label}: one forward is queued: {items:?}");
+        };
+        assert!(rec.ver > base.ver, "{label}");
+        assert_eq!(rec.value, base.value, "{label}");
+        assert!(rec.expires_at_ms.is_some(), "{label}");
+        assert_eq!(shard.forwards_retained(), (0, 0), "{label}");
+        let forwarded: u64 = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(key, ..)| key.key().name() == "sundog_forwarded_writes_total")
+            .map(|(.., value)| match value {
+                DebugValue::Counter(n) => n,
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(forwarded, 1, "{label}");
+        // The fan-out applies the record to a part this node owns, which is
+        // refused while the read fails.
+        let answers = shard
+            .apply_forward_run_settling(vec![rec.clone()], Vec::new())
+            .await;
+        assert_eq!(answers, ForwardAnswers::default(), "{label}");
+        assert_eq!(row(&shard, 1), Some(held), "{label}");
+        assert!(events.try_recv().is_err(), "{label}: nothing is stored");
+
+        tier(&shard).fail_reads(false);
+        shard
+            .apply_forward_run_settling(vec![rec.clone()], Vec::new())
+            .await;
+        // Only a record the apply stores is announced.
+        assert_eq!(
+            events.try_recv().is_ok(),
+            age != std::cmp::Ordering::Less,
+            "{label}"
+        );
+        let (expected, lifetime_taken) = match age {
+            std::cmp::Ordering::Less => (value(1), false),
+            std::cmp::Ordering::Equal => (value(1), true),
+            std::cmp::Ordering::Greater => ("theirs".to_string(), true),
+        };
+        assert_eq!(
+            matches!(shard.ttl_of(&1), Some(Ttl::Remaining(_))),
+            lifetime_taken,
+            "{label}"
+        );
+        assert_eq!(shard.get(&1).await, Some(expected), "{label}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -128,7 +128,8 @@ where
     /// a [`Shard::with_max_resident_bytes`] ceiling and `None` without one:
     /// a fixed per-entry overhead for the entry slot and its index row,
     /// plus each record's heap-held key and value bytes. A spilled entry
-    /// counts only its key. A lower bound on the process memory the entries
+    /// counts only its key, or 41 bytes where the spill tier's fingerprint
+    /// index drops the key. A lower bound on the process memory the entries
     /// occupy, since allocator rounding and spare arena capacity are not
     /// counted.
     #[must_use]
@@ -630,14 +631,26 @@ where
     ) -> Result<bool, CacheError> {
         if !self.owns_key(key_bytes.as_ref()) {
             let rec = self.forward_write(key, key_bytes, incoming, ver);
-            if !self.fan_out.push(FanOutItem::Forward(rec)) {
-                return Err(self.closed());
-            }
-            metrics::counter!("sundog_forwarded_writes_total", "cache" => self.name.to_string())
-                .increment(1);
+            self.queue_forward(rec)?;
             return Ok(false);
         }
         self.apply_arriving(key, key_bytes, ver, incoming, Origin::Local, arrival)
+    }
+
+    /// Queues `rec`, a write this shard does not store, for the part's owners
+    /// as a [`FanOutItem::Forward`], and counts it in
+    /// `sundog_forwarded_writes_total{cache}`. Emits no event.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CacheError::Closed`] if the fan-out queue takes nothing.
+    pub(super) fn queue_forward(&self, rec: WireRecord) -> Result<(), CacheError> {
+        if !self.fan_out.push(FanOutItem::Forward(rec)) {
+            return Err(self.closed());
+        }
+        metrics::counter!("sundog_forwarded_writes_total", "cache" => self.name.to_string())
+            .increment(1);
+        Ok(())
     }
 
     /// [`Shard::insert`] for many entries, grouped by key stripe and applied

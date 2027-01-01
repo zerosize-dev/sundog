@@ -673,3 +673,56 @@ async fn distributed_cache_rejects_finite_max_capacity_without_spill() {
 
     cluster.shutdown().await;
 }
+
+/// Through `CacheBuilder::spill`: a cache opened with the fingerprint index
+/// keeps no key for a spilled entry, reads every value back, and closes.
+#[cfg(feature = "spill")]
+#[tokio::test]
+async fn open_with_the_fingerprint_index_spills_reads_and_closes() {
+    let dir = std::env::temp_dir().join(format!(
+        "sundog-cache-builder-fingerprint-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cluster = Cluster::builder("cache-it-fingerprint-index")
+        .seeds(std::iter::empty())
+        .config(loopback_config())
+        .build()
+        .await
+        .expect("node builds");
+    let cache = cluster
+        .cache::<u32, String>("keyless")
+        .mode(Mode::Local)
+        .max_capacity(1)
+        .spill(
+            crate::store::spill::SpillConfig::new(&dir, 1 << 20)
+                .region_bytes(4096)
+                .fingerprint_index(true),
+        )
+        .open()
+        .await
+        .expect("opens");
+    for key in 0..8u32 {
+        cache.insert(key, key.to_string()).await.expect("insert");
+    }
+    let spilled =
+        super::fetch_unreadable::leave_one_resident(&cache, &(0..8).collect::<Vec<_>>()).await;
+
+    // With no key in RAM, a spilled key is present only as its record reads.
+    cache.shard.debug_fail_spill_reads(true);
+    for &key in &spilled {
+        assert!(!cache.contains_key_sync(&key), "key {key}");
+    }
+    cache.shard.debug_fail_spill_reads(false);
+    for &key in &spilled {
+        assert!(cache.contains_key_sync(&key), "key {key}");
+    }
+    for key in 0..8u32 {
+        assert_eq!(cache.get(&key).await, Some(key.to_string()), "key {key}");
+    }
+    assert_eq!(cache.entry_count().await, 8);
+    cache.close().await;
+    cluster.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

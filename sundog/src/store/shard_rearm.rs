@@ -96,8 +96,9 @@ where
     /// The remaining lifetime of `key`'s live entry in this shard, resident
     /// or spilled, with no recency touch and no disk read, except under the
     /// spill tier's fingerprint index, where the record of a key spilled
-    /// without one is read on the calling thread. `None` when no
-    /// live entry is here, an entry idle past `tti` included. The lifetime
+    /// without one is read on the calling thread, and a record that cannot be
+    /// read answers `None`. `None` also when no live entry is here, an entry
+    /// idle past `tti` included. The lifetime
     /// is the TTL's alone: a `tti` idle timeout that ends the entry sooner
     /// is not reflected.
     #[must_use]
@@ -264,9 +265,19 @@ where
     /// this shard holds no copy it can answer from: the same write
     /// [`Shard::rearm_local`] makes, applied here if this shard owns the
     /// key's part and forwarded to the owners otherwise. Returns `false`
-    /// for a tombstone or an expired record, which has nothing to re-arm,
-    /// and where this shard keeps an entry it cannot read to order the write
-    /// against, which stores and fans out nothing.
+    /// for a tombstone or an expired record, which has nothing to re-arm.
+    ///
+    /// Under the spill tier's fingerprint index this shard can own the part
+    /// and hold an entry, spilled without its key, whose record cannot be
+    /// read, so the write cannot be ordered against it. The entry stays as it
+    /// is and nothing is stored here. A `Mode::Distributed` shard then
+    /// forwards the re-armed record to the part's owners and returns `true`.
+    /// That emits no event: the apply that stores the record emits it. The
+    /// fan-out applies the record here too, which is refused while the read
+    /// fails. The record names no writer, so the forward ledger does not
+    /// retain it: anti-entropy repairs an owner that misses it from one that
+    /// stored it, and a forward no owner takes is lost. In another mode there
+    /// is nobody to forward to, nothing fans out and this returns `false`.
     ///
     /// # Errors
     ///
@@ -294,6 +305,14 @@ where
         let ver = rearmed_version(base.ver, expires_at_ms);
         self.wait_for_fan_out_room().await;
         let mut ahead = self.read_ahead([&key_bytes]).await;
+        // Kept for the forward only where the apply can refuse the record as
+        // unreadable and there are owners to send it to.
+        let refused = (self.ownership.is_some() && self.is_cold_layout()).then(|| WireRecord {
+            key: key_bytes.clone(),
+            value: Some(encoded.clone()),
+            ver,
+            expires_at_ms,
+        });
         let unreadable = self.with_read_ahead(&mut ahead, || {
             self.apply_or_forward_arriving(
                 key,
@@ -307,6 +326,13 @@ where
                 engine::Arrival::Rearm,
             )
         })?;
-        Ok(!unreadable)
+        if !unreadable {
+            return Ok(true);
+        }
+        let Some(rec) = refused else {
+            return Ok(false);
+        };
+        self.queue_forward(rec)?;
+        Ok(true)
     }
 }

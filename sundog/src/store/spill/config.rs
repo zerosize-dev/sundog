@@ -156,30 +156,66 @@ impl SpillConfig {
         self
     }
 
-    /// Whether a spilled entry drops its key from RAM, keeping a fixed-size
-    /// row with the key's hash and the entry's digest fingerprint in its
-    /// place. An entry with an expiry keeps its key in a cache that leaves
-    /// tombstones for expired entries. Default off; the
-    /// `spill-fingerprint-default` test feature turns it on. The layout is
-    /// fixed for the life of a tier. A warm reopen replays only a snapshot
-    /// written in the same layout: a setting changed between the close and
-    /// the open opens cold.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "only tests choose a layout other than the default"
-        )
-    )]
+    /// Whether a spilled entry drops its key and version from RAM, keeping a
+    /// fixed-size row with the key's hash, a fingerprint of the key and
+    /// version, the record's location and the expiry. Default `false`. No
+    /// value of the setting is invalid, and the layout is fixed for the life
+    /// of a tier. Nodes of one cluster may differ: the setting changes nothing
+    /// on the wire.
+    ///
+    /// **Which entries keep their keys.** In a `Mode::Replicated` or
+    /// `Mode::Distributed` cache whose resolver does not merge, an entry with
+    /// an expiry keeps its key and version in RAM, as with the setting off, so
+    /// the tombstone its expiry leaves never depends on the disk. Every other
+    /// spilled entry keeps none. [`crate::Cache::resident_bytes`] counts 41
+    /// bytes for such a row, and 58 for one whose TTL is longer than about
+    /// 49.7 days. A row a write, a promotion or an expiry leaves dead holds its
+    /// bytes until its region rotates.
+    ///
+    /// **Disk reads.** Without a key in RAM, an operation on a spilled key
+    /// reads its record to learn which key it names. A write, a remove, an
+    /// invalidation and a re-arm (`expire`, `touch`, `persist`) of the key read
+    /// it, as do `contains_key`, `contains_key_sync`, `ttl_of`, `explain`,
+    /// `keys` and `for_each_key`. `insert_sync`, `remove_sync`,
+    /// `contains_key_sync`, `ttl_of`, `keys` and `for_each_key` read on the
+    /// calling thread; the async calls read on a blocking thread. `get_sync`
+    /// answers a miss for a spilled entry with no read. `clear` and a bucket or
+    /// part state transfer read each spilled entry they cover twice, once for
+    /// its key and once to remove or send it. An anti-entropy listing of a
+    /// differing bucket and a whole-cache snapshot read it once.
+    /// `sundog_spill_reads_total` counts the reads that answer `get`,
+    /// `get_many`, a loader's disk check, peer fetches, pull-by-hash, fan-out
+    /// and state transfer.
+    ///
+    /// **A record that cannot be read.** This concerns an entry spilled without
+    /// its key; one that keeps its key behaves as with the setting off. A
+    /// damaged record drops its entry, with no tombstone, as with the setting
+    /// off. An I/O error keeps the entry. Then `contains_key`,
+    /// `contains_key_sync`, `ttl_of`, `keys` and `for_each_key` answer as if
+    /// the key were absent, and [`crate::Cache::clear`] removes every key it
+    /// can read and returns [`crate::CacheError::SpillUnreadable`]. A peer's
+    /// write, delete or invalidation, a loader fill, a reload and a re-arm
+    /// store nothing until a later read succeeds, except that in a
+    /// `Mode::Invalidation` cache a peer's message drops the entry. A write, a
+    /// delete or `invalidate_local` made on this node drops the disk copy and
+    /// applies. A drop of an unreadable row, by this node or by a peer's
+    /// message, cannot tell its key from another with the same 64-bit hash, so
+    /// it drops that one too.
+    ///
+    /// **Warm reopen.** The snapshot a clean close writes holds no key or
+    /// version in this layout. A reopen replays only a snapshot written in the
+    /// same layout: a setting changed between the close and the open opens
+    /// cold, reason `stale_snapshot`.
     #[must_use]
-    pub(crate) fn fingerprint_index(mut self, enabled: bool) -> Self {
+    pub fn fingerprint_index(mut self, enabled: bool) -> Self {
         self.fingerprint_index = enabled;
         self
     }
 
-    /// This config's [`SpillConfig::fingerprint_index`] setting.
+    /// This config's [`SpillConfig::fingerprint_index`] setting, default
+    /// `false`.
     #[must_use]
-    pub(crate) fn fingerprint_index_value(&self) -> bool {
+    pub fn fingerprint_index_value(&self) -> bool {
         self.fingerprint_index
     }
 

@@ -15,6 +15,11 @@
 //! through `SpillSink` individually; a write that never reaches
 //! `install` calls `SpillSink::abandon` to restore the victim's weight.
 //!
+//! With [`SpillConfig::fingerprint_index`](crate::SpillConfig::fingerprint_index)
+//! on, a spilled entry leaves no key or version in RAM, only its key's hash, a
+//! fingerprint of both and the record's location, so an operation on its key
+//! reads the record to learn which key it names.
+//!
 //! Spilling never changes what goes on the wire: a purely local
 //! representation choice for an already-accepted, versioned value, needing
 //! no `wire::PROTOCOL_VERSION` bump.

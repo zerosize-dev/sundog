@@ -975,7 +975,10 @@ where
         self.shard.contains_key(key).await
     }
 
-    /// [`Cache::contains_key`] without an async runtime.
+    /// [`Cache::contains_key`] without an async runtime. Under the spill
+    /// tier's fingerprint index, the record of a key spilled without one is
+    /// read on the calling thread, and a record that cannot be read answers
+    /// `false`.
     #[must_use]
     pub fn contains_key_sync(&self, key: &K) -> bool {
         self.shard.contains_key_sync(key)
@@ -993,7 +996,8 @@ where
     /// Bytes this node's live entries hold in memory, counted only when
     /// [`CacheBuilder::max_resident_bytes`] sets a ceiling and `None`
     /// without one: a fixed per-entry overhead plus each entry's heap-held
-    /// key and value bytes, a spilled entry counting only its key. The
+    /// key and value bytes, a spilled entry counting only its key, or 41
+    /// bytes where the spill tier's fingerprint index drops the key. The
     /// figure the ceiling is checked against, and a lower bound on the
     /// process memory the entries occupy.
     #[must_use]
@@ -1002,14 +1006,18 @@ where
     }
 
     /// A weakly consistent snapshot of this node's local live keys, not a
-    /// cluster view. O(entries).
+    /// cluster view. O(entries). Under the spill tier's fingerprint index,
+    /// the record of each key spilled without one is read on the calling
+    /// thread, and a key whose record cannot be read is left out, with one
+    /// warning that counts them.
     #[must_use]
     pub fn keys(&self) -> Vec<K> {
         self.shard.keys()
     }
 
     /// [`Cache::keys`] as a visitor: `f` runs once per local live key, never
-    /// under a lock, and no `Vec` of every key is built.
+    /// under a lock, and no `Vec` of every key is built. Reads the disk and
+    /// leaves keys out as [`Cache::keys`] does.
     pub fn for_each_key(&self, f: impl FnMut(K)) {
         self.shard.for_each_key(f);
     }
@@ -1375,16 +1383,24 @@ where
     /// for the record, as [`Cache::fetch`] does, and writes it to the owners.
     /// An entry kept here after an I/O error supersedes a re-arm made from an
     /// older record, as any later write does: the call returns `true` and the
-    /// entry is as it was. Other modes have no owner to ask and return `false`
-    /// for an entry spilled here that cannot be read. Under a
+    /// entry is as it was. Under the spill tier's fingerprint index, an entry
+    /// spilled without its key has no version in memory to compare, so a node
+    /// that owns the part and cannot read such an entry stores nothing,
+    /// forwards the re-armed record to the part's owners and returns `true`:
+    /// the entry here keeps its lifetime until it takes the record from the
+    /// forward or from anti-entropy once the disk reads again, and an entry
+    /// newer than that record supersedes it. Other modes have no owner to ask
+    /// and return `false` for an entry spilled here that cannot be read. Under a
     /// merging [`CacheBuilder::resolver`], the resolver sets the merged
     /// record's expiry: the `crate::crdt` resolvers keep the later of the two
     /// deadlines, an unset side deferring to the other, so `expire` extends a
     /// deadline and never shortens it, [`Cache::touch`] moves it to the
     /// default TTL from now when that is later, and [`Cache::persist`] leaves
-    /// it. An entry this node cannot read is not merged with the re-armed
-    /// record, so this node takes the re-arm's deadline, a shorter or an unset
-    /// one included, until it merges another owner's copy of the key.
+    /// it. With the fingerprint index off, an entry this node cannot read is
+    /// not merged with the re-armed record, so this node takes the re-arm's
+    /// deadline, a shorter or an unset one included, until it merges another
+    /// owner's copy of the key. With it on, the record is merged with such an
+    /// entry once the entry can be read.
     ///
     /// # Errors
     ///
@@ -1419,7 +1435,10 @@ where
 
     /// The remaining lifetime of `key`'s live entry in this node's copy,
     /// read like [`Cache::get_sync`]: `None` when this node holds no live
-    /// entry, and never a disk read. Takes no TTL and extends none.
+    /// entry, and no disk read. Under the spill tier's fingerprint index, the
+    /// record of a key spilled without one is read on the calling thread, and
+    /// a record that cannot be read answers `None`. Takes no TTL and extends
+    /// none.
     #[must_use]
     pub fn ttl_of(&self, key: &K) -> Option<Ttl> {
         self.shard.ttl_of(key)

@@ -64,8 +64,22 @@ pub(super) fn corrupt_on_disk(dir: &Path, value: &str) {
 /// A `Mode::Distributed` shard of `node`'s named `name`, holding one entry in
 /// RAM and spilling the rest under `dir`.
 pub(super) fn spilling_shard(name: &str, node: NodeId, dir: &Path) -> Shard<u32, String> {
+    let keyless = cfg!(feature = "spill-fingerprint-default");
+    spilling_shard_in(name, node, dir, keyless)
+}
+
+/// [`spilling_shard`] with its fingerprint index set to `keyless`.
+pub(super) fn spilling_shard_in(
+    name: &str,
+    node: NodeId,
+    dir: &Path,
+    keyless: bool,
+) -> Shard<u32, String> {
+    let spill = SpillConfig::new(dir, 1 << 20)
+        .region_bytes(4096)
+        .fingerprint_index(keyless);
     Shard::<u32, String>::new(SmolStr::new(name), Mode::distributed(), node, 1, None, None)
-        .with_spill(&SpillConfig::new(dir, 1 << 20).region_bytes(4096))
+        .with_spill(&spill)
         .expect("tier opens")
 }
 
@@ -802,6 +816,17 @@ fn ranks_ahead(owners: &[NodeId], b: NodeId, c: NodeId) -> bool {
 
 impl Donors {
     async fn start(name: &'static str, config: ClusterConfig, mode: Mode) -> Self {
+        let keyless = cfg!(feature = "spill-fingerprint-default");
+        Self::start_in(name, config, mode, keyless).await
+    }
+
+    /// [`Donors::start`] with `b`'s fingerprint index set to `keyless`.
+    async fn start_in(
+        name: &'static str,
+        config: ClusterConfig,
+        mode: Mode,
+        keyless: bool,
+    ) -> Self {
         let dir = spill_dir(name);
         let b = Cluster::builder(name)
             .seeds(std::iter::empty())
@@ -813,7 +838,11 @@ impl Donors {
             .cache::<u32, String>(name)
             .mode(mode)
             .max_capacity(1)
-            .spill(SpillConfig::new(&dir, 1 << 20).region_bytes(4096))
+            .spill(
+                SpillConfig::new(&dir, 1 << 20)
+                    .region_bytes(4096)
+                    .fingerprint_index(keyless),
+            )
             .open()
             .await
             .expect("b opens");
@@ -1268,15 +1297,28 @@ async fn only_donor_cannot_read_a_key_during_a_pull(name: &'static str, keyless:
 #[cfg(not(feature = "sim"))]
 #[tokio::test]
 async fn a_joiner_takes_a_key_its_first_donor_cannot_read_from_another_owner() {
+    first_donor_cannot_read_a_key("cache-it-unreadable-donor", false).await;
+}
+
+/// The same where the first donor keeps no key for a spilled entry.
+#[cfg(not(feature = "sim"))]
+#[tokio::test]
+async fn a_joiner_takes_a_key_its_first_donor_cannot_list_from_another_owner() {
+    first_donor_cannot_read_a_key("cache-it-unlisted-donor", true).await;
+}
+
+/// Runs a joiner whose first donor for a key cannot read it. `keyless` turns
+/// that donor's fingerprint index on.
+#[cfg(not(feature = "sim"))]
+async fn first_donor_cannot_read_a_key(name: &'static str, keyless: bool) {
     let recorder = DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
     let _guard = metrics::set_default_local_recorder(&recorder);
-    let name = "cache-it-unreadable-donor";
     let config = without_repair(patient_config());
     let mode = Mode::Distributed {
         owners: std::num::NonZeroU8::new(3).expect("three is not zero"),
     };
-    let donors = Donors::start(name, config.clone(), mode).await;
+    let donors = Donors::start_in(name, config.clone(), mode, keyless).await;
     let key = donors.spill_a_key_on_b().await;
     donors.cache_b.shard.debug_fail_spill_reads(true);
     let residency_c = donors
@@ -1322,14 +1364,25 @@ async fn a_joiner_takes_a_key_its_first_donor_cannot_read_from_another_owner() {
     assert_eq!(pull_timeouts(&seen, name), 0, "a pull lands");
     assert!(!donors.cache_b.shard.is_cold_part(part_of(key)));
     let key_bytes = encode_key(&key).expect("u32 encodes");
-    assert!(matches!(
-        donors.cache_b.shard.local_record(&key_bytes).1,
-        LocalRecord::Live { spilled: true, .. }
-    ));
+    assert_still_spilled_on(&donors.cache_b, &key_bytes, keyless);
 
     cache_a.close().await;
     a.shutdown().await;
     donors.down().await;
+}
+
+/// Asserts that `donor`, whose disk fails, still holds the spilled entry of
+/// `key_bytes`. With `keyless`, its fingerprint index keeps no key in memory,
+/// so the entry shows only once the disk reads again.
+fn assert_still_spilled_on(donor: &Cache<u32, String>, key_bytes: &bytes::Bytes, keyless: bool) {
+    if keyless {
+        assert_eq!(donor.shard.local_record(key_bytes).1, LocalRecord::Absent);
+        donor.shard.debug_fail_spill_reads(false);
+    }
+    assert!(matches!(
+        donor.shard.local_record(key_bytes).1,
+        LocalRecord::Live { spilled: true, .. }
+    ));
 }
 
 /// The exception to a donor holding a part back: with no other donor, a
@@ -1339,13 +1392,29 @@ async fn a_joiner_takes_a_key_its_first_donor_cannot_read_from_another_owner() {
 #[cfg(not(feature = "sim"))]
 #[tokio::test]
 async fn a_joiner_whose_only_donor_never_reads_a_key_serves_without_it_once_the_warm_up_gives_up() {
+    only_donor_never_reads_a_key("cache-it-unreadable-give-up", false).await;
+}
+
+/// The same where the donor keeps no key for a spilled entry.
+#[cfg(not(feature = "sim"))]
+#[tokio::test]
+async fn a_joiner_whose_only_donor_never_lists_a_key_serves_without_it_once_the_warm_up_gives_up() {
+    only_donor_never_reads_a_key("cache-it-unlisted-give-up", true).await;
+}
+
+/// Runs a joiner until its warm-up gives up on a donor that never reads one
+/// key. `keyless` turns the donor's fingerprint index on.
+#[cfg(not(feature = "sim"))]
+async fn only_donor_never_reads_a_key(name: &'static str, keyless: bool) {
     let recorder = DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
     let _guard = metrics::set_default_local_recorder(&recorder);
-    let name = "cache-it-unreadable-give-up";
     let dir = spill_dir(name);
     let config = patient_config();
-    let (b, cache_b, warmer) = warmed_lone_donor(name, &config, &dir).await;
+    let spill = SpillConfig::new(&dir, 1 << 20)
+        .region_bytes(4096)
+        .fingerprint_index(keyless);
+    let (b, cache_b, warmer) = warmed_lone_donor_over(name, &config, spill).await;
     let key = hold_spilled(&cache_b, b.node_id(), &[1, 2]).await[0];
     cache_b.shard.debug_fail_spill_reads(true);
     let _ = snapshotter.snapshot();
@@ -1376,10 +1445,7 @@ async fn a_joiner_whose_only_donor_never_reads_a_key_serves_without_it_once_the_
     assert_eq!(cache_a.get_sync(&key), None);
     assert_eq!(cache_a.fetch(&key).await.expect("local"), None);
     let key_bytes = encode_key(&key).expect("u32 encodes");
-    assert!(matches!(
-        cache_b.shard.local_record(&key_bytes).1,
-        LocalRecord::Live { spilled: true, .. }
-    ));
+    assert_still_spilled_on(&cache_b, &key_bytes, keyless);
 
     cache_a.close().await;
     cache_b.close().await;

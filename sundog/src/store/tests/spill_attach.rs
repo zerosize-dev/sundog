@@ -185,3 +185,43 @@ fn with_resolver_after_the_attach_updates_which_entries_keep_their_key() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// `Shard::with_spill` under `SpillConfig::fingerprint_index` opens a shard
+/// that keeps a row and no key for each spilled entry, and reads them back.
+#[tokio::test]
+async fn with_spill_attaches_a_cold_engine() {
+    let dir = spill_dir("with-spill-cold");
+    let cfg = spill::SpillConfig::new(&dir, 1 << 20)
+        .region_bytes(4096)
+        .fingerprint_index(true);
+    let shard = replicated("test-spill-attach-cold", 1)
+        .with_spill(&cfg)
+        .expect("the tier opens");
+    assert!(shard.engine.debug_cold_policy().is_some());
+
+    ShardOps::apply_remote_batch(&shard, puts(0..8, "v", hlc(10, 2))).await;
+    let rows = || -> usize {
+        (0..8u32)
+            .map(|key| {
+                let hash = engine::hash_key_bytes(&key_bytes(&key));
+                shard.engine.debug_cold_rows(hash).len()
+            })
+            .sum()
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while shard.engine.debug_pending_spill_weight() != 0 || rows() != 7 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "every eviction lands in a row: {} rows",
+            rows()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    for key in 0..8u32 {
+        assert_eq!(shard.get(&key).await.as_deref(), Some("v"), "key {key}");
+    }
+    assert_eq!(shard.entry_count().await, 8);
+    shard.close_spill();
+    let _ = std::fs::remove_dir_all(&dir);
+}

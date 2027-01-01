@@ -8,9 +8,10 @@ use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
 use super::fetch_many_driver::{Rig, view_of};
 use super::fetch_unreadable::{
     Pair, corrupt_on_disk, hold_spilled, keys_shared_with, leave_one_resident, spill_dir,
-    spilling_rig, spilling_shard, value_of,
+    spilling_rig, spilling_shard_in, value_of,
 };
 use super::*;
+use crate::hlc::Hlc;
 use crate::store::FanOutItem;
 
 const LIFE: Duration = Duration::from_secs(60);
@@ -131,6 +132,17 @@ impl HandFed {
         config: ClusterConfig,
         shape: impl FnOnce(Shard<u32, String>) -> Shard<u32, String>,
     ) -> Self {
+        let keyless = cfg!(feature = "spill-fingerprint-default");
+        Self::start_in(name, config, keyless, shape).await
+    }
+
+    /// [`HandFed::start_with`] with `a`'s fingerprint index set to `keyless`.
+    async fn start_in(
+        name: &'static str,
+        config: ClusterConfig,
+        keyless: bool,
+        shape: impl FnOnce(Shard<u32, String>) -> Shard<u32, String>,
+    ) -> Self {
         let a = Cluster::builder(name)
             .seeds(std::iter::empty())
             .config(config.clone())
@@ -165,7 +177,7 @@ impl HandFed {
         ));
         let keys = keys_shared_with(&view, peer_b.node, 4);
         let dir = spill_dir(name);
-        let shard = shape(spilling_shard(name, a.node_id(), &dir));
+        let shard = shape(spilling_shard_in(name, a.node_id(), &dir, keyless));
         let (cache_a, residency_a, views_a) = cache_over(&a, shard, &view);
         let spilled = hold_spilled(&cache_a, a.node_id(), &keys).await;
         for &key in &keys {
@@ -200,7 +212,9 @@ async fn a_rearm_of_a_spilled_key_this_owner_cannot_read_is_made_from_the_other_
     let recorder = DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
     let _guard = metrics::set_default_local_recorder(&recorder);
-    let pair = HandFed::start("cache-it-rearm-from-owner").await;
+    // The re-arm is applied to this node's own entry, which keeps its key.
+    let config = without_repair(patient_config());
+    let pair = HandFed::start_in("cache-it-rearm-from-owner", config, false, |shard| shard).await;
     let cache_a = &pair.cache_a;
     let [expired, touched, persisted] = pair.spilled[..] else {
         panic!("three keys spill: {:?}", pair.spilled);
@@ -226,6 +240,108 @@ async fn a_rearm_of_a_spilled_key_this_owner_cannot_read_is_made_from_the_other_
     assert_eq!(read_counters(&snapshotter), spill_reads("io_error", 6));
 
     cache_a.shard.debug_fail_spill_reads(false);
+    for key in [expired, touched, persisted] {
+        assert_eq!(cache_a.get(&key).await, Some(held_by_b(key)));
+    }
+    pair.down().await;
+}
+
+/// The records forwarded since the last call, which are all that is queued.
+fn forwards(cache: &Cache<u32, String>) -> Vec<WireRecord> {
+    cache
+        .shard
+        .fan_out_queue()
+        .drain()
+        .into_iter()
+        .map(|item| match item {
+            FanOutItem::Forward(rec) => rec,
+            other => panic!("only forwards are queued: {other:?}"),
+        })
+        .collect()
+}
+
+/// Runs `records`, drained from `a`'s fan-out queue as forwards of the cache
+/// `name`, through one pass of `a`'s fan-out.
+async fn fan_out(pair: &HandFed, name: &str, records: Vec<WireRecord>) {
+    crate::cluster::fan_out::fan_out_batch(
+        &pair.cache_a.shard,
+        &pair.a,
+        &SmolStr::new(name),
+        Mode::distributed(),
+        records.into_iter().map(FanOutItem::Forward).collect(),
+    )
+    .await;
+}
+
+/// The version `cache`'s shard stores for `key`, read without a promotion.
+fn stored_version(cache: &Cache<u32, String>, key: u32) -> Hlc {
+    let key_bytes = encode_key(&key).expect("u32 encodes");
+    match cache.shard.local_record(&key_bytes).1 {
+        LocalRecord::Live { version, .. } => version,
+        other => panic!("key {key} is live: {other:?}"),
+    }
+}
+
+/// With no key or version in memory this owner cannot order the re-armed
+/// record against its unreadable entry, so it keeps the entry and forwards the
+/// record: the other owner takes the lifetime at once, and this node takes the
+/// record once its disk reads again.
+#[tokio::test]
+async fn a_rearm_of_a_spilled_key_this_owner_cannot_order_is_forwarded_to_the_owners() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let config = without_repair(patient_config());
+    let pair = HandFed::start_in("cache-it-rearm-forwarded", config, true, |shard| shard).await;
+    let (cache_a, cache_b) = (&pair.cache_a, &pair.cache_b);
+    let [expired, touched, persisted] = pair.spilled[..] else {
+        panic!("three keys spill: {:?}", pair.spilled);
+    };
+    let before: Vec<Hlc> = pair
+        .spilled
+        .iter()
+        .map(|&key| stored_version(cache_a, key))
+        .collect();
+    cache_a.shard.debug_fail_spill_reads(true);
+    assert_eq!(queued(cache_a), Vec::<u32>::new());
+    let _ = read_counters(&snapshotter);
+
+    let mut records = Vec::new();
+    for (key, method) in [(expired, 0), (touched, 1), (persisted, 2)] {
+        let answered = match method {
+            0 => cache_a.expire(&key, LIFE).await,
+            1 => cache_a.touch(&key).await,
+            _ => cache_a.persist(&key).await,
+        };
+        assert!(answered.expect("b answers"), "key {key}");
+        let mut forwarded = forwards(cache_a);
+        assert_eq!(forwarded.len(), 1, "key {key}");
+        records.append(&mut forwarded);
+    }
+    // Two looks for each re-arm, and no read by the owner ask.
+    assert_eq!(read_counters(&snapshotter), spill_reads("io_error", 6));
+
+    // While the read fails, the fan-out's apply here is refused, and `b` takes
+    // each record.
+    fan_out(&pair, "cache-it-rearm-forwarded", records.clone()).await;
+    wait_until(CONVERGE, "b takes the lifetimes", async || {
+        matches!(cache_b.ttl_of(&expired), Some(Ttl::Remaining(left)) if left <= LIFE)
+            && cache_b.ttl_of(&touched) == Some(Ttl::Never)
+            && cache_b.ttl_of(&persisted) == Some(Ttl::Never)
+    })
+    .await;
+
+    cache_a.shard.debug_fail_spill_reads(false);
+    for (&key, &version) in pair.spilled.iter().zip(&before) {
+        assert_eq!(stored_version(cache_a, key), version, "key {key}");
+        assert_eq!(cache_a.ttl_of(&key), Some(Ttl::Never), "key {key}");
+    }
+    // The fan-out applies each record here too, as this node owns the part.
+    fan_out(&pair, "cache-it-rearm-forwarded", records).await;
+    assert!(matches!(
+        cache_a.ttl_of(&expired),
+        Some(Ttl::Remaining(left)) if left <= LIFE
+    ));
     for key in [expired, touched, persisted] {
         assert_eq!(cache_a.get(&key).await, Some(held_by_b(key)));
     }
@@ -363,6 +479,20 @@ async fn read_into_ram(cache: &Cache<u32, String>, key: u32) {
 /// the other owner is asked, with no further read of this node's copy.
 #[tokio::test]
 async fn a_rearm_whose_copy_turns_unreadable_after_it_answers_asks_the_other_owner() {
+    copy_turns_unreadable("cache-it-rearm-turns-unreadable", false).await;
+}
+
+/// The same where this node keeps no key for a spilled entry, so the owner's
+/// record is forwarded and this node's entry stays as it was.
+#[tokio::test]
+async fn a_rearm_whose_copy_turns_unorderable_after_it_answers_forwards_the_owners_record() {
+    copy_turns_unreadable("cache-it-rearm-turns-unorderable", true).await;
+}
+
+/// Runs a re-arm whose copy turns unreadable once it has answered the owner
+/// ask. `keyless` turns this node's fingerprint index on.
+#[allow(clippy::too_many_lines, reason = "one walk-through of one re-arm")]
+async fn copy_turns_unreadable(name: &'static str, keyless: bool) {
     let recorder = DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
     let _guard = metrics::set_default_local_recorder(&recorder);
@@ -371,7 +501,7 @@ async fn a_rearm_whose_copy_turns_unreadable_after_it_answers_asks_the_other_own
     let config = without_repair(patient_config().with(|c| c.fetch_timeout = CONVERGE));
     // One queued write fills `a`'s fan-out queue, and a re-arm waits for room
     // in it before it reads.
-    let pair = HandFed::start_with("cache-it-rearm-turns-unreadable", config, |shard| {
+    let pair = HandFed::start_in(name, config, keyless, |shard| {
         shard
             .with_fan_out_backlog_capacity(1)
             .with_fan_out_wait_timeout(CONVERGE)
@@ -396,6 +526,7 @@ async fn a_rearm_whose_copy_turns_unreadable_after_it_answers_asks_the_other_own
     pair.residency_a.mark_cold(&[part_of(key)]);
     assert_eq!(queued(cache_a), Vec::<u32>::new());
 
+    let version;
     let got = {
         let mut rearm = std::pin::pin!(cache_a.expire(&key, LIFE));
         assert!(
@@ -445,6 +576,7 @@ async fn a_rearm_whose_copy_turns_unreadable_after_it_answers_asks_the_other_own
             cache_a.shard.debug_pending_spill_weight() == 0 && is_spilled(cache_a, key)
         })
         .await;
+        version = keyless.then(|| stored_version(cache_a, key));
         cache_a.shard.debug_fail_spill_reads(true);
         cache_b
             .insert_with_ttl(key, held_by_b(key), Duration::from_secs(600))
@@ -458,7 +590,23 @@ async fn a_rearm_whose_copy_turns_unreadable_after_it_answers_asks_the_other_own
     assert!(got.expect("b answers"));
     // Two looks by the re-arm, and no read by the owner ask that follows.
     assert_eq!(read_counters(&snapshotter), spill_reads("io_error", 2));
-    assert_eq!(queued(cache_a), [key]);
+    if keyless {
+        let records = forwards(cache_a);
+        assert_eq!(records.len(), 1);
+        cache_a.shard.debug_fail_spill_reads(false);
+        assert_eq!(Some(stored_version(cache_a, key)), version);
+        assert_eq!(cache_a.ttl_of(&key), Some(Ttl::Never));
+        // One pass of the fan-out takes the forward both here and to `b`.
+        fan_out(&pair, name, records).await;
+        wait_until(
+            CONVERGE,
+            "b takes the lifetime",
+            async || matches!(cache_b.ttl_of(&key), Some(Ttl::Remaining(left)) if left <= LIFE),
+        )
+        .await;
+    } else {
+        assert_eq!(queued(cache_a), [key]);
+    }
     assert!(
         matches!(cache_a.ttl_of(&key), Some(Ttl::Remaining(left)) if left <= LIFE),
         "{:?}",

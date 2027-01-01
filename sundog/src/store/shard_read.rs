@@ -413,7 +413,8 @@ where
     /// currently-spilled entry counts as present with zero disk reads:
     /// existence doesn't need the value bytes. Under the spill tier's
     /// fingerprint index, which keeps no key for a spilled entry, the record
-    /// of such a key is read on a blocking thread to verify the key.
+    /// of such a key is read on a blocking thread to verify the key, and a
+    /// record that cannot be read answers `false`.
     pub async fn contains_key(&self, key: &K) -> bool {
         #[cfg(feature = "spill")]
         if let Some(found) = self.contains_cold_key(key).await {
@@ -426,7 +427,8 @@ where
     /// a currently-spilled entry as [`Shard::contains_key`] does, with zero
     /// disk reads: existence doesn't need the value bytes. Under the spill
     /// tier's fingerprint index, the record of a key spilled without one is
-    /// read on the calling thread.
+    /// read on the calling thread, and a record that cannot be read answers
+    /// `false`.
     #[must_use]
     pub fn contains_key_sync(&self, key: &K) -> bool {
         self.engine.contains_key(key, self.now_ms())
@@ -468,14 +470,18 @@ where
 
     /// A weakly consistent, point-in-time snapshot of this node's local live
     /// keys. Not a cluster view, and gives no guarantee about a key
-    /// inserted concurrently with the scan. Cost is O(entries).
+    /// inserted concurrently with the scan. Cost is O(entries). Under the
+    /// spill tier's fingerprint index, the record of each key spilled without
+    /// one is read on the calling thread, and a key whose record cannot be
+    /// read is left out, with one warning that counts them.
     #[must_use]
     pub fn keys(&self) -> Vec<K> {
         self.engine.keys(self.now_ms())
     }
 
     /// [`Shard::keys`] as a visitor: `f` runs once per local live key, never
-    /// under a stripe lock, and no `Vec` of every key is built.
+    /// under a stripe lock, and no `Vec` of every key is built. Reads the disk
+    /// and leaves keys out as [`Shard::keys`] does.
     pub fn for_each_key(&self, f: impl FnMut(K)) {
         self.engine.for_each_key(self.now_ms(), f);
     }

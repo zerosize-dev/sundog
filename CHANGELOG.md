@@ -7,6 +7,27 @@ All notable changes to this project are documented in this file. Format follows
 
 ### Added
 
+- **The spill tier takes an opt-in fingerprint index.**
+  `SpillConfig::fingerprint_index(true)` keeps no key or version in RAM for a
+  spilled entry, only a fixed-size row with the key's hash, a fingerprint of
+  the key and version, the record's location and the expiry. Default off, and
+  with it off the tier, the snapshot and the wire are unchanged. An entry with
+  an expiry keeps its key in a `Replicated` or `Distributed` cache whose
+  resolver does not merge. With it on, writes, removes and invalidations of a
+  spilled key read its record; `contains_key_sync`, `ttl_of`, `keys` and
+  `for_each_key` read the disk on the calling thread; and a failed disk read
+  leaves a peer's write unapplied until a later read succeeds (a
+  `Mode::Invalidation` cache drops the entry instead). A warm reopen
+  replays only a snapshot written with the same setting. See the
+  `SpillConfig::fingerprint_index` rustdoc for the full contract. The library
+  gains `SpillConfig::fingerprint_index` and
+  `SpillConfig::fingerprint_index_value`.
+- **`CacheError::SpillUnreadable`.** `clear` returns it, with the fingerprint
+  index on, when the records naming some spilled keys cannot be read. Every
+  key it can read is removed.
+- **`BatchApplied::unreadable`** counts the records of a batch stored nowhere
+  because the stored record of their key cannot be read. They are not among
+  `accepted`.
 - **Forwarded writes are acknowledged and resent.** A `Mode::Distributed` node
   that writes a key it does not own retains a copy in memory, at most 65,536
   records and 32 MiB per shard, counting each record's key, value and 128 bytes,

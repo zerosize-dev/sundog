@@ -5,7 +5,7 @@ use super::cold::Rig;
 use super::*;
 use crate::store::engine::cold_list::Resolved;
 use crate::store::now_ms;
-use crate::store::shard_cold::list_cold;
+use crate::store::shard_cold::{ColdUse, list_cold};
 use crate::store::spill::Unreadable;
 
 fn part_of(key: u32) -> PartId {
@@ -154,6 +154,7 @@ async fn a_moved_row_does_not_list_a_resident_key_of_its_hash_twice() {
         "cold-resident-twice",
         listed,
         now_ms(),
+        ColdUse::Listing,
         |hash| PartId::from_hash(hash).bucket(),
     )
     .await;

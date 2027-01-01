@@ -143,11 +143,10 @@ jobs:
       # over.
       - name: cargo test (spill,prometheus features)
         run: cargo test --package sundog --features spill,prometheus
-      # The spill suites with every tier keeping a fingerprint for a spilled
+      # The whole package with every tier keeping a fingerprint for a spilled
       # entry.
       - name: cargo test (spill-fingerprint-default feature)
-        run: >-
-          cargo test --package sundog --features spill,prometheus,spill-fingerprint-default --lib -- store::tests store::engine::tests::spill_payload store::engine::tests::expiry_tombstone store::spill
+        run: cargo test --package sundog --features spill,prometheus,spill-fingerprint-default
 
   # Container-backed multi-node suite, exclusively through the `rightsize`
   # crate — no docker CLI, no bollard. Separate job because it needs the
