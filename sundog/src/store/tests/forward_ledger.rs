@@ -1369,13 +1369,39 @@ async fn a_resend_into_a_part_still_pulling_is_stored_until_its_delete_arrives()
 }
 
 #[test]
-fn every_entry_of_a_key_with_an_unread_record_is_unread() {
+fn a_put_shares_its_keys_unread_mark_and_a_delete_stands_alone() {
     let entry =
         |key: &'static str, wall_ms| (hlc(wall_ms, 1), Bytes::from_static(key.as_bytes()), true);
     let noted = [entry("a", 1), entry("b", 2), entry("a", 3)];
+    let puts = [false; 3];
     assert_eq!(
-        unread_entries(&noted, &[false, false, true]),
+        unread_entries(&noted, &puts, &[false, false, true]),
         [true, false, true]
     );
-    assert_eq!(unread_entries(&noted, &[false; 3]), [false; 3]);
+    assert_eq!(unread_entries(&noted, &puts, &[false; 3]), [false; 3]);
+    // A put, then a delete of its key: the refused put counts, the delete
+    // does not.
+    assert_eq!(
+        unread_entries(&noted, &[false, false, true], &[true, false, false]),
+        [true, false, false]
+    );
+    // A delete, then a put of its key: neither borrows the other's mark.
+    assert_eq!(
+        unread_entries(&noted, &[true, false, false], &[false; 3]),
+        [false; 3]
+    );
+    assert_eq!(
+        unread_entries(&noted, &[true, false, false], &[false, false, true]),
+        [false, false, true]
+    );
+    // A put after the delete is outside the run the leading put stands for.
+    let noted = [entry("a", 1), entry("a", 2), entry("a", 3)];
+    assert_eq!(
+        unread_entries(&noted, &[false, true, false], &[true, false, false]),
+        [true, false, false]
+    );
+    assert_eq!(
+        unread_entries(&noted, &[false, true, false], &[false, false, true]),
+        [false, false, true]
+    );
 }

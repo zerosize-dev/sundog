@@ -116,20 +116,28 @@ pub(super) enum OnFailedRead {
     /// The row stays and nothing is stored: the write cannot be ordered
     /// against a version that is not read.
     Refuse,
-    /// The row is dropped, as a damaged record's is, and the write applies.
+    /// The row is dropped, as a damaged record's is, and the write or delete
+    /// applies.
     DropRow,
 }
 
-/// What a batch does with a failed read, by who asks. This node's own write
-/// supersedes the stored copy, and a `Mode::Invalidation`
-/// cache (`drops_on_peer_failure`) drops it for a peer too: a lost cached copy
-/// is a miss and a kept one can be stale. Every other peer arrival keeps the
-/// row, as a re-arm does, which carries an older copy. Pure; unit tested
-/// directly.
-pub(super) const fn on_failed_read(arrival: Arrival, drops_on_peer_failure: bool) -> OnFailedRead {
+/// What a batch does with a failed read, by who asks and what arrives. This
+/// node's own write supersedes the stored copy. A delete drops the entry
+/// whoever makes it (`tombstone`): a miss is safe and a deleted value served
+/// again is not, and a newer value another owner holds outvotes the tombstone
+/// and comes back by repair. A `Mode::Invalidation` cache
+/// (`drops_on_peer_failure`) drops the copy for any peer arrival: a lost
+/// cached copy is a miss and a kept one can be stale. Every other peer arrival
+/// keeps the row, and so does a re-arm, whatever it carries, since it brings
+/// an older copy. Pure; unit tested directly.
+pub(super) const fn on_failed_read(
+    arrival: Arrival,
+    drops_on_peer_failure: bool,
+    tombstone: bool,
+) -> OnFailedRead {
     match arrival {
         Arrival::Local => OnFailedRead::DropRow,
-        Arrival::Peer if drops_on_peer_failure => OnFailedRead::DropRow,
+        Arrival::Peer if drops_on_peer_failure || tombstone => OnFailedRead::DropRow,
         Arrival::Peer | Arrival::Rearm => OnFailedRead::Refuse,
     }
 }

@@ -569,18 +569,20 @@ what a `SpillConfig::fingerprint_index` setting changed since the close reports.
 ### A spilled record cannot be read
 
 Under the spill tier's fingerprint index, a node that cannot read the record of
-a spilled key cannot tell which version it holds. A peer's write or delete for
-it is then not stored, except in a `Mode::Invalidation` cache, which drops the
-entry. The first such refusal in each cache logs at `warn` `sundog spill: a
+a spilled key cannot tell which version it holds. A peer's write for it is then
+not stored, except in a `Mode::Invalidation` cache, which drops the entry. The
+first such refusal in each cache logs at `warn` `sundog spill: a
 write is not stored because the record of the stored value cannot be read, so
 the two cannot be ordered. A sender that keeps the record sends it again`, and
 every later one logs at `debug` `sundog spill: a write is not stored: the stored
 record cannot be read`. Both carry the `cache` and the write's `origin`.
 
-A peer's invalidation drops the entry in every mode, as a write or delete made
-on the node and `invalidate_local` do. Each entry one of these drops logs at
-`warn` `sundog spill: a stored record cannot be read; the entry is dropped`. An
-entry past its expiry or idle is removed with neither line.
+A delete drops the entry, whether the node or a peer makes it, and so do a
+peer's invalidation in every mode, a write made on the node and
+`invalidate_local`. Each entry one of these drops logs at `warn`
+`sundog spill: a stored record cannot be read; the entry is dropped`. An
+entry past its expiry or idle is removed with neither line. A peer's delete
+already past its retention is ignored: it drops nothing and logs neither line.
 
 `keys`, `for_each_key` and an anti-entropy listing that meet such a record leave
 its key out and warn `sundog spill: stored records cannot be read; their keys
@@ -598,8 +600,8 @@ Check the disk of the node that logs these. The failed reads of the calls that
 `sundog_spill_reads_total` counts raise its `outcome="io_error"`. The reads a
 write makes are not counted there, so a node that only refuses writes shows the
 log line and no rise in the counter. The refusals last until a read succeeds,
-the entry expires or goes idle, or the ring reclaims the region. A write or
-delete made on the node itself drops the unreadable copy and applies.
+the entry expires or goes idle, or the ring reclaims the region. A delete, or a
+write made on the node itself, drops the unreadable copy and applies.
 
 ## Restarting and upgrading
 

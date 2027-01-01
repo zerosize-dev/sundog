@@ -16,10 +16,12 @@ All notable changes to this project are documented in this file. Format follows
   resolver does not merge. With it on, writes, removes and invalidations of a
   spilled key read its record; `contains_key_sync`, `ttl_of`, `keys` and
   `for_each_key` read the disk on the calling thread; and a failed disk read
-  leaves a peer's write or delete unapplied until a later read succeeds (a
-  `Mode::Invalidation` cache drops the entry instead). A write or delete made
-  on the node, `invalidate_local` and a peer's invalidation drop the unreadable
-  entry, and an entry past its expiry or idle is removed. A warm reopen
+  leaves a peer's write unapplied until a later read succeeds (a
+  `Mode::Invalidation` cache drops the entry instead). A delete, made on the
+  node or by a peer, a write made on the node, `invalidate_local` and a peer's
+  invalidation drop the unreadable entry, and an entry past its expiry or idle
+  is removed. A peer's delete already past its retention is ignored and drops
+  nothing. A warm reopen
   replays only a snapshot written with the same setting. See the
   `SpillConfig::fingerprint_index` rustdoc for the full contract. The library
   gains `SpillConfig::fingerprint_index` and
@@ -36,9 +38,9 @@ All notable changes to this project are documented in this file. Format follows
   `Cache::explain` reports a spilled key whose record cannot be read as
   `LocalRecord::Unreadable`, predicts that a `Mode::Distributed` fetch asks the
   other owners, and that a peer's fetch is declined.
-- **`BatchApplied::unreadable`** counts the records of a batch stored nowhere
+- **`BatchApplied::unreadable`** counts the writes of a batch stored nowhere
   because the stored record of their key cannot be read. They are not among
-  `accepted`.
+  `accepted`. A delete is not among them: it drops the entry and is accepted.
 - **Forwarded writes are acknowledged and resent.** A `Mode::Distributed` node
   that writes a key it does not own retains a copy in memory, at most 65,536
   records and 32 MiB per shard, counting each record's key, value and 128 bytes,

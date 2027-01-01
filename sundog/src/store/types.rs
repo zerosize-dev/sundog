@@ -215,10 +215,10 @@ pub struct BatchApplied {
     /// and not a tombstone already past its retention. A record an older
     /// version of which the shard already holds is still taken in.
     pub accepted: usize,
-    /// Records stored nowhere because the stored record of their key cannot
+    /// Writes stored nowhere because the stored record of their key cannot
     /// be read, so they could not be ordered against it. Not among
-    /// `accepted`. A tombstone already past its retention is not among these
-    /// either.
+    /// `accepted`. A delete is not among these: it drops the entry and is
+    /// taken in, or, already past its retention, is ignored.
     pub unreadable: usize,
 }
 

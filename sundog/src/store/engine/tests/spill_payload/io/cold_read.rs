@@ -528,16 +528,28 @@ fn apply_if_current_thaws_a_cold_row_and_settles_it_on_every_path() {
 }
 
 #[test]
-fn on_failed_read_drops_only_for_local_writes_and_invalidation_caches() {
-    for (arrival, drops, want) in [
-        (Arrival::Local, false, OnFailedRead::DropRow),
-        (Arrival::Local, true, OnFailedRead::DropRow),
-        (Arrival::Peer, false, OnFailedRead::Refuse),
-        (Arrival::Peer, true, OnFailedRead::DropRow),
-        (Arrival::Rearm, false, OnFailedRead::Refuse),
-        (Arrival::Rearm, true, OnFailedRead::Refuse),
+fn on_failed_read_drops_for_local_writes_deletes_and_invalidation_caches() {
+    use OnFailedRead::{DropRow, Refuse};
+
+    for (arrival, drops, tombstone, want) in [
+        (Arrival::Local, false, false, DropRow),
+        (Arrival::Local, false, true, DropRow),
+        (Arrival::Local, true, false, DropRow),
+        (Arrival::Local, true, true, DropRow),
+        (Arrival::Peer, false, false, Refuse),
+        (Arrival::Peer, false, true, DropRow),
+        (Arrival::Peer, true, false, DropRow),
+        (Arrival::Peer, true, true, DropRow),
+        (Arrival::Rearm, false, false, Refuse),
+        (Arrival::Rearm, false, true, Refuse),
+        (Arrival::Rearm, true, false, Refuse),
+        (Arrival::Rearm, true, true, Refuse),
     ] {
-        assert_eq!(on_failed_read(arrival, drops), want, "{arrival:?} {drops}");
+        assert_eq!(
+            on_failed_read(arrival, drops, tombstone),
+            want,
+            "{arrival:?} drops={drops} tombstone={tombstone}"
+        );
     }
 }
 

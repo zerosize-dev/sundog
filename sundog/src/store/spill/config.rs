@@ -197,16 +197,20 @@ impl SpillConfig {
     /// an entry past its expiry or idle. [`crate::Cache::clear`] removes every
     /// key it can read and returns [`crate::CacheError::SpillUnreadable`] for
     /// the entries it finds damaged or cannot read. A peer's
-    /// write or delete, a loader fill, a reload and a re-arm store nothing
-    /// until a later read succeeds, except that in a `Mode::Invalidation`
-    /// cache a peer's message drops the entry. A peer's invalidation drops the
-    /// entry in every mode, since a miss is safe and a superseded value is
-    /// not. A write, a delete or `invalidate_local` made on this node drops
-    /// the disk copy and applies. A drop of an unreadable row cannot tell its
-    /// key from another with the same 64-bit hash, so it drops that one too.
+    /// write, a loader fill, a reload and a re-arm store nothing until a later
+    /// read succeeds, except that in a `Mode::Invalidation` cache a peer's
+    /// message drops the entry. A delete drops the entry whoever makes it,
+    /// and a peer's is stored as its tombstone and counted as applied, since a
+    /// miss is safe and a deleted value served again is not; one already past
+    /// its retention is ignored and drops nothing. A peer's
+    /// invalidation drops the entry in every mode, since a miss is safe and a
+    /// superseded value is not. A write or `invalidate_local` made on this
+    /// node drops the disk copy and applies. A drop of an unreadable row
+    /// cannot tell its key from another with the same 64-bit hash, so it drops
+    /// that one too.
     /// An entry past its expiry or idle whose record cannot be read is removed,
-    /// as a sweep removes it, by the write, fill, invalidation or re-arm that
-    /// meets it.
+    /// as a sweep removes it, by the write, delete, fill, invalidation or
+    /// re-arm that meets it.
     ///
     /// **Warm reopen.** The snapshot a clean close writes holds no key or
     /// version in this layout. A reopen replays only a snapshot written in the

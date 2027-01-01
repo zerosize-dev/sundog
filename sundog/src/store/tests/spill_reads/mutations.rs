@@ -19,6 +19,7 @@ use super::unreadable::Warnings;
 use super::*;
 use crate::cluster::state_transfer::{DonorResult, pull_buckets_from_donor};
 use crate::error::CodecError;
+use crate::explain::LocalRecord;
 use crate::net::{AckVeto, BucketStreamItem};
 use crate::store::engine::{ColdRead, stripe_index_from_hash};
 use crate::store::load::Fill;
@@ -321,17 +322,16 @@ async fn a_delete_with_a_failing_read_drops_the_row() {
 }
 
 #[tokio::test]
-async fn a_peer_tombstone_with_a_failing_read_keeps_the_row_and_an_invalidate_drops_it() {
-    let (shard, dir) = cold_shard("mut-peer-failing", 0);
-    spill_all(&shard, [1]).await;
+async fn a_peer_tombstone_with_a_failing_read_drops_the_row_as_an_invalidate_does() {
+    let (shard, dir) = cold_shard_in("mut-peer-failing", Mode::Replicated, 0);
+    spill_all(&shard, [1, 2]).await;
     let held = row(&shard, 1).expect("a row");
 
     tier(&shard).fail_next_reads(1);
-    let applied =
-        ShardOps::apply_remote_batch_counted(&*shard, vec![peer_removal(1, stale())]).await;
+    let put = peer_put(1, &"theirs".to_string(), newer());
+    let applied = ShardOps::apply_remote_batch_counted(&*shard, vec![put]).await;
     assert_eq!((applied.accepted, applied.unreadable), (0, 1));
-    assert_eq!(row(&shard, 1), Some(held));
-    assert_counts(&shard, 1);
+    assert_eq!(row(&shard, 1), Some(held), "a put leaves the row");
     assert_eq!(shard.get(&1).await, Some(value(1)), "the kept row serves");
     settled(&shard).await;
     assert!(row(&shard, 1).is_some(), "the entry is on disk");
@@ -341,8 +341,7 @@ async fn a_peer_tombstone_with_a_failing_read_keeps_the_row_and_an_invalidate_dr
 
     assert_eq!(row(&shard, 1), None, "a miss is safe, a stale value is not");
     assert_eq!(shard.engine.tombstone_count(), 0);
-    assert_eq!(shard.engine.debug_spill_entries_count(), 0);
-    assert_counts(&shard, 0);
+    assert_counts(&shard, 1);
     let event = events.try_recv().expect("the drop is announced");
     assert!(
         matches!(
@@ -355,7 +354,118 @@ async fn a_peer_tombstone_with_a_failing_read_keeps_the_row_and_an_invalidate_dr
         "{event:?}"
     );
     assert_eq!(shard.get(&1).await, None);
+
+    // Older than the stored version, which is not read.
+    let delete = peer_removal(2, stale());
+    tier(&shard).fail_next_reads(1);
+    let applied = ShardOps::apply_remote_batch_counted(&*shard, vec![delete.clone()]).await;
+
+    assert_eq!((applied.accepted, applied.unreadable), (1, 0));
+    assert_eq!(row(&shard, 2), None);
+    assert_eq!(shard.engine.tombstone_count(), 1);
+    assert_eq!(shard.engine.debug_spill_entries_count(), 0);
+    assert_counts(&shard, 0);
+    let event = events.try_recv().expect("the delete is announced");
+    assert!(
+        matches!(
+            event,
+            Event::Removed {
+                key: 2,
+                origin: Origin::Remote(node)
+            } if node == delete.ver.node
+        ),
+        "{event:?}"
+    );
+    assert_eq!(shard.get(&2).await, None);
+    let kb = key_bytes(&2u32);
+    assert!(matches!(
+        shard.local_record(&kb).1,
+        LocalRecord::Tombstone { version } if version == delete.ver
+    ));
+    let listed = ShardOps::bucket_entries(&*shard, bucket_of(&kb)).await;
+    assert!(
+        listed
+            .iter()
+            .any(|entry| entry.key == kb && entry.version == delete.ver),
+        "{listed:?}"
+    );
+    assert_eq!(
+        ShardOps::records_for(&*shard, vec![kb]).await,
+        std::slice::from_ref(&delete),
+        "anti-entropy offers the delete"
+    );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_forwarded_delete_with_a_failing_read_is_answered_as_settled() {
+    let (shard, dir) = cold_shard_in("mut-forward-delete", Mode::Replicated, 0);
+    spill_all(&shard, [1]).await;
+    let delete = peer_removal(1, newer());
+
+    tier(&shard).fail_reads(true);
+    let said =
+        ShardOps::apply_forward_run_settling(&*shard, vec![delete.clone()], Vec::new()).await;
+    tier(&shard).fail_reads(false);
+
+    assert_eq!(said.settled, vec![delete.ver]);
+    assert_eq!(said.refused, Vec::<Hlc>::new());
+    assert_eq!(row(&shard, 1), None);
+    assert_eq!(shard.get(&1).await, None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn each_record_of_a_batch_over_an_unreadable_row_is_counted_by_its_own_kind() {
+    let base = ahead_ms();
+    let put = |wall: u64| peer_put(1, &format!("put-{wall}"), hlc(base + wall, 2));
+    let delete = |wall: u64| peer_removal(1, hlc(base + wall, 2));
+    // Each batch, then what is accepted and unread, which records are
+    // answered and what the key reads as.
+    let cases = [
+        ("put-delete", vec![put(1), delete(2)], (1, 1), vec![2], None),
+        (
+            "delete-put",
+            vec![delete(1), put(2)],
+            (2, 0),
+            vec![1, 2],
+            Some(2),
+        ),
+        (
+            "put-delete-put",
+            vec![put(1), delete(2), put(3)],
+            (2, 1),
+            vec![2, 3],
+            Some(3),
+        ),
+    ];
+    for (label, batch, counts, answered, reads) in cases {
+        for forwarded in [false, true] {
+            let name = format!("mut-batch-{label}-{forwarded}");
+            let (shard, dir) = cold_shard_in(&name, Mode::Replicated, 0);
+            spill_all(&shard, [1]).await;
+            tier(&shard).fail_reads(true);
+
+            if forwarded {
+                let said =
+                    ShardOps::apply_forward_run_settling(&*shard, batch.clone(), Vec::new()).await;
+                let want: Vec<Hlc> = answered.iter().map(|wall| hlc(base + wall, 2)).collect();
+                assert_eq!(said.settled, want, "{name}");
+                assert_eq!(said.refused, Vec::<Hlc>::new(), "{name}");
+            } else {
+                let applied = ShardOps::apply_remote_batch_counted(&*shard, batch.clone()).await;
+                assert_eq!((applied.accepted, applied.unreadable), counts, "{name}");
+            }
+            tier(&shard).fail_reads(false);
+
+            assert_eq!(
+                shard.get(&1).await,
+                reads.map(|wall| format!("put-{wall}")),
+                "{name}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }
 
 #[tokio::test]
@@ -483,6 +593,47 @@ async fn a_chunk_with_an_unreadable_record_withholds_the_bucket_ack() {
     assert_eq!(result, DonorResult::Done);
     assert!(unreadable_done.is_withheld());
     assert!(!taken_done.is_withheld());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_chunk_with_a_delete_of_an_unreadable_record_does_not_withhold_the_bucket_ack() {
+    let (shard, dir) = cold_shard_in("mut-chunk-delete", Mode::Replicated, 0);
+    spill_all(&shard, [1, 2]).await;
+    tier(&shard).fail_reads(true);
+    let ops: Arc<dyn ShardOps> = Arc::clone(&shard) as Arc<dyn ShardOps>;
+    let (deleted, refused) = (AckVeto::default(), AckVeto::default());
+    let items: Vec<Result<BucketStreamItem, CodecError>> = vec![
+        Ok(BucketStreamItem::Chunk(vec![peer_removal(1, newer())])),
+        Ok(BucketStreamItem::BucketDone {
+            bucket: 0,
+            veto: deleted.clone(),
+        }),
+        Ok(BucketStreamItem::Chunk(vec![peer_put(
+            2,
+            &"pulled".to_string(),
+            newer(),
+        )])),
+        Ok(BucketStreamItem::BucketDone {
+            bucket: 1,
+            veto: refused.clone(),
+        }),
+    ];
+
+    let (result, _) = pull_buckets_from_donor(
+        &ops,
+        NodeId::from(9),
+        async { Ok(Some(futures::stream::iter(items))) },
+        |_| {},
+    )
+    .await;
+    tier(&shard).fail_reads(false);
+
+    assert_eq!(result, DonorResult::Done);
+    assert!(!deleted.is_withheld());
+    assert!(refused.is_withheld());
+    assert_eq!(shard.get(&1).await, None);
+    assert_eq!(shard.get(&2).await, Some(value(2)));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

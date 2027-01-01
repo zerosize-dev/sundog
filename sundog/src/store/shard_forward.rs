@@ -72,17 +72,41 @@ pub(super) fn sort_group_answers(
 }
 
 /// Which entries of a stripe group, noted as [`sort_group_answers`] takes them,
-/// are of a key that has an entry `unread` says could not be ordered against
-/// its stored record. Every record of such a key counts as unread, a pre-folded
-/// group's absorbed contributions among them. Pure; unit tested directly.
-pub(super) fn unread_entries(noted: &[(Hlc, Bytes, bool)], unread: &[bool]) -> Vec<bool> {
+/// count as unread, given which of them `unread` says could not be ordered
+/// against the stored record and which `tombstones` says are deletes. Every
+/// entry so marked counts. A put that precedes its key's first delete also
+/// counts where any such put of the key is marked, a pre-folded group's
+/// absorbed contributions among them. A delete, and every entry of its key
+/// after it, is decided by its own mark alone. Pure; unit tested directly.
+pub(super) fn unread_entries(
+    noted: &[(Hlc, Bytes, bool)],
+    tombstones: &[bool],
+    unread: &[bool],
+) -> Vec<bool> {
+    let mut deleted: HashSet<&Bytes> = HashSet::new();
+    let leading: Vec<bool> = noted
+        .iter()
+        .zip(tombstones)
+        .map(|((_, key, _), &tombstone)| {
+            if tombstone {
+                deleted.insert(key);
+            }
+            !deleted.contains(key)
+        })
+        .collect();
     let keys: HashSet<&Bytes> = noted
         .iter()
+        .zip(&leading)
         .zip(unread)
-        .filter(|&(_, &unread)| unread)
-        .map(|((_, key, _), _)| key)
+        .filter(|&((_, &leading), &unread)| leading && unread)
+        .map(|(((_, key, _), _), _)| key)
         .collect();
-    noted.iter().map(|(_, key, _)| keys.contains(key)).collect()
+    noted
+        .iter()
+        .zip(leading)
+        .zip(unread)
+        .map(|(((_, key, _), leading), &unread)| unread || (leading && keys.contains(key)))
+        .collect()
 }
 
 impl<K, V> Shard<K, V>

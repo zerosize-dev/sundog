@@ -267,9 +267,11 @@ async fn a_write_or_invalidation_over_an_idle_row_of_no_use_marks_no_part_damage
         ("write", false),
         ("invalidate", false),
         ("invalidate-local", false),
+        ("peer-delete", false),
         ("write", true),
         ("invalidate", true),
         ("invalidate-local", true),
+        ("peer-delete", true),
     ] {
         let (mut build, residency) = distributed();
         build.tti = Some(IDLE);
@@ -287,6 +289,16 @@ async fn a_write_or_invalidation_over_an_idle_row_of_no_use_marks_no_part_damage
             "write" => shard.insert(1, "own".to_string()).await.expect("insert"),
             "invalidate" => {
                 ShardOps::invalidate(&*shard, key_bytes(&1u32), build.clock.version()).await;
+            }
+            "peer-delete" => {
+                let delete = WireRecord {
+                    key: key_bytes(&1u32),
+                    value: None,
+                    ver: build.clock.version(),
+                    expires_at_ms: None,
+                };
+                let applied = ShardOps::apply_remote_batch_counted(&*shard, vec![delete]).await;
+                assert_eq!((applied.accepted, applied.unreadable), (1, 0), "{name}");
             }
             _ => shard.invalidate_local(&1).await,
         }
@@ -476,5 +488,72 @@ async fn point_batch_load_and_fetch_reads_of_a_cold_key_run_off_the_runtime_thre
         crate::verdict::CopyRead::Value(_)
     ));
     assert_elsewhere("the fetch read");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_peer_delete_with_a_failing_read_marks_the_part_damaged_and_holds() {
+    let (build, residency) = distributed();
+    let (shard, dir) = build.open::<String>("drop-peer-delete-dist", |shard| shard);
+    let _ = spill_value(&shard, 1, value(1)).await;
+    tier(&shard).fail_reads(true);
+
+    let put = peer_put(1, &"theirs".to_string(), build.clock.version());
+    let applied = ShardOps::apply_remote_batch_counted(&*shard, vec![put]).await;
+    assert_eq!((applied.accepted, applied.unreadable), (0, 1));
+    assert!(!marked(&residency, 1), "a refused put drops nothing");
+
+    let delete = WireRecord {
+        key: key_bytes(&1u32),
+        value: None,
+        ver: build.clock.version(),
+        expires_at_ms: None,
+    };
+    let applied = ShardOps::apply_remote_batch_counted(&*shard, vec![delete.clone()]).await;
+    tier(&shard).fail_reads(false);
+
+    assert_eq!((applied.accepted, applied.unreadable), (1, 0));
+    assert_eq!(row(&shard, 1), None);
+    assert!(
+        marked(&residency, 1),
+        "another owner restores a newer value"
+    );
+    assert_eq!(shard.engine.tombstone_count(), 1);
+    assert_eq!(shard.engine.live_entry_count(), 0);
+    assert_eq!(shard.engine.debug_spill_entries_count(), 0);
+    assert_eq!(shard.get(&1).await, None);
+    assert_eq!(
+        ShardOps::records_for(&*shard, vec![key_bytes(&1u32)]).await,
+        [delete]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_peer_delete_of_a_rotated_record_drops_the_row() {
+    let (build, residency) = distributed();
+    let (shard, dir) = build.open::<String>("drop-peer-delete-rotated", |shard| shard);
+    let _ = spill_value(&shard, 1, value(1)).await;
+    let delete = WireRecord {
+        key: key_bytes(&1u32),
+        value: None,
+        ver: build.clock.version(),
+        expires_at_ms: None,
+    };
+
+    tier(&shard).rotate_reads(true);
+    let applied = ShardOps::apply_remote_batch_counted(&*shard, vec![delete.clone()]).await;
+    tier(&shard).rotate_reads(false);
+
+    assert_eq!((applied.accepted, applied.unreadable), (1, 0));
+    assert_eq!(row(&shard, 1), None);
+    assert!(marked(&residency, 1));
+    assert_eq!(shard.engine.tombstone_count(), 1);
+    assert_eq!(shard.engine.debug_spill_entries_count(), 0);
+    assert_eq!(shard.get(&1).await, None);
+    assert_eq!(
+        ShardOps::records_for(&*shard, vec![key_bytes(&1u32)]).await,
+        [delete]
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

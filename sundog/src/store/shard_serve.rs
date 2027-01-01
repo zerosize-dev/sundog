@@ -227,12 +227,14 @@ where
                 // cold row can refuse is counted by key.
                 let noting = held > 0 || self.is_cold_layout();
                 let mut noted = Vec::new();
+                let mut tombstones = Vec::new();
                 let entries: Vec<_> = group
                     .into_iter()
                     .map(|(hash, key, key_bytes, ver, incoming, origin, answered)| {
                         origins.push(origin);
                         if noting {
                             noted.push((ver, key_bytes.clone(), answered));
+                            tombstones.push(matches!(incoming, Incoming::Tombstone { .. }));
                         }
                         (hash, key, key_bytes, ver, incoming)
                     })
@@ -260,9 +262,9 @@ where
                         .iter()
                         .map(engine::ApplyOutcome::is_unreadable)
                         .collect();
-                    // A record of an unread key gets no answer, so a writer
-                    // that retains it sends it again.
-                    let unread = unread_entries(&noted, &unread);
+                    // An unread record gets no answer, so a writer that
+                    // retains it sends it again.
+                    let unread = unread_entries(&noted, &tombstones, &unread);
                     for (note, unread) in noted.iter_mut().zip(unread) {
                         unreadable += usize::from(unread);
                         note.2 &= !unread;
@@ -290,13 +292,6 @@ where
         self.note_ignored_tombstones(written.ignored_tombstones(), inbound);
         self.retry_reservation_deficit(0, deficit, wait_left, &mut written)
             .await;
-        // A tombstone the arrival rule ignored is counted as ignored, not as
-        // unread too.
-        #[cfg(feature = "spill")]
-        {
-            unreadable = unreadable
-                .saturating_sub(usize::try_from(written.ignored_unread()).unwrap_or(usize::MAX));
-        }
         let mut applied = BatchApplied::new(
             refused,
             decodable

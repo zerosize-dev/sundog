@@ -2,8 +2,6 @@
 
 #[cfg(feature = "spill")]
 use std::collections::HashMap;
-#[cfg(feature = "spill")]
-use std::collections::HashSet;
 use std::hash::Hash;
 #[cfg(feature = "spill")]
 use std::sync::Arc;
@@ -153,7 +151,9 @@ pub(crate) enum Arrival {
     Local,
     /// A record a peer sent: replication, anti-entropy, state transfer, a
     /// rebalance, a forward, or a released skew hold. A tombstone that
-    /// arrives already past its retention is ignored.
+    /// arrives already past its retention is ignored. Where the stored record
+    /// of a key cannot be read, a tombstone drops the entry and applies, and
+    /// a write is not stored outside a `Mode::Invalidation` cache.
     Peer,
     /// This node's re-arm of a copy an owner answered with
     /// ([`Shard::forward_rearm`](crate::store::Shard)): applied as
@@ -947,10 +947,6 @@ where
         };
         let mut outcomes = Vec::with_capacity(entries.len());
         let mut wrote = false;
-        // The keys of the writes the arrival rule ignored, and of those a
-        // stored record that cannot be read refused.
-        #[cfg(feature = "spill")]
-        let (mut ignored_keys, mut refused_keys) = (Vec::new(), HashSet::new());
         {
             let mut stripe = self.stripes[bucket].write();
             for slot in entries {
@@ -968,9 +964,6 @@ where
                 // meets no stored side.
                 #[cfg(feature = "spill")]
                 let thawed = if rule.ignores(rule.deadlines(&incoming, ver)) {
-                    if self.is_cold_layout() {
-                        ignored_keys.push(key_bytes.clone());
-                    }
                     None
                 } else {
                     match self.thaw_for_apply(
@@ -980,13 +973,16 @@ where
                         key_bytes.as_ref(),
                         &cold_reads,
                         resolver,
-                        on_failed_read(arrival, self.cold_drops_on_peer_failure()),
+                        on_failed_read(
+                            arrival,
+                            self.cold_drops_on_peer_failure(),
+                            matches!(incoming, Incoming::Tombstone { .. }),
+                        ),
                         now_ms,
                         &mut prefetched_spilled,
                     ) {
                         Thaw::NotCold => None,
                         Thaw::Refused => {
-                            refused_keys.insert(key_bytes);
                             outcomes.push(ApplyOutcome::Unreadable);
                             continue;
                         }
@@ -1045,13 +1041,6 @@ where
             }
         }
         written.ignored_tombstones += ignored.load(Ordering::Relaxed);
-        #[cfg(feature = "spill")]
-        {
-            written.ignored_unread += ignored_keys
-                .iter()
-                .filter(|key| refused_keys.contains(*key))
-                .count() as u64;
-        }
         let deficit = if wrote {
             self.enforce_capacity_with_reservation(bucket, reservation, written, now_ms)
         } else {

@@ -6,9 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::cold::Rig;
 use super::*;
+use crate::explain::LocalRecord;
 use crate::hlc::Hlc;
 use crate::store::engine::cold_read::{ColdReads, OnFailedRead, Thaw};
-use crate::store::engine::{ApplyScope, Arrival, FreshLoad, Written};
+use crate::store::engine::{ApplyOutcome, ApplyScope, Arrival, FreshLoad, Written};
 use crate::store::resolver::Merged;
 use crate::store::{RecordView, Winner, now_ms};
 
@@ -204,4 +205,70 @@ fn a_panic_over_a_cold_row_leaves_the_engine_as_a_classic_one_that_never_saw_it(
     );
     assert_eq!(cold.engine.digests(), classic.engine.digests());
     cold.assert_counts(classic.engine.live_entry_count());
+}
+
+#[test]
+fn a_peer_tombstone_drops_a_row_it_cannot_read_and_a_peer_put_leaves_it() {
+    let rig = Rig::new("drops-peer-delete", false);
+    let residency = Arc::new(ResidencySet::new());
+    rig.engine.set_residency(Arc::clone(&residency));
+    rig.spill(1, None);
+    let bucket = stripe_index_from_hash(hash(1));
+    let part = PartId::from_hash(hash(1));
+    let now = now_ms();
+    let peer = |wall_ms| Hlc {
+        wall_ms,
+        logical: 0,
+        node: NodeId::from(2),
+    };
+    let arrive = |entry| {
+        rig.engine
+            .apply_many_in(
+                ApplyScope::Any,
+                Arrival::Peer,
+                bucket,
+                vec![entry],
+                &LwwResolver,
+                60_000,
+                600_000,
+                now,
+                None,
+                &mut Written::default(),
+            )
+            .0
+            .pop()
+            .expect("one outcome")
+    };
+
+    rig.tier.fail_reads(true);
+    assert!(arrive(put_entry(1, "theirs", peer(now + 1), None)).is_unreadable());
+    assert!(rig.row(1).is_some(), "the put leaves the row");
+    assert!(!residency.damaged_parts().contains(part));
+    rig.assert_counts(1);
+
+    let delete = peer(now + 2);
+    let outcome = arrive((
+        hash(1),
+        1,
+        key_bytes(1),
+        delete,
+        Incoming::Tombstone {
+            expired_at_ms: None,
+        },
+    ));
+    rig.tier.fail_reads(false);
+
+    assert!(
+        matches!(outcome, ApplyOutcome::Tombstoned { key: 1, version } if version == delete),
+        "the delete is stored"
+    );
+    assert!(rig.row(1).is_none());
+    assert!(residency.damaged_parts().contains(part));
+    assert_eq!(rig.engine.tombstone_count(), 1);
+    rig.assert_counts(0);
+    assert_eq!(rig.engine.get(&1, now), None);
+    assert!(matches!(
+        rig.engine.inspect(key_bytes(1).as_ref(), now),
+        LocalRecord::Tombstone { version } if version == delete
+    ));
 }

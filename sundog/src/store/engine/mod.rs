@@ -325,8 +325,6 @@ fn weigh<K, V>(weigher: Option<&Weigher<K, V>>, key: &K, value: &V) -> u32 {
 pub(crate) struct Written {
     hashes: HashTable<u64>,
     ignored_tombstones: u64,
-    #[cfg(feature = "spill")]
-    ignored_unread: u64,
 }
 
 impl Written {
@@ -361,13 +359,6 @@ impl Written {
     /// lapsed so far.
     pub(crate) const fn ignored_tombstones(&self) -> u64 {
         self.ignored_tombstones
-    }
-
-    /// How many of [`Written::ignored_tombstones`] are for a key whose write
-    /// a stored record that cannot be read also refused.
-    #[cfg(feature = "spill")]
-    pub(crate) const fn ignored_unread(&self) -> u64 {
-        self.ignored_unread
     }
 
     /// Whether `live` is one of the entries these writes stored.
@@ -628,7 +619,9 @@ pub(crate) enum ApplyOutcome<K, V> {
     /// A merge built bytes that do not decode as `V`; nothing changes.
     Undecodable,
     /// The record of the value stored for the key cannot be read for an I/O
-    /// error and this write cannot be ordered against it; nothing changes.
+    /// error and this write cannot be ordered against it; nothing changes. A
+    /// delete of this node or of a peer is never this: it drops the entry and
+    /// applies. A re-arm is refused whatever it carries.
     #[cfg(feature = "spill")]
     Unreadable,
 }

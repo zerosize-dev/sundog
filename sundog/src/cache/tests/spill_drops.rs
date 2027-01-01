@@ -7,6 +7,7 @@ use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 
 use super::fetch_unreadable::corrupt_on_disk;
 use super::*;
+use crate::Origin;
 use crate::explain::{LocalRecord, ReadSource};
 use crate::hlc::Hlc;
 use crate::store::{ConflictResolver, PartId, RecordView, ShardOps, Winner};
@@ -267,6 +268,78 @@ async fn a_panicking_weigher_over_a_spilled_entry_leaves_one_entry_for_the_key()
     assert_eq!(cache.get(&1).await, None);
     cluster.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_peer_delete_of_an_unreadable_entry_holds_after_reads_recover() {
+    for (label, mode) in [
+        ("distributed", Mode::distributed()),
+        ("replicated", Mode::Replicated),
+    ] {
+        let dir = dir(&format!("peer-delete-{label}"));
+        let cluster = lone(&format!("cache-it-spill-drops-peer-delete-{label}")).await;
+        let cache = cluster
+            .cache::<u32, String>("sessions")
+            .mode(mode)
+            .max_capacity(1)
+            .spill(tier(&dir))
+            .open()
+            .await
+            .expect("open succeeds");
+        spill_first(&cache).await;
+        let mut events = cache.events();
+        let key = encode_key(&1u32).expect("encodes");
+        cache.shard.debug_fail_spill_reads(true);
+
+        let put = WireRecord {
+            key: key.clone(),
+            value: Some(bytes::Bytes::from(
+                postcard::to_stdvec("theirs").expect("encodes"),
+            )),
+            ver: peer_version(),
+            expires_at_ms: None,
+        };
+        let applied = ShardOps::apply_remote_batch_counted(&*cache.shard, vec![put]).await;
+        assert_eq!((applied.accepted, applied.unreadable), (0, 1), "{label}");
+        assert!(!cache.shard.debug_cold_locs(&1).is_empty(), "{label}");
+
+        let delete = WireRecord {
+            key,
+            value: None,
+            ver: peer_version(),
+            expires_at_ms: None,
+        };
+        let applied =
+            ShardOps::apply_remote_batch_counted(&*cache.shard, vec![delete.clone()]).await;
+        cache.shard.debug_fail_spill_reads(false);
+
+        assert_eq!((applied.accepted, applied.unreadable), (1, 0), "{label}");
+        assert_eq!(cache.shard.debug_cold_locs(&1), [], "{label}");
+        let event = events.try_recv().expect("the delete is announced");
+        assert!(
+            matches!(
+                event,
+                Event::Removed {
+                    key: 1,
+                    origin: Origin::Remote(node)
+                } if node == delete.ver.node
+            ),
+            "{label}: {event:?}"
+        );
+        assert_eq!(cache.get(&1).await, None, "{label}");
+        let explained = cache.explain(&1).await.expect("explains");
+        assert!(
+            matches!(
+                explained.local,
+                LocalRecord::Tombstone { version } if version == delete.ver
+            ),
+            "{label}: {:?}",
+            explained.local
+        );
+
+        cluster.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[tokio::test]

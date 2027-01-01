@@ -120,7 +120,7 @@ pub(crate) struct ColdPolicy {
     /// entry with an expiry keeps its key in RAM.
     pub(crate) keeps_ttl_keys: bool,
     /// Whether a peer's arrival that cannot read the stored record drops it,
-    /// as a `Mode::Invalidation` cache does.
+    /// a write as a delete does: a `Mode::Invalidation` cache.
     pub(crate) drops_on_peer_failure: bool,
 }
 

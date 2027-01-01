@@ -1338,6 +1338,7 @@ fn tombstone_over_a_spilled_key_removes_it_and_corrects_weight_and_live_count() 
             &kb,
             &resolver,
             Arrival::Local,
+            true,
             0,
             &mut std::collections::HashMap::new(),
         );

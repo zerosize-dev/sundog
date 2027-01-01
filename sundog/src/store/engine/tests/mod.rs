@@ -223,6 +223,7 @@ where
         &key_bytes,
         &resolver,
         arrival,
+        true,
         now_ms,
         &mut prefetched_spilled,
     );
@@ -281,6 +282,7 @@ fn thaw_for_apply<K, V>(
     key_bytes: &Bytes,
     resolver: &dyn ConflictResolver,
     arrival: Arrival,
+    tombstone: bool,
     now_ms: u64,
     prefetched: &mut std::collections::HashMap<crate::store::spill::SpillLoc, Bytes>,
 ) -> Option<super::cold_read::Thawed>
@@ -295,7 +297,7 @@ where
         key_bytes,
         &std::collections::HashMap::new(),
         resolver,
-        super::cold_read::on_failed_read(arrival, engine.cold_drops_on_peer_failure()),
+        super::cold_read::on_failed_read(arrival, engine.cold_drops_on_peer_failure(), tombstone),
         now_ms,
         prefetched,
     ) {
@@ -351,6 +353,7 @@ where
         &key_bytes,
         resolver,
         Arrival::Local,
+        false,
         now_ms,
         &mut prefetched_spilled,
     );
