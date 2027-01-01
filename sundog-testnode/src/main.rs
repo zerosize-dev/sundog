@@ -552,7 +552,21 @@ fn apply_capacity_cap(
     builder
 }
 
-/// Opens `"it"` with `resolver` and its sizing knobs: the RAM cap and,
+/// Applies `SUNDOG_TESTNODE_MAX_RESIDENT_BYTES`'s already-read value as the
+/// cache's memory ceiling, under which it counts the resident bytes that
+/// `sundog_cache_bytes{cache}` reports. No value is a no-op.
+fn apply_resident_ceiling(
+    builder: CacheBuilder<String, String>,
+    ceiling: Option<u64>,
+) -> CacheBuilder<String, String> {
+    match ceiling {
+        Some(bytes) => builder.max_resident_bytes(bytes),
+        None => builder,
+    }
+}
+
+/// Opens `"it"` with `resolver` and its sizing knobs: the RAM cap, the
+/// resident-bytes ceiling and,
 /// with `spill`, the spill tier. Split out of [`run`] to keep it under
 /// clippy's line-count lint.
 async fn open_it_cache(
@@ -570,6 +584,8 @@ async fn open_it_cache(
         it_builder,
         capacity_cap_from_env(max_capacity_bytes, max_entries),
     );
+    let it_builder =
+        apply_resident_ceiling(it_builder, u64_env("SUNDOG_TESTNODE_MAX_RESIDENT_BYTES"));
     let it_builder = apply_loading(
         it_builder,
         loading_from_env(

@@ -671,25 +671,50 @@ with the setting off, since the key cannot be proven.
 
 An I/O error on a read keeps the entry, because a later read can succeed. The
 answer is the one for a key the node cannot read: `contains_key` and `ttl_of`
-report it absent, `keys` leaves it out, and `fetch` asks the other owners.
+report it absent, `keys` leaves it out, `explain` reports it unreadable (or
+absent, for an entry past its expiry or idle), and `fetch` asks the other
+owners.
+
+`clear` removes every key it can read and returns
+`CacheError::SpillUnreadable`, whose count takes in both the entries it cannot
+read, which stay, and the entries it finds damaged, which are dropped. Such a
+one is gone from this node and is not tombstoned, since its key cannot be
+proven: it can return from another owner's copy, and a later `clear` removes
+what returned.
 
 An I/O error on a mutation is decided by who asks, since the node cannot order
 the arriving record against a version it has not read:
 
 - A write or delete made on this node, and `invalidate_local`, supersede the
   disk copy: the node drops the entry and applies.
-- In a `Mode::Invalidation` cache a peer's message drops the entry too: a lost
-  cached copy is a miss, and a kept one can be stale.
+- A peer's invalidation drops the entry in every mode. It exists to stop a
+  stale read, and no node has to hold the record that would replace the entry,
+  so a miss is safe and a superseded value is not.
+- In a `Mode::Invalidation` cache every other message of a peer drops the entry
+  too: a lost cached copy is a miss, and a kept one can be stale.
 - Every other arrival, a peer's write or delete, a forward, a release of a
   clock-skew hold, a loader fill, a reload or a re-arm, keeps the entry and
   stores nothing. A loader fill still returns its value to its callers.
 
+An entry past its expiry or idle whose record cannot be read is not kept: the
+write, fill, invalidation or re-arm that meets it removes it, as a sweep does,
+and goes on as for a key the node does not hold.
+
+A peer's delete refused this way leaves the entry live. Anti-entropy brings the
+delete again, and it applies if the record reads before the delete's stamp is
+`tombstone_ttl` old, or `tombstone_max_ttl` old on a node that defers
+collection ([Deletes](#deletes)). A read failure that outlasts that bound
+leaves the entry live when the disk recovers, and anti-entropy offers it to the
+peers that have collected the tombstone.
+
 A record refused this way is not counted as applied: `BatchApplied::unreadable`
 counts it and `accepted` leaves it out. A node that pulls a bucket withholds the
 bucket's ack, and a forward gets no acknowledgment, so a writer that retains the
-record sends it again. Dropping an unreadable row cannot tell its key from
-another with the same 64-bit hash, so a local write or delete, or a peer's
-message in an `Invalidation` cache, drops that one too.
+record sends it again. A drop of a live entry whose record cannot be read marks
+the part damaged, as the drop of a damaged record does. Dropping an unreadable
+row cannot tell its key from another with the same 64-bit hash, so a local
+write or delete, `invalidate_local`, a peer's invalidation, or a peer's message
+in an `Invalidation` cache drops that one too.
 
 ## What sundog does not promise
 

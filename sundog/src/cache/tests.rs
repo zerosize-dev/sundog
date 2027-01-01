@@ -35,6 +35,8 @@ mod pause_guard;
 #[cfg(feature = "spill")]
 mod rearm_unreadable;
 mod rules;
+#[cfg(all(feature = "spill", not(feature = "sim")))]
+mod spill_drops;
 #[cfg(feature = "spill")]
 mod spill_gate;
 #[cfg(all(feature = "spill", not(feature = "sim")))]

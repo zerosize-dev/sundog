@@ -321,7 +321,7 @@ async fn a_delete_with_a_failing_read_drops_the_row() {
 }
 
 #[tokio::test]
-async fn a_stale_peer_tombstone_or_invalidate_with_a_failing_read_keeps_the_row() {
+async fn a_peer_tombstone_with_a_failing_read_keeps_the_row_and_an_invalidate_drops_it() {
     let (shard, dir) = cold_shard("mut-peer-failing", 0);
     spill_all(&shard, [1]).await;
     let held = row(&shard, 1).expect("a row");
@@ -330,13 +330,31 @@ async fn a_stale_peer_tombstone_or_invalidate_with_a_failing_read_keeps_the_row(
     let applied =
         ShardOps::apply_remote_batch_counted(&*shard, vec![peer_removal(1, stale())]).await;
     assert_eq!((applied.accepted, applied.unreadable), (0, 1));
+    assert_eq!(row(&shard, 1), Some(held));
+    assert_counts(&shard, 1);
+    assert_eq!(shard.get(&1).await, Some(value(1)), "the kept row serves");
+    settled(&shard).await;
+    assert!(row(&shard, 1).is_some(), "the entry is on disk");
+    let mut events = shard.events();
     tier(&shard).fail_next_reads(1);
     ShardOps::invalidate(&*shard, key_bytes(&1u32), stale()).await;
 
-    assert_eq!(row(&shard, 1), Some(held));
+    assert_eq!(row(&shard, 1), None, "a miss is safe, a stale value is not");
     assert_eq!(shard.engine.tombstone_count(), 0);
-    assert_counts(&shard, 1);
-    assert_eq!(shard.get(&1).await, Some(value(1)));
+    assert_eq!(shard.engine.debug_spill_entries_count(), 0);
+    assert_counts(&shard, 0);
+    let event = events.try_recv().expect("the drop is announced");
+    assert!(
+        matches!(
+            event,
+            Event::Removed {
+                key: 1,
+                origin: Origin::Remote(_)
+            }
+        ),
+        "{event:?}"
+    );
+    assert_eq!(shard.get(&1).await, None);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -527,7 +545,11 @@ async fn async_writes_of_cold_keys_read_off_the_runtime_thread() {
 
     let reads = shard.engine.debug_take_read_threads();
     let here = std::thread::current().id();
-    assert_eq!(reads.len(), 10, "each write reads its record once");
+    assert_eq!(
+        reads.len(),
+        12,
+        "each write reads its record once, and persist and the load once more to look the value up"
+    );
     assert!(
         reads.iter().all(|&thread| thread != here),
         "no record is read on the runtime thread"
@@ -1031,7 +1053,7 @@ async fn loads_reloads_and_other_async_writes_of_cold_keys_read_off_the_runtime_
     // reads the record.
     tier(&shard).fail_next_reads(1);
     shard.load_many([4]).await.expect("loads");
-    assert_read_elsewhere(&shard, 1, "load_many");
+    assert_read_elsewhere(&shard, 2, "load_many");
 
     let tally = shard
         .refresh(vec![RefreshRequest {

@@ -845,9 +845,10 @@ where
     /// a key the node still stores, mid disown-grace, is listed with the stored
     /// keys and tombstoned.
     ///
-    /// Also returns how many cold rows of the fingerprint layout could not be
-    /// read, whose keys are not listed. That layout reads the stored keys off
-    /// disk, on a blocking thread.
+    /// Also returns how many entries of the fingerprint layout have no key
+    /// listed: cold rows that could not be read, and damaged ones the listing
+    /// dropped. That layout reads the stored keys off disk, on a blocking
+    /// thread.
     #[cfg_attr(
         not(feature = "spill"),
         allow(
@@ -864,7 +865,8 @@ where
         (keys, unread)
     }
 
-    /// The keys this node stores, and how many cold rows could not be read.
+    /// The keys this node stores, and how many entries no key is named for, by
+    /// [`engine::Engine::keys_counting`].
     #[cfg_attr(
         not(feature = "spill"),
         allow(

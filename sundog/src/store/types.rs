@@ -217,7 +217,8 @@ pub struct BatchApplied {
     pub accepted: usize,
     /// Records stored nowhere because the stored record of their key cannot
     /// be read, so they could not be ordered against it. Not among
-    /// `accepted`.
+    /// `accepted`. A tombstone already past its retention is not among these
+    /// either.
     pub unreadable: usize,
 }
 

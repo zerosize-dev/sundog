@@ -301,6 +301,16 @@ where
             .map_or_else(Vec::new, super::cold::ColdStore::take_read_threads)
     }
 
+    /// Test-only: records the calling thread among
+    /// [`Engine::debug_take_read_threads`], for a read that goes to the tier
+    /// without the engine.
+    #[cfg(all(feature = "spill", test))]
+    pub(crate) fn debug_note_read_thread(&self) {
+        if let Some(cold) = self.cold.get() {
+            cold.note_read_thread();
+        }
+    }
+
     /// Test-only: runs `hook` before each record read for a mutation or a
     /// sync probe.
     #[cfg(all(feature = "spill", test))]

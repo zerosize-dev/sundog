@@ -260,12 +260,37 @@ async fn an_io_error_keeps_the_row_and_reports_unreadable() {
     assert!(!shard.contains_key(&1).await);
     assert!(!shard.contains_key_sync(&1));
     assert_eq!(shard.ttl_of(&1), None);
-    assert_eq!(shard.local_record(&key_bytes(&1u32)).1, LocalRecord::Absent);
+    let unreadable = LocalRecord::Unreadable;
+    assert_eq!(shard.local_record(&key_bytes(&1u32)).1, unreadable);
+    assert_eq!(
+        shard.local_record_off_thread(&key_bytes(&1u32)).await.1,
+        unreadable
+    );
+    assert_eq!(
+        shard.local_record(&key_bytes(&2u32)).1,
+        LocalRecord::Absent,
+        "no row, nothing to read"
+    );
     assert!(row(&shard, 1).is_some(), "the row stays");
     assert_counts(&shard, 1);
 
     tier.fail_reads(false);
     assert_eq!(shard.get(&1).await, Some(value(1)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_damaged_record_of_a_cold_key_reads_unreadable_once_and_then_absent() {
+    let (shard, dir) = cold_shard("cold-record-damaged", 0);
+    spill_all(&shard, [1]).await;
+    corrupt_on_disk(&dir, &value(1));
+
+    assert_eq!(
+        shard.local_record_off_thread(&key_bytes(&1u32)).await.1,
+        LocalRecord::Unreadable
+    );
+    assert_eq!(row(&shard, 1), None, "the read drops the row");
+    assert_eq!(shard.local_record(&key_bytes(&1u32)).1, LocalRecord::Absent);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

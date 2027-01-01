@@ -716,7 +716,7 @@ const fn local_token(local: &Local) -> Token {
     match local {
         Local::Live { .. } => Token::Text,
         Local::Absent | Local::Tombstone { .. } => Token::Muted,
-        Local::Lapsed { .. } | Local::Other(_) => Token::Warn,
+        Local::Lapsed { .. } | Local::Unreadable | Local::Other(_) => Token::Warn,
     }
 }
 
@@ -726,6 +726,7 @@ const fn local_token(local: &Local) -> Token {
 fn local_text(reading: &Reading) -> String {
     match &reading.local {
         Local::Absent => "absent".to_owned(),
+        Local::Unreadable => "unreadable".to_owned(),
         Local::Tombstone { .. } => "tombstone".to_owned(),
         Local::Live {
             expires_at_ms,
@@ -865,6 +866,7 @@ fn detail_lines(scene: &Scene<'_>, answers: &Explained, answer: &NodeAnswer) -> 
 fn record_text(scene: &Scene<'_>, answers: &Explained, reading: &Reading) -> String {
     match &reading.local {
         Local::Absent => "absent".to_owned(),
+        Local::Unreadable => "unreadable".to_owned(),
         Local::Tombstone { version } => {
             format!("tombstone {}", version_text(scene, answers, version))
         }

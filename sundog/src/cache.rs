@@ -891,8 +891,15 @@ where
     /// It is not a read. It calls no get, fetch or loader, counts no hit,
     /// miss, fetch or loader metric, opens no `sundog.fetch` span, touches
     /// no idle timer of this node's copy, takes no TTL, starts no refresh
-    /// and promotes no spilled entry. A spilled entry is reported from its pointer, without
-    /// a disk read.
+    /// and promotes no spilled entry. A spilled entry is reported from its
+    /// pointer, without a disk read. Under the spill tier's fingerprint
+    /// index, the record of a key spilled without one is read for its
+    /// version: a record that cannot be used drops its row, and one that
+    /// cannot be read is [`LocalRecord::Unreadable`](crate::explain::LocalRecord::Unreadable),
+    /// so [`DistributedRead::local_read`] and
+    /// [`DistributedRead::serves_peers`] say what a fetch here and a peer's
+    /// fetch make of it. An entry past its expiry or idle whose record cannot
+    /// be read is [`LocalRecord::Absent`](crate::explain::LocalRecord::Absent).
     ///
     /// The explanation is a snapshot taken in order: the ownership view,
     /// the residency marks, the local record, then the other owners. Each
@@ -907,10 +914,10 @@ where
     /// [`ReadExplanation::source`] predicts a fetch from these answers: a
     /// fetch also retries an owner with a stale view, and its owners can
     /// change their state between the probe and the fetch. An entry spilled
-    /// here that cannot be read shows as a live local copy, since no disk
-    /// read is made: `source` can name this node where a fetch asks the
-    /// other owners, and [`DistributedRead::serves_peers`] can show an
-    /// answer where a peer's fetch is declined. A
+    /// here under its key that cannot be read shows as a live local copy,
+    /// since no disk read is made for it: `source` can name this node where a
+    /// fetch asks the other owners, and [`DistributedRead::serves_peers`] can
+    /// show an answer where a peer's fetch is declined. A
     /// [`ProbeAnswer::Declined`](crate::explain::ProbeAnswer::Declined)
     /// covers every reason an owner declines, and an owner's
     /// [`ProbeAnswer::Held`](crate::explain::ProbeAnswer::Held) record does
@@ -945,7 +952,7 @@ where
         let (Some(view), Some(residency)) = (view, residency) else {
             return Ok(explanation);
         };
-        let local_read = verdict::local_verdict(&residency, local.is_live());
+        let local_read = verdict::local_read_of(&residency, &local);
         let view_hash = view.view_hash();
         let probes = futures::future::join_all(
             other_owners(&view, part, node)
@@ -996,10 +1003,11 @@ where
     /// Bytes this node's live entries hold in memory, counted only when
     /// [`CacheBuilder::max_resident_bytes`] sets a ceiling and `None`
     /// without one: a fixed per-entry overhead plus each entry's heap-held
-    /// key and value bytes, a spilled entry counting only its key, or 41
-    /// bytes where the spill tier's fingerprint index drops the key. The
-    /// figure the ceiling is checked against, and a lower bound on the
-    /// process memory the entries occupy.
+    /// key and value bytes, a spilled entry counting only its key. One that
+    /// the spill tier's fingerprint index holds without its key counts 41
+    /// bytes, or 58 where its deadline is too far off for its row, as with a
+    /// TTL longer than about 49.7 days. The figure the ceiling is checked
+    /// against, and a lower bound on the process memory the entries occupy.
     #[must_use]
     pub fn resident_bytes(&self) -> Option<u64> {
         self.shard.resident_bytes()
@@ -1533,8 +1541,12 @@ where
     ///
     /// As [`Cache::remove_many`]. With the spill tier's fingerprint index on,
     /// also `CacheError::SpillUnreadable` when the records naming some spilled
-    /// keys cannot be read: every key that can be read is tombstoned, and
-    /// those entries stay.
+    /// keys cannot be read or are damaged: every key that can be read is
+    /// tombstoned. An entry whose record cannot be read stays, and a later
+    /// `clear` removes it once the record reads. An entry whose record is
+    /// damaged is gone from this node and is not tombstoned, since its key
+    /// cannot be proven: it can return from another owner's copy, and a later
+    /// `clear` removes what returned.
     pub async fn clear(&self) -> Result<(), CacheError> {
         self.shard.clear().await
     }

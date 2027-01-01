@@ -193,15 +193,20 @@ impl SpillConfig {
     /// damaged record drops its entry, with no tombstone, as with the setting
     /// off. An I/O error keeps the entry. Then `contains_key`,
     /// `contains_key_sync`, `ttl_of`, `keys` and `for_each_key` answer as if
-    /// the key were absent, and [`crate::Cache::clear`] removes every key it
-    /// can read and returns [`crate::CacheError::SpillUnreadable`]. A peer's
-    /// write, delete or invalidation, a loader fill, a reload and a re-arm
-    /// store nothing until a later read succeeds, except that in a
-    /// `Mode::Invalidation` cache a peer's message drops the entry. A write, a
-    /// delete or `invalidate_local` made on this node drops the disk copy and
-    /// applies. A drop of an unreadable row, by this node or by a peer's
-    /// message, cannot tell its key from another with the same 64-bit hash, so
-    /// it drops that one too.
+    /// the key were absent, and `explain` reports it unreadable, or absent for
+    /// an entry past its expiry or idle. [`crate::Cache::clear`] removes every
+    /// key it can read and returns [`crate::CacheError::SpillUnreadable`] for
+    /// the entries it finds damaged or cannot read. A peer's
+    /// write or delete, a loader fill, a reload and a re-arm store nothing
+    /// until a later read succeeds, except that in a `Mode::Invalidation`
+    /// cache a peer's message drops the entry. A peer's invalidation drops the
+    /// entry in every mode, since a miss is safe and a superseded value is
+    /// not. A write, a delete or `invalidate_local` made on this node drops
+    /// the disk copy and applies. A drop of an unreadable row cannot tell its
+    /// key from another with the same 64-bit hash, so it drops that one too.
+    /// An entry past its expiry or idle whose record cannot be read is removed,
+    /// as a sweep removes it, by the write, fill, invalidation or re-arm that
+    /// meets it.
     ///
     /// **Warm reopen.** The snapshot a clean close writes holds no key or
     /// version in this layout. A reopen replays only a snapshot written in the

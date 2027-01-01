@@ -80,18 +80,20 @@ can differ between the nodes of a cluster, since nothing on the wire changes.
 For every other spilled entry, which key a row names is known only from its
 record:
 
-- a write, a remove, an invalidation and a re-arm (`expire`, `touch`,
-  `persist`) of a spilled key read its record;
+- a write, a remove, an invalidation, a re-arm (`expire`, `touch`, `persist`),
+  `contains_key` and `explain` of a spilled key read its record;
 - `contains_key_sync`, `ttl_of`, `keys` and `for_each_key` read the disk on the
   calling thread, and so do `insert_sync` and `remove_sync` on a spilled key;
 - `get_sync` answers a miss for a spilled entry with no read, as with the
   setting off;
 - `clear` removes every key it can read, and returns
-  `CacheError::SpillUnreadable` when a spilled entry's record cannot be read;
+  `CacheError::SpillUnreadable` when a spilled entry's record is damaged or
+  cannot be read;
 - a write or delete made on this node, and `invalidate_local`, drop a disk copy
-  whose read fails and apply. A peer's write, delete or invalidation, a loader
-  fill, a reload and a re-arm store nothing until a later read succeeds, except
-  that in a `Mode::Invalidation` cache a peer's message drops the entry
+  whose read fails and apply, and a peer's invalidation drops it too. A peer's
+  write or delete, a loader fill, a reload and a re-arm store nothing until a
+  later read succeeds, except that in a `Mode::Invalidation` cache a peer's
+  message drops the entry, and that an entry past its expiry or idle is removed
   ([Guarantees](guarantees.md#unreadable-records-under-the-fingerprint-index)).
 
 An owner in a `Distributed` cache that cannot read such an entry under

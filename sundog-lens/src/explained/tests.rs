@@ -277,6 +277,19 @@ fn the_fixture_replies_parse_to_the_readings_they_describe() {
 fn every_record_source_and_answer_kind_parses() {
     let local = |value: Value| serde_json::from_value::<Local>(value).expect("a local record");
     assert_eq!(local(json!({"kind": "absent"})), Local::Absent);
+    assert_eq!(local(json!({"kind": "unreadable"})), Local::Unreadable);
+    assert_eq!(
+        LocalRead::from("unreadable".to_owned()),
+        LocalRead::Unreadable
+    );
+    assert_eq!(
+        ServeVerdict::from("decline_unreadable".to_owned()),
+        ServeVerdict::DeclineUnreadable
+    );
+    assert_eq!(
+        ServeVerdict::DeclineUnreadable.describe(),
+        "declines (unreadable)"
+    );
     assert_eq!(
         local(json!({"kind": "tombstone", "version": "5.1@x"})),
         Local::Tombstone {

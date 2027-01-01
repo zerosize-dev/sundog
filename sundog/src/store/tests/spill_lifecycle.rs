@@ -1259,6 +1259,183 @@ fn snapshot_stage_total(snapshotter: &metrics_util::debugging::Snapshotter) -> u
         .sum()
 }
 
+/// Waits up to five seconds for `cond`, named `what`.
+#[cfg(all(feature = "spill", not(feature = "sim")))]
+async fn wait_for(what: &str, cond: impl Fn() -> bool) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !cond() {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}"));
+}
+
+/// A warm-reopen shard named `label` over a fresh tier, with the fingerprint
+/// index set to `keyless`, whose flusher is paused and whose cap of 3 keeps
+/// queued hand-offs in RAM: 20 keys written.
+#[cfg(all(feature = "spill", not(feature = "sim")))]
+async fn shard_with_queued_hand_offs(
+    label: &str,
+    keyless: bool,
+) -> (Shard<u32, String>, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!(
+        "sundog-shard-close-queued-{label}-{keyless}-{}",
+        std::process::id(),
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cfg = spill::SpillConfig::new(&dir, 1 << 20)
+        .region_bytes(4096)
+        .warm_reopen(true)
+        .fingerprint_index(keyless);
+    let shard = Shard::<u32, String>::new(
+        SmolStr::new(label),
+        Mode::Local,
+        NodeId::from(307u64),
+        3,
+        None,
+        None,
+    );
+    shard
+        .attach_spill(&cfg)
+        .expect("a brand-new directory opens cold");
+    shard.debug_pause_spill_flusher();
+    for k in 0..20u32 {
+        shard.insert(k, "v".repeat(40)).await.expect("insert");
+    }
+    (shard, dir)
+}
+
+/// An entry the flusher moves to disk between the checkpoint's capture and its
+/// finalize counts as changed, whether the tier keeps its key or not.
+#[cfg(all(feature = "spill", not(feature = "sim")))]
+#[tokio::test]
+async fn finalize_counts_an_entry_spilled_since_capture_as_changed_in_both_layouts() {
+    for keyless in [false, true] {
+        let (shard, dir) = shard_with_queued_hand_offs("finalize-queued", keyless).await;
+        let now = shard.now_ms();
+        let resident = shard.engine.checkpoint_resident_entries(now);
+        let captured = resident.len() as u64;
+        shard.debug_resume_spill_flusher();
+        wait_for("the hand-offs resolve", || {
+            shard.debug_pending_spill_weight() == 0
+        })
+        .await;
+        let still_resident = shard.engine.checkpoint_resident_entries(now).len() as u64;
+
+        let tier = Arc::clone(shard.engine.spill().expect("a tier"));
+        let sink = Arc::clone(&shard.engine) as Arc<dyn spill::SpillSink>;
+        let written = tier.checkpoint_flush(sink.as_ref(), resident).written;
+        let (_, counts) = shard.engine.finalize_checkpoint_writes(written, now);
+
+        assert!(
+            captured > still_resident,
+            "{keyless}: hand-offs were queued"
+        );
+        assert_eq!(counts.kept, still_resident, "{keyless}");
+        assert_eq!(
+            counts.dropped_version_changed,
+            captured - still_resident,
+            "{keyless}"
+        );
+        assert_eq!(counts.dropped_gone, 0, "{keyless}");
+        tier.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A key written again after the capture and then moved to disk counts as
+/// changed, whether the tier keeps its key or not.
+#[cfg(all(feature = "spill", not(feature = "sim")))]
+#[tokio::test]
+async fn finalize_counts_an_entry_rewritten_and_spilled_since_capture_as_changed() {
+    for keyless in [false, true] {
+        let (shard, dir) = shard_with_queued_hand_offs("finalize-rewritten", keyless).await;
+        let now = shard.now_ms();
+        let resident = shard.engine.checkpoint_resident_entries(now);
+        let captured = resident.len() as u64;
+        for k in 0..20u32 {
+            shard.insert(k, "w".repeat(40)).await.expect("insert");
+        }
+        shard.debug_resume_spill_flusher();
+        wait_for("the hand-offs resolve", || {
+            shard.debug_pending_spill_weight() == 0
+        })
+        .await;
+
+        let tier = Arc::clone(shard.engine.spill().expect("a tier"));
+        let sink = Arc::clone(&shard.engine) as Arc<dyn spill::SpillSink>;
+        let written = tier.checkpoint_flush(sink.as_ref(), resident).written;
+        let (_, counts) = shard.engine.finalize_checkpoint_writes(written, now);
+
+        assert!(captured > 0, "{keyless}");
+        assert_eq!(counts.dropped_version_changed, captured, "{keyless}");
+        assert_eq!(counts.dropped_gone, 0, "{keyless}");
+        tier.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A checkpointed close with queued hand-offs counts them under
+/// `dropped_version_changed`, and none under `dropped_gone`.
+#[cfg(all(feature = "spill", not(feature = "sim")))]
+#[tokio::test]
+async fn a_close_with_queued_hand_offs_counts_none_of_them_gone() {
+    use metrics_util::debugging::DebuggingRecorder;
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    for keyless in [false, true] {
+        let (shard, dir) = shard_with_queued_hand_offs("close-queued", keyless).await;
+        let shard = Arc::new(shard);
+        let closing = tokio::spawn({
+            let shard = Arc::clone(&shard);
+            async move { shard.close_spill_checkpointed().await }
+        });
+        wait_for("the checkpoint captures and waits for the flusher", || {
+            shard.debug_spill_checkpoint_runs() == 1
+        })
+        .await;
+        shard.debug_resume_spill_flusher();
+        closing.await.expect("the close ends");
+
+        let stages = checkpoint_stage_totals(&snapshotter);
+        let stage = |name: &str| stages.get(name).copied().unwrap_or(0);
+        assert_eq!(stage("dropped_gone"), 0, "{keyless}: {stages:?}");
+        assert!(
+            stage("dropped_version_changed") > 0,
+            "{keyless}: {stages:?}"
+        );
+        assert_eq!(
+            stage("kept") + stage("dropped_version_changed"),
+            stage("captured"),
+            "{keyless}: {stages:?}"
+        );
+        assert_eq!(stage("snapshot"), 20, "{keyless}: every entry is listed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// `sundog_spill_checkpoint_entries_total` by stage, as counted since the
+/// last snapshot of the recorder behind `snapshotter`.
+#[cfg(feature = "spill")]
+fn checkpoint_stage_totals(
+    snapshotter: &metrics_util::debugging::Snapshotter,
+) -> std::collections::HashMap<String, u64> {
+    use metrics_util::debugging::DebugValue;
+    let mut totals = std::collections::HashMap::new();
+    for (key, _, _, value) in snapshotter.snapshot().into_vec() {
+        if key.key().name() != "sundog_spill_checkpoint_entries_total" {
+            continue;
+        }
+        let stage = key.key().labels().find(|label| label.key() == "stage");
+        if let (Some(stage), DebugValue::Counter(n)) = (stage, value) {
+            *totals.entry(stage.value().to_string()).or_insert(0) += n;
+        }
+    }
+    totals
+}
+
 /// Closes that overlap run one checkpoint between them: the late one waits
 /// for the first and returns when it is done.
 #[cfg(feature = "spill")]

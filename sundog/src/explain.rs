@@ -112,6 +112,9 @@ pub enum LocalRead {
     /// Owned and trusted but cold, with no live entry: the miss says
     /// nothing, so the fetch asks the other owners.
     ColdMiss,
+    /// Owned and trusted, but the record of this node's copy cannot be
+    /// read: the fetch asks the other owners.
+    Unreadable,
 }
 
 impl LocalRead {
@@ -126,9 +129,10 @@ impl LocalRead {
 /// `Mode::Distributed` cache.
 ///
 /// The verdicts are decided in order: distrust declines whatever the views
-/// say, a held record is sent whatever the views say, a view hash that
-/// differs is then stale, and only on an equal view hash does a cold part
-/// decline and a warm one answer a definitive miss.
+/// say, a copy whose record cannot be read is declined, a held record is
+/// sent whatever the views say, a view hash that differs is then stale, and
+/// only on an equal view hash does a cold part decline and a warm one answer
+/// a definitive miss.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ServeVerdict {
@@ -147,6 +151,9 @@ pub enum ServeVerdict {
     /// Declines: the part is cold and holds no record, on an equal view, so
     /// a miss says nothing.
     DeclineCold,
+    /// Declines: this node, resident for the part and trusting it, holds an
+    /// entry for the key whose record cannot be read.
+    DeclineUnreadable,
 }
 
 /// Why a read of one key answers what it answers on this node: what this
@@ -234,8 +241,8 @@ pub enum LocalRecord {
         /// spilled value can still miss when the disk read fails. The answer
         /// comes without a disk read, except under the spill tier's
         /// fingerprint index, where the record of a key spilled without one is
-        /// read for its version, and a record that cannot be read leaves the
-        /// key [`LocalRecord::Absent`].
+        /// read for its version, and a record that cannot be read is
+        /// [`LocalRecord::Unreadable`].
         spilled: bool,
     },
     /// An entry a read no longer returns, not yet swept.
@@ -248,6 +255,11 @@ pub enum LocalRecord {
         /// Why a read no longer returns it.
         cause: Lapse,
     },
+    /// An entry the spill tier's fingerprint index keeps no key for, whose
+    /// record cannot be read: its version and expiry are unknown, a read of
+    /// this node returns no value, and a fetch asks the other owners. Such an
+    /// entry past its expiry or idle reads [`LocalRecord::Absent`].
+    Unreadable,
 }
 
 impl LocalRecord {
@@ -469,6 +481,7 @@ impl fmt::Display for LocalRecord {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Self::Absent => f.write_str("absent"),
+            Self::Unreadable => f.write_str("unreadable"),
             Self::Tombstone { version } => write!(f, "tombstone {}", Version(version)),
             Self::Live {
                 version,
@@ -720,6 +733,7 @@ mod tests {
     fn a_local_record_is_live_only_when_a_read_returns_it_and_held_when_served() {
         let records = [
             (LocalRecord::Absent, false, false),
+            (LocalRecord::Unreadable, false, false),
             (LocalRecord::Tombstone { version: hlc(1) }, false, true),
             (
                 LocalRecord::Live {
@@ -883,6 +897,7 @@ mod tests {
         let version = hlc(4);
         let seen: HashSet<String> = [
             LocalRecord::Absent.to_string(),
+            LocalRecord::Unreadable.to_string(),
             LocalRecord::Tombstone { version }.to_string(),
             LocalRecord::Live {
                 version,
@@ -907,6 +922,7 @@ mod tests {
         .collect();
         let expected: HashSet<String> = [
             "absent",
+            "unreadable",
             "tombstone 4.2@0000000000000007",
             "live 4.2@0000000000000007",
             "lapsed 4.2@0000000000000007, Idle",

@@ -578,6 +578,12 @@ pub(super) struct Pair {
 
 impl Pair {
     pub(super) async fn start(name: &'static str, config: ClusterConfig) -> Self {
+        let keyless = cfg!(feature = "spill-fingerprint-default");
+        Self::start_in(name, config, keyless).await
+    }
+
+    /// [`Pair::start`] with `a`'s fingerprint index set to `keyless`.
+    pub(super) async fn start_in(name: &'static str, config: ClusterConfig, keyless: bool) -> Self {
         let dir = spill_dir(name);
         let a = Cluster::builder(name)
             .seeds(std::iter::empty())
@@ -589,7 +595,11 @@ impl Pair {
             .cache::<u32, String>(name)
             .mode(Mode::distributed())
             .max_capacity(1)
-            .spill(SpillConfig::new(&dir, 1 << 20).region_bytes(4096))
+            .spill(
+                SpillConfig::new(&dir, 1 << 20)
+                    .region_bytes(4096)
+                    .fingerprint_index(keyless),
+            )
             .open()
             .await
             .expect("a opens");
@@ -653,6 +663,64 @@ impl Pair {
         self.a.shutdown().await;
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+#[tokio::test]
+async fn explain_of_a_warm_owner_with_an_unreadable_keyless_entry_predicts_its_fetch() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let pair = Pair::start_in(
+        "cache-it-explain-unreadable",
+        without_repair(patient_config()),
+        true,
+    )
+    .await;
+    let spilled = leave_one_resident(&pair.cache_a, &[1, 2]).await[0];
+    let (cache_a, cache_b) = (&pair.cache_a, &pair.cache_b);
+    cache_a.shard.debug_fail_spill_reads(true);
+    let _ = outcomes(&snapshotter);
+
+    let explained = cache_a.explain(&spilled).await.expect("explains");
+    assert_eq!(explained.local, LocalRecord::Unreadable);
+    assert_eq!(
+        explained.source,
+        ReadSource::Owner {
+            node: pair.b.node_id(),
+            hit: true,
+        }
+    );
+    let read = explained.distributed.expect("a distributed read");
+    assert!(!read.residency.cold_marked, "the part is warm");
+    assert_eq!(read.local_read, LocalRead::Unreadable);
+    assert_eq!(read.serves_peers, ServeVerdict::DeclineUnreadable);
+    assert_eq!(outcomes(&snapshotter), counted(&[]), "explain is no fetch");
+
+    assert_eq!(
+        cache_a.fetch(&spilled).await.expect("b answers"),
+        Some(value_of(spilled))
+    );
+    assert_eq!(outcomes(&snapshotter), counted(&[("remote", 1)]));
+    let probes = cache_b
+        .explain(&spilled)
+        .await
+        .expect("explains")
+        .distributed
+        .expect("a distributed read")
+        .probes;
+    assert_eq!(
+        probes,
+        [OwnerProbe {
+            node: pair.a.node_id(),
+            answer: ProbeAnswer::Declined,
+        }],
+        "a declines the fetch of a key it cannot read"
+    );
+
+    cache_a.shard.debug_fail_spill_reads(false);
+    let explained = cache_a.explain(&spilled).await.expect("explains");
+    assert!(explained.local.is_live(), "the entry is still there");
+    pair.down().await;
 }
 
 #[tokio::test]
@@ -1376,7 +1444,10 @@ async fn first_donor_cannot_read_a_key(name: &'static str, keyless: bool) {
 /// so the entry shows only once the disk reads again.
 fn assert_still_spilled_on(donor: &Cache<u32, String>, key_bytes: &bytes::Bytes, keyless: bool) {
     if keyless {
-        assert_eq!(donor.shard.local_record(key_bytes).1, LocalRecord::Absent);
+        assert_eq!(
+            donor.shard.local_record(key_bytes).1,
+            LocalRecord::Unreadable
+        );
         donor.shard.debug_fail_spill_reads(false);
     }
     assert!(matches!(

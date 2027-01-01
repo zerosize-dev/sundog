@@ -12,9 +12,7 @@ use crate::store::part::PartSet;
 use crate::store::{BUCKET_COUNT, PART_COUNT, PartId};
 
 #[cfg(feature = "spill")]
-use super::apply::Arrival;
-#[cfg(feature = "spill")]
-use super::cold_read::{OnFailedRead, Thaw, on_failed_read};
+use super::cold_read::{OnFailedRead, Thaw};
 use super::keys::{
     digest_slot, hash_key_bytes, hasher_for, part_index_from_hash, stripe_index_from_hash,
 };
@@ -31,16 +29,26 @@ where
     /// writing no tombstone of its own, and marks a load in flight for the
     /// key so its fill stores nothing. Returns the departing version on an
     /// actual removal, `None` otherwise. A cold row's version is read off
-    /// disk; where it cannot be, the row stays, or in a `Mode::Invalidation`
-    /// cache is dropped. A row dropped with no version to report returns
-    /// `ver`.
-    pub(crate) fn invalidate(&self, key_bytes: &[u8], hash: u64, ver: Hlc) -> Option<Hlc> {
+    /// disk; where it cannot be, the row is dropped, in every mode, since a
+    /// miss is safe and a superseded value is not, and its part is marked
+    /// damaged where a residency set is attached. A row lapsed at `now_ms` is
+    /// removed as a sweep removes it, with no mark. A row dropped with no
+    /// version to report returns `ver`.
+    pub(crate) fn invalidate(
+        &self,
+        key_bytes: &[u8],
+        hash: u64,
+        ver: Hlc,
+        now_ms: u64,
+    ) -> Option<Hlc> {
+        #[cfg(not(feature = "spill"))]
+        let _ = now_ms;
         let bucket = stripe_index_from_hash(hash);
         #[cfg(feature = "spill")]
         let cold_reads = self.prefetch_cold(bucket, [(hash, key_bytes)], false);
         let mut stripe = self.stripes[bucket].write();
         #[cfg(feature = "spill")]
-        let mut dropped_unread = false;
+        let mut dropped_row = false;
         #[cfg(feature = "spill")]
         let thawed = {
             let (thaw, dropped) = self.thaw(
@@ -50,21 +58,16 @@ where
                 key_bytes,
                 &cold_reads,
                 false,
-                on_failed_read(Arrival::Peer, self.cold_drops_on_peer_failure()),
+                OnFailedRead::DropRow,
+                now_ms,
             );
             self.note_spill_departures(dropped);
             match thaw {
-                Thaw::NotCold => {
-                    dropped_unread = dropped > 0;
+                Thaw::Thawed(thawed, _) => Some(thawed),
+                Thaw::NotCold | Thaw::Refused => {
+                    dropped_row = dropped > 0;
                     None
                 }
-                // The version behind the row is unknown, so a fill racing
-                // this is not stored.
-                Thaw::Refused => {
-                    mark_load_invalidated(&stripe, key_bytes);
-                    return None;
-                }
-                Thaw::Thawed(thawed, _) => Some(thawed),
             }
         };
         let removed = self.invalidate_locked(&mut stripe, bucket, hash, key_bytes, ver);
@@ -75,7 +78,7 @@ where
         drop(stripe);
         let Some(removed) = removed else {
             #[cfg(feature = "spill")]
-            return dropped_unread.then_some(ver);
+            return dropped_row.then_some(ver);
             #[cfg(not(feature = "spill"))]
             return None;
         };
@@ -120,8 +123,10 @@ where
     /// check, no tombstone, for [`super::super::Shard::invalidate_local`]'s
     /// cache-busting escape hatch, and marks a load in flight for the key so
     /// its fill stores nothing. A cold row whose record cannot be read is
-    /// dropped too.
-    pub(crate) fn invalidate_local(&self, key_bytes: &[u8], hash: u64) {
+    /// dropped too, without the damaged mark if it is lapsed at `now_ms`.
+    pub(crate) fn invalidate_local(&self, key_bytes: &[u8], hash: u64, now_ms: u64) {
+        #[cfg(not(feature = "spill"))]
+        let _ = now_ms;
         let bucket = stripe_index_from_hash(hash);
         #[cfg(feature = "spill")]
         let cold_reads = self.prefetch_cold(bucket, [(hash, key_bytes)], false);
@@ -137,6 +142,7 @@ where
                 &cold_reads,
                 false,
                 OnFailedRead::DropRow,
+                now_ms,
             );
             self.note_spill_departures(dropped);
             match thaw {

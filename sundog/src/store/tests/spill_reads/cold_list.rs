@@ -602,3 +602,68 @@ async fn an_async_listing_waits_for_a_spill_read_permit() {
     assert_eq!(listed_keys(&listed), [1]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn clear_counts_a_damaged_row_it_drops_and_removes_every_other_key() {
+    let (shard, dir) = cold_shard_in("list-clear-damaged", Mode::Replicated, 0);
+    spill_all(&shard, [1, 2, 3]).await;
+    corrupt_on_disk(&dir, &value(2));
+
+    let err = shard.clear().await.expect_err("one key is not tombstoned");
+
+    assert!(
+        matches!(&err, CacheError::SpillUnreadable { keys: 1, .. }),
+        "{err:?}"
+    );
+    assert_eq!(sorted_keys(&shard), Vec::<u32>::new());
+    assert!(row(&shard, 2).is_none(), "the damaged row is gone");
+    assert_counts(&shard, 0);
+    for (key, tombstoned) in [(1u32, true), (2, false), (3, true)] {
+        assert_eq!(
+            matches!(
+                shard.local_record(&key_bytes(&key)).1,
+                crate::explain::LocalRecord::Tombstone { .. }
+            ),
+            tombstoned,
+            "key {key}"
+        );
+    }
+    shard.clear().await.expect("nothing is left to lose");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn clear_counts_a_damaged_row_another_read_drops_first() {
+    let (shard, dir) = cold_shard("list-clear-dropped-first", 0);
+    spill_all(&shard, [1, 2]).await;
+    corrupt_on_disk(&dir, &value(1));
+    shard.debug_drop_row_before_reads(&1);
+
+    let err = shard.clear().await.expect_err("the key is not tombstoned");
+
+    assert!(
+        matches!(&err, CacheError::SpillUnreadable { keys: 1, .. }),
+        "{err:?}"
+    );
+    assert!(row(&shard, 1).is_none());
+    assert_eq!(sorted_keys(&shard), Vec::<u32>::new());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn clear_counts_a_damaged_row_its_locked_read_drops() {
+    let (shard, dir) = cold_shard("list-clear-damaged-locked", 0);
+    spill_all(&shard, [1]).await;
+    corrupt_on_disk(&dir, &value(1));
+    let calls = rotate_two_reads(&shard);
+
+    let err = shard.clear().await.expect_err("the key is not tombstoned");
+
+    assert!(
+        matches!(&err, CacheError::SpillUnreadable { keys: 1, .. }),
+        "{err:?}"
+    );
+    assert!(calls.load(Ordering::Relaxed) > 2, "the locked round reads");
+    assert!(row(&shard, 1).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}

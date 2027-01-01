@@ -13,6 +13,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::io;
+use std::ops::{Deref, DerefMut};
+use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use serde::Serialize;
@@ -26,7 +28,7 @@ use crate::store::{ConflictResolver, entry_fingerprint};
 use super::apply::Arrival;
 use super::cold::{ColdHit, ColdRef, cold_row_lapsed};
 use super::expiry::{encode_expiry, idle_elapsed_ms, touch_stamp};
-use super::keys::{hasher_for, stripe_index_from_hash};
+use super::keys::{digest_slot, hasher_for, part_index_from_hash, stripe_index_from_hash};
 use super::prefold::{BatchEntry, PrefoldSeed};
 use super::record::{build_key_only_record, record_key};
 use super::{Engine, EntryState, Live, Stripe, remove_live};
@@ -79,7 +81,10 @@ pub(super) enum Probe<T> {
         ver: Hlc,
         lapsed: bool,
     },
-    /// Nothing here holds the key, or no record that would can be read.
+    /// A live row that can hold the key has a record that cannot be read or
+    /// cannot be used, and no other holds the key.
+    Unreadable,
+    /// Nothing here holds the key.
     Absent,
 }
 
@@ -115,8 +120,8 @@ pub(super) enum OnFailedRead {
     DropRow,
 }
 
-/// What a batch or an invalidation does with a failed read, by who asks. This
-/// node's own write supersedes the stored copy, and a `Mode::Invalidation`
+/// What a batch does with a failed read, by who asks. This node's own write
+/// supersedes the stored copy, and a `Mode::Invalidation`
 /// cache (`drops_on_peer_failure`) drops it for a peer too: a lost cached copy
 /// is a miss and a kept one can be stale. Every other peer arrival keeps the
 /// row, as a re-arm does, which carries an older copy. Pure; unit tested
@@ -233,6 +238,8 @@ struct RoundReads {
     damaged: Vec<(ColdHit, Unreadable)>,
     /// Whether a record rotated out before its read.
     rotated: bool,
+    /// Whether the record of a row a read returns could not be read or used.
+    unread: bool,
 }
 
 impl<K, V> Engine<K, V>
@@ -285,15 +292,19 @@ where
     /// Reads `hits` in turn, up to the first that holds `key_bytes`.
     fn read_round(&self, key_bytes: &[u8], hits: &[(ColdHit, bool)]) -> RoundReads {
         let mut round = RoundReads::default();
-        for &(hit, _) in hits {
+        for &(hit, lapsed) in hits {
             match judge_candidate(self.read_for(&hit, false), key_bytes) {
                 Candidate::Match(ver, _) => {
                     round.found = Some((hit, ver));
                     break;
                 }
-                Candidate::Damaged(why) => round.damaged.push((hit, why)),
+                Candidate::Damaged(why) => {
+                    round.damaged.push((hit, why));
+                    round.unread |= !lapsed;
+                }
+                Candidate::Failed => round.unread |= !lapsed,
                 Candidate::Rotated => round.rotated = true,
-                Candidate::Collision | Candidate::Failed => {}
+                Candidate::Collision => {}
             }
         }
         round
@@ -397,11 +408,13 @@ where
 
     /// Makes the cold row that stands for `key_bytes`, hashed `hash`, a slab
     /// entry, for a mutation under the write lock of stripe `bucket`. A record
-    /// missing from `reads` is read here. A damaged record drops its row. With
-    /// no record holding the key and one that cannot be read, `on_failed`
-    /// keeps the rows and refuses the write, or drops the unreadable ones.
-    /// Returns how many rows it dropped, whose spill gauge departures the
-    /// caller counts.
+    /// missing from `reads` is read here. A damaged record drops its row and
+    /// marks its part damaged. A row lapsed at `now_ms`, as
+    /// [`Engine::row_lapsed`] judges it, whose record is damaged or cannot be
+    /// read is removed as a sweep removes it, with no damaged mark. With no record holding the key and a live one that
+    /// cannot be read, `on_failed` keeps the rows and refuses the write, or
+    /// drops the unreadable ones. Returns how many rows it dropped, whose
+    /// spill gauge departures the caller counts.
     #[allow(
         clippy::too_many_arguments,
         reason = "the lock hold, the key, the reads made off it and the two rules of a failed one"
@@ -415,6 +428,7 @@ where
         reads: &ColdReads,
         decode: bool,
         on_failed: OnFailedRead,
+        now_ms: u64,
     ) -> (Thaw, usize) {
         let Some(cold) = self.cold.get() else {
             return (Thaw::NotCold, 0);
@@ -444,11 +458,17 @@ where
                 }
                 Candidate::Collision => {}
                 Candidate::Damaged(why) => {
-                    if self.drop_row(stripe, bucket, r, true) {
+                    let live = !self.row_lapsed(r, &hit, now_ms);
+                    if self.drop_row(stripe, bucket, r, live) {
                         dropped += 1;
                         if let Some(tier) = self.spill() {
                             tier.log_unreadable_drop(key_bytes.len(), why);
                         }
+                    }
+                }
+                Candidate::Failed | Candidate::Rotated if self.row_lapsed(r, &hit, now_ms) => {
+                    if self.drop_row(stripe, bucket, r, false) {
+                        dropped += 1;
                     }
                 }
                 Candidate::Failed | Candidate::Rotated => failed.push(r),
@@ -465,7 +485,7 @@ where
                         dropped += 1;
                         tracing::warn!(
                             key_len = key_bytes.len(),
-                            "sundog spill: a stored record cannot be read; a write replaces it"
+                            "sundog spill: a stored record cannot be read; the entry is dropped"
                         );
                     }
                 }
@@ -524,10 +544,13 @@ where
         reads: &ColdReads,
         resolver: &dyn ConflictResolver,
         on_failed: OnFailedRead,
+        now_ms: u64,
         prefetched: &mut HashMap<SpillLoc, Bytes>,
     ) -> Thaw {
         let decode = resolver.needs_value_bytes();
-        let (thaw, dropped) = self.thaw(stripe, bucket, hash, key_bytes, reads, decode, on_failed);
+        let (thaw, dropped) = self.thaw(
+            stripe, bucket, hash, key_bytes, reads, decode, on_failed, now_ms,
+        );
         self.note_spill_departures(dropped);
         match thaw {
             Thaw::Thawed(thawed, encoded) => {
@@ -537,6 +560,32 @@ where
                 Thaw::Thawed(thawed, None)
             }
             other => other,
+        }
+    }
+
+    /// Holds `stripe` for the step between a thaw and its settle, in which
+    /// user code can run. `thawed` is the entry [`Engine::thaw`] made of
+    /// `key_bytes`, hashed `hash`, and its bytes, if it made one.
+    pub(super) fn thawing<'a>(
+        &'a self,
+        stripe: &'a mut Stripe<K, V>,
+        hash: u64,
+        thawed: Option<(Thawed, Bytes)>,
+    ) -> Thawing<'a, K, V> {
+        let pending = thawed.map(|(thawed, key_bytes)| {
+            let slot = digest_slot(stripe_index_from_hash(hash), part_index_from_hash(hash));
+            Pending {
+                thawed,
+                hash,
+                key_bytes,
+                slot,
+                digest: self.digest[slot].load(Ordering::Relaxed),
+            }
+        });
+        Thawing {
+            engine: self,
+            stripe,
+            pending,
         }
     }
 
@@ -772,8 +821,9 @@ where
     /// runs under one lock hold with the search of the rows, so a key moving
     /// between the two is never missed. With `lapsed_rows`, a row past its
     /// expiry or idle is read and reported too. A record that cannot be used
-    /// drops its row; one that cannot be read leaves it and answers
-    /// [`Probe::Absent`].
+    /// drops its row; one that cannot be read leaves it. Where either is a row
+    /// a read returns and no other row holds the key, the answer is
+    /// [`Probe::Unreadable`].
     pub(super) fn cold_probe<T>(
         &self,
         key_bytes: &[u8],
@@ -797,7 +847,7 @@ where
             self.drop_damaged_rows(key_bytes, hash, &round.damaged);
             match again {
                 Ok(again) if again == hits && !round.rotated => {
-                    return cold_answer(&hits, round.found);
+                    return cold_answer(&hits, &round);
                 }
                 Ok(_) => {}
                 // A look with nothing to read is a whole lookup of its own,
@@ -814,7 +864,7 @@ where
         self.run_probe_hook(true);
         drop(stripe);
         self.drop_damaged_rows(key_bytes, hash, &round.damaged);
-        cold_answer(&hits, round.found)
+        cold_answer(&hits, &round)
     }
 
     /// Drops each row of `damaged`, found while looking `key_bytes` up. No
@@ -894,6 +944,88 @@ where
     }
 }
 
+/// A thawed entry waiting for its settle, with the digest of its part as the
+/// thaw left it.
+struct Pending {
+    thawed: Thawed,
+    hash: u64,
+    key_bytes: Bytes,
+    slot: usize,
+    digest: u64,
+}
+
+/// A stripe under its write lock, holding at most one thawed entry, which
+/// [`Thawing::settle`] resolves. Dropped unsettled, as an unwind out of a
+/// resolver or weigher drops it, it leaves the key as the thaw found it: the
+/// row filed, no slab entry, and the part digest unchanged.
+pub(super) struct Thawing<'a, K, V>
+where
+    K: Hash + Eq + Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+    V: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+{
+    engine: &'a Engine<K, V>,
+    stripe: &'a mut Stripe<K, V>,
+    pending: Option<Pending>,
+}
+
+impl<K, V> Thawing<'_, K, V>
+where
+    K: Hash + Eq + Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+    V: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+{
+    /// [`Engine::settle`] for the thawed entry, if there is one.
+    pub(super) fn settle(mut self) {
+        if let Some(pending) = self.pending.take() {
+            self.engine.settle(
+                self.stripe,
+                pending.hash,
+                &pending.key_bytes,
+                pending.thawed,
+            );
+        }
+    }
+}
+
+impl<K, V> Deref for Thawing<'_, K, V>
+where
+    K: Hash + Eq + Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+    V: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+{
+    type Target = Stripe<K, V>;
+
+    fn deref(&self) -> &Stripe<K, V> {
+        self.stripe
+    }
+}
+
+impl<K, V> DerefMut for Thawing<'_, K, V>
+where
+    K: Hash + Eq + Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+    V: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+{
+    fn deref_mut(&mut self) -> &mut Stripe<K, V> {
+        self.stripe
+    }
+}
+
+impl<K, V> Drop for Thawing<'_, K, V>
+where
+    K: Hash + Eq + Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+    V: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+{
+    fn drop(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            self.engine.digest[pending.slot].store(pending.digest, Ordering::Relaxed);
+            self.engine.settle(
+                self.stripe,
+                pending.hash,
+                &pending.key_bytes,
+                pending.thawed,
+            );
+        }
+    }
+}
+
 /// Whether `stripe`'s slab or tombstones answer for `key_bytes`.
 fn holds_in_ram<K, V>(stripe: &Stripe<K, V>, key_bytes: &[u8], hash: u64) -> bool {
     stripe.tombstones.contains_key(key_bytes)
@@ -904,8 +1036,13 @@ fn holds_in_ram<K, V>(stripe: &Stripe<K, V>, key_bytes: &[u8], hash: u64) -> boo
 }
 
 /// What a round that read `hits` and was not overtaken answers.
-fn cold_answer<T>(hits: &[(ColdHit, bool)], found: Option<(ColdHit, Hlc)>) -> Probe<T> {
-    found.map_or(Probe::Absent, |(hit, ver)| Probe::Cold {
+fn cold_answer<T>(hits: &[(ColdHit, bool)], round: &RoundReads) -> Probe<T> {
+    let none = if round.unread || round.rotated {
+        Probe::Unreadable
+    } else {
+        Probe::Absent
+    };
+    round.found.map_or(none, |(hit, ver)| Probe::Cold {
         hit,
         ver,
         lapsed: hits.iter().any(|&(held, lapsed)| held == hit && lapsed),

@@ -386,7 +386,7 @@ fn complete_fresh_load_stores_nothing_after_an_invalidation_during_the_load() {
         // The key changes elsewhere while the loader still reads the old
         // row. The invalidation's version does not matter: the loader's
         // read and the change have no order the versions could show.
-        assert_eq!(engine.invalidate(kb.as_ref(), hash, hlc(4, 2)), None);
+        assert_eq!(engine.invalidate(kb.as_ref(), hash, hlc(4, 2), 0), None);
         let encoded = Bytes::from(postcard::to_stdvec("stale").expect("encode"));
         let outcome = engine.complete_fresh_load(
             FreshLoad {
@@ -423,7 +423,7 @@ fn an_invalidation_before_the_load_starts_leaves_the_next_fill_alone() {
     let key = 23u32;
     let kb = key_bytes(key);
     let hash = hash_key_bytes(kb.as_ref());
-    assert_eq!(engine.invalidate(kb.as_ref(), hash, hlc(4, 2)), None);
+    assert_eq!(engine.invalidate(kb.as_ref(), hash, hlc(4, 2), 0), None);
     let JoinOutcome::Owner(inflight) = engine.miss_or_join(&kb, hash, 0) else {
         panic!("first caller becomes the owner");
     };

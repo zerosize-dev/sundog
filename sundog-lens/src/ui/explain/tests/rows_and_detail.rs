@@ -560,3 +560,25 @@ fn rows_are_cut_with_a_count_and_the_detail_goes_first() {
         assert!(rows.last().unwrap().contains("Esc close"), "{height}");
     }
 }
+
+#[test]
+fn an_unreadable_record_is_named_in_the_table_and_the_detail_and_warned() {
+    let model = model();
+    let mut app = opened(&model, "k1");
+    let request = ask(&mut app, &model);
+    answered(&mut app, &model, &request, |answers| {
+        for at in 0..answers.nodes.len() {
+            reading(answers, at).local = Local::Unreadable;
+        }
+    });
+    let rows = shown(&app, &model, 116, 60);
+
+    let table = rows
+        .iter()
+        .find(|row| row.starts_with("  n2 "))
+        .unwrap_or_else(|| panic!("no row for n2 in {rows:?}"));
+    assert!(table.contains("unreadable"), "{table}");
+    let detail = find(&rows, "record ");
+    assert!(detail.trim().ends_with("unreadable"), "{detail}");
+    assert!(matches!(local_token(&Local::Unreadable), Token::Warn));
+}

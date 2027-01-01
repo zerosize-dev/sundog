@@ -251,6 +251,12 @@ where
                         self.flip_to_spilled(stripe, hash, key_bytes.as_ref(), loc, now_ms);
                         FinalizeWriteOutcome::Kept(weight)
                     }
+                } else if !self.cold_refs(stripe, hash).is_empty() {
+                    // Frozen into a row since capture, at the captured version
+                    // or a later one: the entry is held and listed, and counts
+                    // as a changed one does. A row names no key, so its hash
+                    // stands for it.
+                    FinalizeWriteOutcome::DroppedVersionChanged
                 } else {
                     FinalizeWriteOutcome::DroppedGone
                 }

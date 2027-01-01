@@ -215,12 +215,14 @@ pub enum CacheError {
         #[source]
         source: io::Error,
     },
-    /// `clear` could not read the records that name some spilled keys, with
-    /// the spill tier's fingerprint index on. Every key it could read is
-    /// removed; these entries stay, and a later `clear` removes them once
-    /// their records read.
+    /// `clear` got no key from the records of some spilled entries, with the
+    /// spill tier's fingerprint index on. Every key it could read is removed.
+    /// An entry whose record cannot be read stays, and a later `clear` removes
+    /// it once the record reads. An entry whose record is damaged is gone from
+    /// this node and is not tombstoned: it can return from another owner's
+    /// copy, and a later `clear` removes what returned.
     #[cfg(feature = "spill")]
-    #[error("cache {cache:?} could not read {keys} spilled entries, which clear did not remove")]
+    #[error("cache {cache:?} could not read {keys} spilled entries, which clear did not delete")]
     SpillUnreadable {
         /// The cache's name.
         cache: SmolStr,
@@ -408,7 +410,7 @@ mod tests {
         };
         assert_eq!(
             err.to_string(),
-            "cache \"prices\" could not read 3 spilled entries, which clear did not remove"
+            "cache \"prices\" could not read 3 spilled entries, which clear did not delete"
         );
     }
 

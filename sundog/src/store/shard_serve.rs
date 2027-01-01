@@ -290,6 +290,13 @@ where
         self.note_ignored_tombstones(written.ignored_tombstones(), inbound);
         self.retry_reservation_deficit(0, deficit, wait_left, &mut written)
             .await;
+        // A tombstone the arrival rule ignored is counted as ignored, not as
+        // unread too.
+        #[cfg(feature = "spill")]
+        {
+            unreadable = unreadable
+                .saturating_sub(usize::try_from(written.ignored_unread()).unwrap_or(usize::MAX));
+        }
         let mut applied = BatchApplied::new(
             refused,
             decodable
@@ -350,7 +357,11 @@ where
         } else {
             self.flush_pending_merge_before(&decoded_key, hash, ver);
         }
-        if self.engine.invalidate(key, hash, ver).is_some() {
+        if self
+            .engine
+            .invalidate(key, hash, ver, self.now_ms())
+            .is_some()
+        {
             let _ = self.events.send(Event::Removed {
                 key: decoded_key,
                 origin: Origin::Remote(ver.node),

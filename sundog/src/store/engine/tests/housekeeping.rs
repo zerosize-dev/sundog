@@ -41,7 +41,7 @@ fn removing_a_long_ttl_entry_also_clears_its_side_table_row() {
         "a long TTL write leaves its absolute deadline in the side table"
     );
 
-    engine.invalidate_local(kb.as_ref(), hash);
+    engine.invalidate_local(kb.as_ref(), hash, 0);
 
     assert!(
         !engine

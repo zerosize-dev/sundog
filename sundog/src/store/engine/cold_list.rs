@@ -184,7 +184,9 @@ pub(crate) struct ListedPass {
     /// The keyed entries found while looking a moved hash up, left to be read
     /// by a pass that hands values on.
     pub(crate) keyed: Vec<SpilledPointer>,
-    /// How many damaged rows the pass dropped.
+    /// How many damaged records the pass read. Each counts, including one
+    /// whose row another read or a write removed first: the pass cannot vouch
+    /// for the key behind it.
     pub(crate) dropped: usize,
 }
 
@@ -340,7 +342,7 @@ where
             }
         }
         let replaced = self.drop_listed_damaged(&damaged);
-        pass.dropped += damaged.len() - replaced.len();
+        pass.dropped += damaged.len();
         pass.moved.extend(replaced);
         pass
     }
@@ -376,7 +378,7 @@ where
             loop {
                 let damaged = self.read_hash_locked(hash, now_ms, reading, found, &mut pass);
                 let replaced = self.drop_listed_damaged(&damaged);
-                pass.dropped += damaged.len() - replaced.len();
+                pass.dropped += damaged.len();
                 if replaced.is_empty() {
                     break;
                 }
@@ -570,14 +572,15 @@ where
     }
 
     /// Reads the keys behind `hits` on the calling thread, appending each to
-    /// `out` once. Returns the rows it could not read, and whether any row
-    /// moved, so that `out` can name a key the caller already holds.
+    /// `out` once. Returns the rows it could not read, whether any row moved,
+    /// so that `out` can name a key the caller already holds, and how many
+    /// damaged records the reads met.
     fn read_listed_keys(
         &self,
         hits: Vec<ColdHit>,
         now_ms: u64,
         out: &mut Vec<K>,
-    ) -> (Unread, bool) {
+    ) -> (Unread, bool, usize) {
         let mut seen: HashSet<Bytes> = HashSet::new();
         let mut found = |key: Bytes, _: Hlc, _: Option<u64>, _: Option<Bytes>| {
             if !seen.contains(&key) {
@@ -587,11 +590,13 @@ where
         };
         let mut unread = Unread::default();
         let mut moved = false;
+        let mut dropped = 0;
         let mut pending = hits;
         let reading = Reading::keys();
         for round in 1..=SPILL_READ_ROUNDS {
             let pass = self.read_listed_pass(&pending, &reading, &mut found);
             unread.add(pass.unread);
+            dropped += pass.dropped;
             if pass.moved.is_empty() {
                 break;
             }
@@ -602,9 +607,10 @@ where
             } else {
                 let last = self.read_listed_locked(&pass.moved, now_ms, &reading, &mut found);
                 unread.add(last.unread);
+                dropped += last.dropped;
             }
         }
-        (unread, moved)
+        (unread, moved, dropped)
     }
 
     /// The keys of the slab entries of stripe `idx` present at `now_ms`, and
@@ -624,15 +630,23 @@ where
 
     /// Hands the keys of one stripe after another to `each`, with no lock held
     /// while it runs, reading cold keys on the calling thread. Logs one
-    /// warning for the rows it cannot read, and returns how many there are.
-    pub(super) fn for_each_stripe_keys(&self, now_ms: u64, mut each: impl FnMut(Vec<K>)) -> u64 {
+    /// warning for the rows it cannot read. Returns how many rows it could not
+    /// read and how many damaged records it read: together, the entries it
+    /// cannot vouch for.
+    pub(super) fn for_each_stripe_keys(
+        &self,
+        now_ms: u64,
+        mut each: impl FnMut(Vec<K>),
+    ) -> (u64, u64) {
         let mut unread = Unread::default();
+        let mut dropped = 0;
         for idx in 0..self.stripes.len() {
             let (mut keys, hits) = self.stripe_keys(idx, now_ms);
             if !hits.is_empty() {
                 let mut cold = Vec::with_capacity(hits.len());
-                let (missed, moved) = self.read_listed_keys(hits, now_ms, &mut cold);
+                let (missed, moved, damaged) = self.read_listed_keys(hits, now_ms, &mut cold);
                 unread.add(missed);
+                dropped += damaged as u64;
                 if moved {
                     cold.retain(|key| !keys.contains(key));
                 }
@@ -641,15 +655,16 @@ where
             each(keys);
         }
         unread.warn(self.spill().map_or("", |tier| tier.cache_name()));
-        unread.keys()
+        (unread.keys(), dropped)
     }
 
     /// Every live, unexpired, non-idle key, cold ones read off disk on the
-    /// calling thread, and how many cold rows could not be read.
+    /// calling thread, and how many entries it cannot vouch for: cold
+    /// rows that could not be read, and damaged records the reads met.
     pub(crate) fn keys_counting(&self, now_ms: u64) -> (Vec<K>, u64) {
         let mut out = Vec::new();
-        let unread = self.for_each_stripe_keys(now_ms, |mut keys| out.append(&mut keys));
-        (out, unread)
+        let (unread, dropped) = self.for_each_stripe_keys(now_ms, |mut keys| out.append(&mut keys));
+        (out, unread + dropped)
     }
 
     /// Each of the `wanted` buckets with its slab and tombstone listing and

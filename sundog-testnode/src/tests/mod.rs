@@ -1487,3 +1487,33 @@ async fn control_dispatch_routes_each_role_to_its_own_commands() {
 
 #[cfg(feature = "spill")]
 mod spill_env;
+
+#[tokio::test]
+async fn apply_resident_ceiling_turns_byte_counting_on() {
+    let loopback = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+    let config = ClusterConfig::default().with(|c| {
+        c.gossip_bind_addr = loopback;
+        c.data_bind_addr = loopback;
+    });
+    let cluster = Cluster::builder("testnode-resident-ceiling")
+        .seeds(std::iter::empty())
+        .config(config)
+        .build()
+        .await
+        .expect("a single-node cluster builds with no seeds");
+
+    for (name, ceiling, counts) in [("uncapped", None, false), ("capped", Some(1 << 40), true)] {
+        let builder = cluster.cache::<String, String>(name).mode(Mode::Local);
+        let cache = apply_resident_ceiling(builder, ceiling)
+            .open()
+            .await
+            .expect("open succeeds");
+        cache
+            .insert("k".to_string(), "v".to_string())
+            .await
+            .expect("insert succeeds");
+        assert_eq!(cache.resident_bytes().is_some(), counts, "{name}");
+        cache.close().await;
+    }
+    cluster.shutdown().await;
+}

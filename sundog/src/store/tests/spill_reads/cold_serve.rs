@@ -14,6 +14,7 @@ use super::cold::{
 use super::unreadable::{Warnings, corrupt_on_disk, counts, reads};
 use super::*;
 use crate::store::engine::{Lapsed, LockedRecord};
+use crate::store::spill::Unreadable;
 
 fn tier(shard: &Shard<u32, String>) -> Arc<SpillTier> {
     Arc::clone(shard.engine.spill().expect("a tier"))
@@ -529,6 +530,27 @@ async fn a_state_transfer_counts_an_unreadable_cold_row_in_unread() {
     assert_eq!(records, Vec::<WireRecord>::new());
     assert_eq!(unread, 2);
     assert_eq!(read_calls(&shard), before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_state_transfer_counts_a_damaged_row_another_read_drops_first() {
+    let (shard, dir) = cold_shard("serve-dropped-first", 0);
+    spill_all(&shard, [1, 2]).await;
+    corrupt_on_disk(&dir, &value(1));
+    let hit = row(&shard, 1).expect("a row");
+    let engine = Arc::downgrade(&shard.engine);
+    // Runs before each read, so the row is gone once it is read.
+    shard.engine.set_read_hook(move || {
+        let engine = engine.upgrade().expect("the shard holds its engine");
+        engine.drop_unreadable_spilled(&[], hit.hash, hit.loc, Unreadable::Damaged);
+    });
+
+    let (records, unread) = transfer(&shard).await;
+
+    assert_eq!(sent(&records), [(2, Some(encoded(2)))]);
+    assert_eq!(unread, 1, "the donor does not vouch for the key it lost");
+    assert!(row(&shard, 1).is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

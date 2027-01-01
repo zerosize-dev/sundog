@@ -249,7 +249,7 @@ fn a_release_racing_local_invalidation_leaves_the_released_bucket_digest_zero() 
                 barrier.wait();
                 for &k in &keys {
                     let kb = key_bytes(k);
-                    engine.invalidate_local(kb.as_ref(), hash_key_bytes(kb.as_ref()));
+                    engine.invalidate_local(kb.as_ref(), hash_key_bytes(kb.as_ref()), 0);
                 }
             });
             scope.spawn(|| {

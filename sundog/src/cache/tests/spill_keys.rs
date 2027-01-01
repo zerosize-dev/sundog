@@ -1,6 +1,7 @@
 //! `keys`, `for_each_key` and `clear` over a spill tier that keeps no key for
 //! a spilled entry.
 
+use super::fetch_unreadable::corrupt_on_disk;
 use super::*;
 
 /// A cache holding one entry in RAM over a fingerprint tier in `dir`, with
@@ -97,6 +98,48 @@ async fn clear_reports_spill_unreadable_and_keeps_the_row() {
     assert_eq!(sorted_keys(&cache).len(), 2, "the unread entries stay");
     cache.clear().await.expect("clear");
     assert_eq!(sorted_keys(&cache), Vec::<u32>::new());
+    cluster.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn clear_counts_a_damaged_entry_another_read_drops_first() {
+    let dir = dir("dropped-first");
+    let (cluster, cache) = spilled_cache("cache-it-spill-clear-dropped-first", &dir).await;
+    let damaged = (1..=3)
+        .find(|key| cache.get_sync(key).is_none())
+        .expect("two keys spill");
+    corrupt_on_disk(&dir, &format!("value-{damaged}"));
+    cache.shard.debug_drop_row_before_reads(&damaged);
+
+    let err = cache.clear().await.expect_err("one key is not tombstoned");
+
+    assert!(
+        matches!(&err, CacheError::SpillUnreadable { keys: 1, .. }),
+        "{err:?}"
+    );
+    assert_eq!(sorted_keys(&cache), Vec::<u32>::new());
+    cluster.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn clear_counts_a_damaged_entry_and_removes_every_other_key() {
+    let dir = dir("damaged");
+    let (cluster, cache) = spilled_cache("cache-it-spill-clear-damaged", &dir).await;
+    let damaged = (1..=3)
+        .find(|key| cache.get_sync(key).is_none())
+        .expect("two keys spill");
+    corrupt_on_disk(&dir, &format!("value-{damaged}"));
+
+    let err = cache.clear().await.expect_err("one key is not tombstoned");
+
+    assert!(
+        matches!(&err, CacheError::SpillUnreadable { keys: 1, .. }),
+        "{err:?}"
+    );
+    assert_eq!(sorted_keys(&cache), Vec::<u32>::new());
+    cache.clear().await.expect("nothing is left to lose");
     cluster.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -16,15 +16,26 @@ All notable changes to this project are documented in this file. Format follows
   resolver does not merge. With it on, writes, removes and invalidations of a
   spilled key read its record; `contains_key_sync`, `ttl_of`, `keys` and
   `for_each_key` read the disk on the calling thread; and a failed disk read
-  leaves a peer's write unapplied until a later read succeeds (a
-  `Mode::Invalidation` cache drops the entry instead). A warm reopen
+  leaves a peer's write or delete unapplied until a later read succeeds (a
+  `Mode::Invalidation` cache drops the entry instead). A write or delete made
+  on the node, `invalidate_local` and a peer's invalidation drop the unreadable
+  entry, and an entry past its expiry or idle is removed. A warm reopen
   replays only a snapshot written with the same setting. See the
   `SpillConfig::fingerprint_index` rustdoc for the full contract. The library
   gains `SpillConfig::fingerprint_index` and
-  `SpillConfig::fingerprint_index_value`.
+  `SpillConfig::fingerprint_index_value`, and the `ShardOps` methods
+  `donor_entries_for_buckets`, `donor_entries_for_parts` and
+  `records_for_hashes`, each with a default. A wrapper around a shard forwards
+  them.
 - **`CacheError::SpillUnreadable`.** `clear` returns it, with the fingerprint
-  index on, when the records naming some spilled keys cannot be read. Every
-  key it can read is removed.
+  index on, when the records naming some spilled keys are damaged or cannot be
+  read. Every key it can read is removed. A damaged entry is dropped with no
+  tombstone, so another owner's copy can bring it back.
+- **`LocalRecord::Unreadable`, `LocalRead::Unreadable` and
+  `ServeVerdict::DeclineUnreadable`.** With the fingerprint index on,
+  `Cache::explain` reports a spilled key whose record cannot be read as
+  `LocalRecord::Unreadable`, predicts that a `Mode::Distributed` fetch asks the
+  other owners, and that a peer's fetch is declined.
 - **`BatchApplied::unreadable`** counts the records of a batch stored nowhere
   because the stored record of their key cannot be read. They are not among
   `accepted`.

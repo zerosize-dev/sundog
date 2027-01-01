@@ -2,6 +2,8 @@
 
 #[cfg(feature = "spill")]
 use std::collections::HashMap;
+#[cfg(feature = "spill")]
+use std::collections::HashSet;
 use std::hash::Hash;
 #[cfg(feature = "spill")]
 use std::sync::Arc;
@@ -889,7 +891,8 @@ where
     /// ([`reject_unheld`]). The held check and the apply share the stripe
     /// write lock, so no removal lands between them. Every entry applies on
     /// its own, with no pre-fold, so each one's effect on an in-flight load
-    /// is its own.
+    /// is its own. A panic in `resolver` or the weigher over a cold row leaves
+    /// that key as it was.
     #[allow(
         clippy::too_many_arguments,
         reason = "the same call shape as `apply_many_with_reservation`, plus the scope"
@@ -944,6 +947,10 @@ where
         };
         let mut outcomes = Vec::with_capacity(entries.len());
         let mut wrote = false;
+        // The keys of the writes the arrival rule ignored, and of those a
+        // stored record that cannot be read refused.
+        #[cfg(feature = "spill")]
+        let (mut ignored_keys, mut refused_keys) = (Vec::new(), HashSet::new());
         {
             let mut stripe = self.stripes[bucket].write();
             for slot in entries {
@@ -961,6 +968,9 @@ where
                 // meets no stored side.
                 #[cfg(feature = "spill")]
                 let thawed = if rule.ignores(rule.deadlines(&incoming, ver)) {
+                    if self.is_cold_layout() {
+                        ignored_keys.push(key_bytes.clone());
+                    }
                     None
                 } else {
                     match self.thaw_for_apply(
@@ -971,10 +981,12 @@ where
                         &cold_reads,
                         resolver,
                         on_failed_read(arrival, self.cold_drops_on_peer_failure()),
+                        now_ms,
                         &mut prefetched_spilled,
                     ) {
                         Thaw::NotCold => None,
                         Thaw::Refused => {
+                            refused_keys.insert(key_bytes);
                             outcomes.push(ApplyOutcome::Unreadable);
                             continue;
                         }
@@ -1003,8 +1015,14 @@ where
                     ignored: &ignored,
                     held_only,
                 };
+                #[cfg(feature = "spill")]
+                let mut thawing = self.thawing(&mut stripe, hash, thawed);
+                #[cfg(feature = "spill")]
+                let held: &mut Stripe<K, V> = &mut thawing;
+                #[cfg(not(feature = "spill"))]
+                let held: &mut Stripe<K, V> = &mut stripe;
                 let (outcome, displaced_spilled) = apply_locked(
-                    &mut stripe,
+                    held,
                     &ctx,
                     EntryKey {
                         hash,
@@ -1016,9 +1034,7 @@ where
                 );
                 self.note_spill_departure(displaced_spilled);
                 #[cfg(feature = "spill")]
-                if let Some((thawed, key_bytes)) = thawed {
-                    self.settle(&mut stripe, hash, &key_bytes, thawed);
-                }
+                thawing.settle();
                 if matches!(outcome, ApplyOutcome::Put { .. }) {
                     wrote = true;
                     if self.max_capacity != u64::MAX {
@@ -1029,6 +1045,13 @@ where
             }
         }
         written.ignored_tombstones += ignored.load(Ordering::Relaxed);
+        #[cfg(feature = "spill")]
+        {
+            written.ignored_unread += ignored_keys
+                .iter()
+                .filter(|key| refused_keys.contains(*key))
+                .count() as u64;
+        }
         let deficit = if wrote {
             self.enforce_capacity_with_reservation(bucket, reservation, written, now_ms)
         } else {
@@ -1074,7 +1097,10 @@ where
     /// live entry is still at exactly `expected`, resident or spilled:
     /// `None`, changing nothing, once it has moved on to another version, a
     /// tombstone, or expiry. The check and the apply share one stripe write
-    /// lock, so no write lands between them.
+    /// lock, so no write lands between them. A cold row that cannot be read
+    /// is kept and answers [`ApplyOutcome::Unreadable`], and a lapsed one is
+    /// removed and answers `None`. A panic in `resolver` or the weigher leaves
+    /// the key as it was.
     #[allow(
         clippy::too_many_lines,
         reason = "one stripe lock hold: thaw, the version check, the apply and the settle"
@@ -1114,9 +1140,8 @@ where
             // apply, and the settle below then resolves it. A re-arm stores
             // nothing over a record it cannot read.
             #[cfg(feature = "spill")]
-            let row_at_expected = self
-                .cold_row_at(&stripe, key_bytes.as_ref(), hash, expected)
-                .is_some();
+            let row_at_expected =
+                self.has_live_cold_row(&stripe, key_bytes.as_ref(), hash, expected, now_ms);
             #[cfg(feature = "spill")]
             let thawed = {
                 match self.thaw_for_apply(
@@ -1127,6 +1152,7 @@ where
                     &cold_reads,
                     resolver,
                     OnFailedRead::Refuse,
+                    now_ms,
                     &mut prefetched_spilled,
                 ) {
                     Thaw::NotCold => None,
@@ -1134,27 +1160,33 @@ where
                     Thaw::Thawed(thawed, _) => Some((thawed, key_bytes.clone())),
                 }
             };
-            let current = stripe
+            #[cfg(feature = "spill")]
+            let has_thaw = thawed.is_some();
+            #[cfg(feature = "spill")]
+            let mut thawing = self.thawing(&mut stripe, hash, thawed);
+            #[cfg(feature = "spill")]
+            let held: &mut Stripe<K, V> = &mut thawing;
+            #[cfg(not(feature = "spill"))]
+            let held: &mut Stripe<K, V> = &mut stripe;
+            let current = held
                 .live
                 .find(hash, |l| record_key(&l.record) == key_bytes.as_ref())
                 .is_some_and(|live| {
                     live.ver() == expected
-                        && !self.is_absent(live, key_bytes.as_ref(), &stripe.long_ttl, now_ms)
+                        && !self.is_absent(live, key_bytes.as_ref(), &held.long_ttl, now_ms)
                 });
             // A damaged record at the version read drops its row in the thaw,
             // and the apply lands over it.
             #[cfg(feature = "spill")]
             let current = current
                 || (row_at_expected
-                    && thawed.is_none()
+                    && !has_thaw
                     && self
-                        .cold_row_at(&stripe, key_bytes.as_ref(), hash, expected)
+                        .cold_row_at(held, key_bytes.as_ref(), hash, expected)
                         .is_none());
             if !current {
                 #[cfg(feature = "spill")]
-                if let Some((thawed, key_bytes)) = thawed {
-                    self.settle(&mut stripe, hash, &key_bytes, thawed);
-                }
+                thawing.settle();
                 break 'applied None;
             }
             let ctx = ApplyCtx {
@@ -1180,7 +1212,7 @@ where
                 held_only: false,
             };
             let (outcome, displaced_spilled) = apply_locked(
-                &mut stripe,
+                held,
                 &ctx,
                 EntryKey {
                     hash,
@@ -1192,9 +1224,7 @@ where
             );
             self.note_spill_departure(displaced_spilled);
             #[cfg(feature = "spill")]
-            if let Some((thawed, key_bytes)) = thawed {
-                self.settle(&mut stripe, hash, &key_bytes, thawed);
-            }
+            thawing.settle();
             Some(outcome)
         };
         if matches!(outcome, Some(ApplyOutcome::Put { .. })) {

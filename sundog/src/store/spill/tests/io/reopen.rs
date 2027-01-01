@@ -1364,7 +1364,8 @@ fn reopen_keyless(
 fn keyless_reopen_opens_cold_on_one_bad_record() {
     // Each case spoils one entry of three.
     type Spoil = fn(&Path, &mut ColdHit);
-    let cases: [(&str, Spoil); 4] = [
+    let cases: [(&str, Spoil); 5] = [
+        ("hash", |_, hit| hit.hash ^= 1),
         ("damaged", |cache_dir, hit| {
             let path = cache_dir.join(region_file_name(hit.loc.region));
             let file = OpenOptions::new().write(true).open(path).unwrap();

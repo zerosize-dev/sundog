@@ -42,6 +42,18 @@ pub(crate) const fn local_verdict(residency: &Residency, live: bool) -> LocalRea
     }
 }
 
+/// [`local_verdict`] of a read of a key for which this node holds `local`:
+/// an owned, trusted part whose copy cannot be read answers
+/// [`LocalRead::Unreadable`] whatever its cold mark, since only another
+/// owner's copy answers it. Pure; unit tested directly.
+pub(crate) const fn local_read_of(residency: &Residency, local: &LocalRecord) -> LocalRead {
+    if matches!(local, LocalRecord::Unreadable) && reads_local(residency) {
+        LocalRead::Unreadable
+    } else {
+        local_verdict(residency, local.is_live())
+    }
+}
+
 /// The residency a read that found nothing is judged by: `before`, read
 /// ahead of the record, with the cold mark also set when the part is marked
 /// after it, as `marked_after` says. An entry can leave a part between the
@@ -98,7 +110,10 @@ pub(crate) fn after_unreadable<V>(again: CopyRead<V>, record: &LocalRecord) -> C
         (CopyRead::Nothing, LocalRecord::Tombstone { .. } | LocalRecord::Lapsed { .. }) => {
             CopyRead::Nothing
         }
-        (CopyRead::Nothing, LocalRecord::Absent | LocalRecord::Live { .. }) => CopyRead::Unreadable,
+        (
+            CopyRead::Nothing,
+            LocalRecord::Absent | LocalRecord::Live { .. } | LocalRecord::Unreadable,
+        ) => CopyRead::Unreadable,
         (again @ (CopyRead::Value(_) | CopyRead::Unreadable), _) => again,
     }
 }
@@ -149,8 +164,13 @@ pub(crate) const fn fetch_serve_verdict(inputs: ServeInputs) -> ServeVerdict {
 /// What this node answers a peer's `Fetch` sent with an equal view hash,
 /// for a part with `residency` holding `local`: [`fetch_serve_verdict`]
 /// with the record served exactly when `records_for` sends one, a held
-/// record in a resident part. Pure; unit tested directly.
+/// record in a resident part. A resident, trusted part whose copy cannot be
+/// read is declined, as the responder declines a key it cannot read. Pure;
+/// unit tested directly.
 pub(crate) const fn serves_peers(residency: &Residency, local: &LocalRecord) -> ServeVerdict {
+    if matches!(local, LocalRecord::Unreadable) && residency.resident() && !residency.distrusted() {
+        return ServeVerdict::DeclineUnreadable;
+    }
     fetch_serve_verdict(ServeInputs {
         distrusted: residency.distrusted(),
         served: residency.resident() && local.is_held(),
@@ -167,7 +187,10 @@ pub(crate) fn read_source(local: LocalRead, probes: &[OwnerProbe]) -> ReadSource
     match local {
         LocalRead::Hit => ReadSource::Local { hit: true },
         LocalRead::Miss => ReadSource::Local { hit: false },
-        LocalRead::NotOwner | LocalRead::Distrusted | LocalRead::ColdMiss => probes
+        LocalRead::NotOwner
+        | LocalRead::Distrusted
+        | LocalRead::ColdMiss
+        | LocalRead::Unreadable => probes
             .iter()
             .find_map(|probe| match probe.answer {
                 ProbeAnswer::Held(rec) => Some(ReadSource::Owner {
@@ -355,6 +378,23 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_copy_is_unreadable_where_the_part_is_read_and_else_as_absent() {
+        for r in every_residency() {
+            let read = local_read_of(&r, &LocalRecord::Unreadable);
+            if reads_local(&r) {
+                assert_eq!(read, LocalRead::Unreadable, "{r:?}");
+            } else {
+                assert_eq!(read, local_verdict(&r, false), "{r:?}");
+            }
+            assert_eq!(
+                local_read_of(&r, &LocalRecord::Absent),
+                local_verdict(&r, false),
+                "{r:?}"
+            );
+        }
+    }
+
+    #[test]
     fn cold_since_keeps_a_mark_seen_before_or_after() {
         for r in every_residency() {
             for marked_after in [false, true] {
@@ -417,6 +457,7 @@ mod tests {
         };
         let cases = [
             (LocalRecord::Absent, CopyRead::Unreadable),
+            (LocalRecord::Unreadable, CopyRead::Unreadable),
             (LocalRecord::Tombstone { version }, CopyRead::Nothing),
             (
                 LocalRecord::Live {
@@ -472,9 +513,9 @@ mod tests {
             ServeVerdict::Serve => legacy::Reply::FoundSome,
             ServeVerdict::Stale => legacy::Reply::Stale,
             ServeVerdict::Miss => legacy::Reply::FoundNone,
-            ServeVerdict::DeclineDistrusted | ServeVerdict::DeclineCold => {
-                legacy::Reply::Unavailable
-            }
+            ServeVerdict::DeclineDistrusted
+            | ServeVerdict::DeclineCold
+            | ServeVerdict::DeclineUnreadable => legacy::Reply::Unavailable,
         }
     }
 
@@ -629,6 +670,7 @@ mod tests {
             LocalRead::NotOwner,
             LocalRead::Distrusted,
             LocalRead::ColdMiss,
+            LocalRead::Unreadable,
         ] {
             assert_eq!(read_source(local, &probes), owner(3, true), "{local:?}");
             assert_eq!(
@@ -695,26 +737,31 @@ mod tests {
                 expires_at_ms: Some(1),
                 cause: Lapse::Expired,
             },
+            LocalRecord::Unreadable,
         ];
         let mut seen = HashSet::new();
         for r in every_residency() {
             for local in records {
                 let verdict = serves_peers(&r, &local);
                 seen.insert(format!("{verdict:?}"));
-                assert_eq!(
-                    verdict,
+                let expected = if matches!(local, LocalRecord::Unreadable)
+                    && r.resident()
+                    && !r.distrusted()
+                {
+                    ServeVerdict::DeclineUnreadable
+                } else {
                     fetch_serve_verdict(ServeInputs {
                         distrusted: r.distrusted(),
                         served: r.resident() && local.is_held(),
                         views_match: true,
                         cold: r.cold(),
-                    }),
-                    "{r:?} {local:?}"
-                );
+                    })
+                };
+                assert_eq!(verdict, expected, "{r:?} {local:?}");
                 assert_ne!(verdict, ServeVerdict::Stale, "an equal hash is never stale");
             }
         }
-        assert_eq!(seen.len(), 4, "every verdict but Stale occurs: {seen:?}");
+        assert_eq!(seen.len(), 5, "every verdict but Stale occurs: {seen:?}");
     }
 
     #[test]
@@ -724,5 +771,6 @@ mod tests {
         assert!(!LocalRead::NotOwner.answers());
         assert!(!LocalRead::Distrusted.answers());
         assert!(!LocalRead::ColdMiss.answers());
+        assert!(!LocalRead::Unreadable.answers());
     }
 }

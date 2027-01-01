@@ -16,7 +16,6 @@ use crate::store::spill::spilled_is_current;
 
 #[cfg(feature = "spill")]
 use super::EntryState;
-#[cfg(feature = "spill")]
 use super::Stripe;
 #[cfg(feature = "spill")]
 use super::cold_read::{ColdReads, OnFailedRead, Thaw};
@@ -211,7 +210,9 @@ where
     /// live entry for `write.key` with the loader's value and corrects
     /// `live_count` for the net change. A tombstone or live entry at least
     /// as new as the fill, a removal or write that landed while the loader
-    /// ran, stays, and the fill is dropped.
+    /// ran, stays, and the fill is dropped. A cold row that cannot be read
+    /// stays too, unless it is lapsed at `now_ms`, which is removed and filled
+    /// over. A panic in the weigher leaves a cold row as it was.
     pub(crate) fn complete_fresh_load(
         &self,
         write: FreshLoad<'_, K, V>,
@@ -245,6 +246,7 @@ where
         hash: u64,
         key_bytes: &[u8],
         reads: &ColdReads,
+        now_ms: u64,
     ) -> Thaw {
         let bucket = stripe_index_from_hash(hash);
         let (thaw, dropped) = self.thaw(
@@ -255,6 +257,7 @@ where
             reads,
             false,
             OnFailedRead::Refuse,
+            now_ms,
         );
         self.note_spill_departures(dropped);
         thaw
@@ -298,49 +301,59 @@ where
             // value goes to the callers without being stored.
             #[cfg(feature = "spill")]
             let thawed = {
-                match self.thaw_for_fill(&mut stripe, hash, key_bytes.as_ref(), &cold_reads) {
+                match self.thaw_for_fill(&mut stripe, hash, key_bytes.as_ref(), &cold_reads, now_ms)
+                {
                     Thaw::NotCold => None,
                     Thaw::Refused => {
                         drop(stripe);
                         keep_stored(inflight, expected, value);
                         return FillOutcome::Superseded;
                     }
-                    Thaw::Thawed(thawed, _) => Some(thawed),
+                    Thaw::Thawed(thawed, _) => Some((thawed, key_bytes.clone())),
                 }
             };
-            let existing = stripe
+            // The weigher runs before a thawed entry is replaced, so that an
+            // unwind out of it leaves the row as it was.
+            #[cfg(feature = "spill")]
+            let thawing_a_row = thawed.is_some();
+            #[cfg(feature = "spill")]
+            let mut thawing = self.thawing(&mut stripe, hash, thawed);
+            #[cfg(feature = "spill")]
+            let held: &mut Stripe<K, V> = &mut thawing;
+            #[cfg(not(feature = "spill"))]
+            let held: &mut Stripe<K, V> = &mut stripe;
+            let existing = held
                 .tombstones
                 .get(key_bytes.as_ref())
                 .map(|t| t.ver)
                 .or_else(|| {
-                    stripe
-                        .live
+                    held.live
                         .find(hash, |l| record_key(&l.record) == key_bytes.as_ref())
                         .map(Live::ver)
                 });
             if !fill_replaces(existing, ver, expected) {
                 #[cfg(feature = "spill")]
-                if let Some(thawed) = thawed {
-                    self.settle(&mut stripe, hash, key_bytes.as_ref(), thawed);
-                }
+                thawing.settle();
                 drop(stripe);
                 inflight.finish();
                 return FillOutcome::Superseded;
             }
+            #[cfg(feature = "spill")]
+            let weighed = thawing_a_row.then(|| super::weigh(self.weigher.as_ref(), key, &value));
             // Judged before `remove_live` clears the entry's `long_ttl` row.
-            let replaced_visible = stripe
+            let replaced_visible = held
                 .live
                 .find(hash, |l| record_key(&l.record) == key_bytes.as_ref())
                 .is_some_and(|live| {
-                    !self.is_absent(live, key_bytes.as_ref(), &stripe.long_ttl, now_ms)
+                    !self.is_absent(live, key_bytes.as_ref(), &held.long_ttl, now_ms)
                 });
             let mut had_live = false;
-            if let Some(t) = stripe.tombstones.remove(key_bytes.as_ref()) {
+            if let Some(t) = held.tombstones.remove(key_bytes.as_ref()) {
                 self.digest[digest_slot(bucket, part)].fetch_xor(
                     entry_fingerprint(key_bytes.as_ref(), t.ver),
                     Ordering::Relaxed,
                 );
-            } else if let Some(removed) = remove_live(&mut stripe, hash, key_bytes.as_ref()) {
+            } else if let Some(removed) = remove_live(held, hash, key_bytes.as_ref()) {
                 had_live = true;
                 // A replacement is about to land below, so `live_count` nets
                 // to no change: `keep_count = true`.
@@ -353,13 +366,17 @@ where
                 entry_fingerprint(key_bytes.as_ref(), ver),
                 Ordering::Relaxed,
             );
+            #[cfg(feature = "spill")]
+            let weight =
+                weighed.unwrap_or_else(|| super::weigh(self.weigher.as_ref(), key, &value));
+            #[cfg(not(feature = "spill"))]
             let weight = super::weigh(self.weigher.as_ref(), key, &value);
             // `remove_live` already cleared any stale `long_ttl` row above.
             let (expiry, long_ttl_value) = encode_expiry(ver.wall_ms, expires_at_ms);
             if let Some(deadline) = long_ttl_value {
-                stripe.long_ttl.insert(key_bytes.clone(), deadline);
+                held.long_ttl.insert(key_bytes.clone(), deadline);
             }
-            stripe.live.insert_unique(
+            held.live.insert_unique(
                 hash,
                 Live::new(
                     build_resident_record(key_bytes.as_ref(), encoded.as_ref()),
@@ -373,14 +390,12 @@ where
                 hasher_for,
             );
             if let Some(exp) = expires_at_ms {
-                stripe.next_expiry_ms = stripe.next_expiry_ms.min(exp);
+                held.next_expiry_ms = held.next_expiry_ms.min(exp);
             }
             self.total_weight
                 .fetch_add(u64::from(weight), Ordering::Relaxed);
             #[cfg(feature = "spill")]
-            if let Some(thawed) = thawed {
-                self.settle(&mut stripe, hash, key_bytes.as_ref(), thawed);
-            }
+            thawing.settle();
             FillOutcome::Installed { replaced_visible }
         };
         inflight.finish();

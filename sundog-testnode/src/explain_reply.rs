@@ -54,9 +54,9 @@ pub(crate) struct ExplainReply {
 /// What a node stores for a key.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub(crate) struct Local {
-    /// `absent`, `tombstone`, `live` or `lapsed`.
+    /// `absent`, `tombstone`, `live`, `lapsed` or `unreadable`.
     pub kind: String,
-    /// The record's version, for every kind but `absent`.
+    /// The record's version, for every kind but `absent` and `unreadable`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     /// The record's expiry, for `live` and `lapsed`.
@@ -97,10 +97,10 @@ pub(crate) struct Distributed {
     /// The node's residency marks for the key's part.
     pub residency: Marks,
     /// What the node's own copy makes of a fetch: `hit`, `miss`,
-    /// `not_owner`, `distrusted` or `cold_miss`.
+    /// `not_owner`, `distrusted`, `cold_miss` or `unreadable`.
     pub local_read: String,
     /// What the node answers a peer's fetch: `serve`, `stale`, `miss`,
-    /// `decline_distrusted` or `decline_cold`.
+    /// `decline_distrusted`, `decline_cold` or `decline_unreadable`.
     pub serves_peers: String,
     /// Each other owner's answer, in owner order.
     pub probes: Vec<Probe>,
@@ -210,6 +210,10 @@ fn local(record: &LocalRecord) -> Local {
     match *record {
         LocalRecord::Absent => Local {
             kind: "absent".to_string(),
+            ..Local::default()
+        },
+        LocalRecord::Unreadable => Local {
+            kind: "unreadable".to_string(),
             ..Local::default()
         },
         LocalRecord::Tombstone { version, .. } => Local {
@@ -346,6 +350,7 @@ fn local_read_token(read: LocalRead) -> String {
         LocalRead::NotOwner => "not_owner".to_string(),
         LocalRead::Distrusted => "distrusted".to_string(),
         LocalRead::ColdMiss => "cold_miss".to_string(),
+        LocalRead::Unreadable => "unreadable".to_string(),
         unknown => other_token(&format!("{unknown:?}")),
     }
 }
@@ -357,6 +362,7 @@ fn serve_token(verdict: ServeVerdict) -> String {
         ServeVerdict::Miss => "miss".to_string(),
         ServeVerdict::DeclineDistrusted => "decline_distrusted".to_string(),
         ServeVerdict::DeclineCold => "decline_cold".to_string(),
+        ServeVerdict::DeclineUnreadable => "decline_unreadable".to_string(),
         unknown => other_token(&format!("{unknown:?}")),
     }
 }
@@ -759,6 +765,7 @@ mod tests {
             (LocalRead::NotOwner, "not_owner"),
             (LocalRead::Distrusted, "distrusted"),
             (LocalRead::ColdMiss, "cold_miss"),
+            (LocalRead::Unreadable, "unreadable"),
         ] {
             assert_eq!(local_read_token(read), token);
         }
@@ -768,6 +775,7 @@ mod tests {
             (ServeVerdict::Miss, "miss"),
             (ServeVerdict::DeclineDistrusted, "decline_distrusted"),
             (ServeVerdict::DeclineCold, "decline_cold"),
+            (ServeVerdict::DeclineUnreadable, "decline_unreadable"),
         ] {
             assert_eq!(serve_token(verdict), token);
         }
@@ -824,6 +832,15 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn an_unreadable_record_has_no_version_or_expiry() {
+        let unreadable = local(&LocalRecord::Unreadable);
+        assert_eq!(unreadable.kind, "unreadable");
+        assert_eq!(unreadable.version, None);
+        assert_eq!(unreadable.expires_at_ms, Expiry::Omitted);
+        assert_eq!(unreadable.spilled, None);
     }
 
     #[test]

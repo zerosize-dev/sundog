@@ -148,7 +148,10 @@ pub(super) fn key_answer(classified: Classified) -> KeyAnswer {
         Some((ServeVerdict::Miss, _)) => KeyAnswer::Missed,
         Some((ServeVerdict::Stale, _)) => KeyAnswer::Stale,
         Some((
-            ServeVerdict::Serve | ServeVerdict::DeclineDistrusted | ServeVerdict::DeclineCold,
+            ServeVerdict::Serve
+            | ServeVerdict::DeclineDistrusted
+            | ServeVerdict::DeclineCold
+            | ServeVerdict::DeclineUnreadable,
             _,
         ))
         | None => KeyAnswer::Unlisted,

@@ -240,6 +240,30 @@ fn read_spilled_locked_answers_the_slab_too() {
 }
 
 #[test]
+fn a_row_that_cannot_be_read_reads_unreadable_only_while_a_read_returns_it() {
+    let rig = Rig::with_tti("cold-read-unreadable", false, Some(Duration::from_secs(60)));
+    let written = now_ms();
+    let deadline = written + 3_600_000;
+    let _ = spill_at(&rig, 1, hlc(2, 1), Some(deadline));
+    let kb = key_bytes(1);
+    let engine = &rig.engine;
+    rig.tier.fail_reads(true);
+
+    assert_eq!(
+        engine.inspect(kb.as_ref(), written + 1_000),
+        LocalRecord::Unreadable
+    );
+    assert!(!engine.contains_key(&1, written + 1_000));
+    for lapsed_at in [written + 120_000, deadline] {
+        assert_eq!(
+            engine.inspect(kb.as_ref(), lapsed_at),
+            LocalRecord::Absent,
+            "a read returns no lapsed entry, read or not"
+        );
+    }
+}
+
+#[test]
 fn an_expired_or_idle_cold_row_lapses() {
     let rig = Rig::with_tti("cold-read-lapsed", false, Some(Duration::from_secs(60)));
     let written = now_ms();
@@ -586,6 +610,7 @@ fn thaw_makes_refuses_or_drops_by_what_the_read_says() {
             &ColdReads::new(),
             false,
             on_failed,
+            now_ms(),
         );
         rig.engine.note_spill_departures(dropped);
         let made = match thaw {
@@ -633,7 +658,7 @@ fn an_engine_with_no_tier_reads_the_records_filed_for_its_rows() {
 
     assert!(engine.needs_cold_read(kb.as_ref(), hash(1)));
     assert!(engine.contains_key(&1, now_ms()));
-    engine.invalidate_local(kb.as_ref(), hash(1));
+    engine.invalidate_local(kb.as_ref(), hash(1), now_ms());
     assert!(!engine.contains_key(&1, now_ms()));
     assert_eq!(engine.live_entry_count(), 0);
 }

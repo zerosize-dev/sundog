@@ -325,6 +325,8 @@ fn weigh<K, V>(weigher: Option<&Weigher<K, V>>, key: &K, value: &V) -> u32 {
 pub(crate) struct Written {
     hashes: HashTable<u64>,
     ignored_tombstones: u64,
+    #[cfg(feature = "spill")]
+    ignored_unread: u64,
 }
 
 impl Written {
@@ -359,6 +361,13 @@ impl Written {
     /// lapsed so far.
     pub(crate) const fn ignored_tombstones(&self) -> u64 {
         self.ignored_tombstones
+    }
+
+    /// How many of [`Written::ignored_tombstones`] are for a key whose write
+    /// a stored record that cannot be read also refused.
+    #[cfg(feature = "spill")]
+    pub(crate) const fn ignored_unread(&self) -> u64 {
+        self.ignored_unread
     }
 
     /// Whether `live` is one of the entries these writes stored.

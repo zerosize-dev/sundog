@@ -235,7 +235,7 @@ async fn only_donor_never_reads_a_key(name: &'static str, keyless: bool) {
             let key_bytes = encode_key(&key).expect("u32 encodes");
             assert_eq!(
                 cache_a.shard.local_record(&key_bytes).1,
-                LocalRecord::Absent
+                LocalRecord::Unreadable
             );
         }
         nothing_transferred();

@@ -36,24 +36,46 @@ impl Rig {
         Self { engine, tier, dir }
     }
 
+    /// A rig whose entries `weigher` weighs, in the fingerprint layout or
+    /// with `fingerprint` off in the classic one.
+    pub(super) fn weighed(label: &str, weigher: Weigher<u32, String>, fingerprint: bool) -> Self {
+        let dir = temp_dir(label);
+        let (engine, tier) = Self::build(&dir, label, false, None, Some(weigher), fingerprint);
+        Self { engine, tier, dir }
+    }
+
     fn open(
         dir: &Path,
         label: &str,
         keeps_ttl_keys: bool,
         tti: Option<Duration>,
     ) -> (Arc<Engine<u32, String>>, Arc<SpillTier>) {
+        Self::build(dir, label, keeps_ttl_keys, tti, None, true)
+    }
+
+    fn build(
+        dir: &Path,
+        label: &str,
+        keeps_ttl_keys: bool,
+        tti: Option<Duration>,
+        weigher: Option<Weigher<u32, String>>,
+        fingerprint: bool,
+    ) -> (Arc<Engine<u32, String>>, Arc<SpillTier>) {
         let cfg = SpillConfig::new(dir, 8192)
             .region_bytes(4096)
-            .fingerprint_index(true);
+            .fingerprint_index(fingerprint);
         let tier = Arc::new(SpillTier::open(&cfg, label).expect("tier opens"));
-        let engine = Engine::<u32, String>::new(u64::MAX, tti, None, None).count_resident_bytes();
-        engine.init_cold(
-            tier.region_count(),
-            ColdPolicy {
-                keeps_ttl_keys,
-                drops_on_peer_failure: false,
-            },
-        );
+        let engine =
+            Engine::<u32, String>::new(u64::MAX, tti, weigher, None).count_resident_bytes();
+        if fingerprint {
+            engine.init_cold(
+                tier.region_count(),
+                ColdPolicy {
+                    keeps_ttl_keys,
+                    drops_on_peer_failure: false,
+                },
+            );
+        }
         engine.set_spill(Arc::clone(&tier));
         let engine = Arc::new(engine);
         tier.attach(Arc::downgrade(&(Arc::clone(&engine) as Arc<dyn SpillSink>)));

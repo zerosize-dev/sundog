@@ -171,25 +171,13 @@ where
         hash: u64,
         now_ms: u64,
     ) -> Option<(Hlc, Option<u64>)> {
-        let hot = |stripe: &Stripe<K, V>| {
-            let live = stripe
-                .live
-                .find(hash, |l| record_key(&l.record) == key_bytes)?;
-            Some(
-                (!self.is_absent(live, key_bytes, &stripe.long_ttl, now_ms)).then(|| {
-                    (
-                        live.ver(),
-                        decode_expiry(live.wall_ms, live.expiry, key_bytes, &stripe.long_ttl),
-                    )
-                }),
-            )
-        };
+        let hot = |stripe: &Stripe<K, V>| self.slab_lifetime(stripe, key_bytes, hash, now_ms);
         #[cfg(feature = "spill")]
         {
             match self.cold_probe(key_bytes, hash, now_ms, false, hot) {
                 Probe::Hot(answer) => answer,
                 Probe::Cold { hit, ver, .. } => Some((ver, hit.expires_at_ms)),
-                Probe::Absent => None,
+                Probe::Unreadable | Probe::Absent => None,
             }
         }
         #[cfg(not(feature = "spill"))]
@@ -198,12 +186,61 @@ where
         }
     }
 
+    /// The version and expiry of the slab entry of `key_bytes` in `stripe`:
+    /// `None` with no slab entry, and `Some(None)` for one that is not live at
+    /// `now_ms`.
+    #[allow(
+        clippy::option_option,
+        reason = "the outer `None` says the slab does not answer"
+    )]
+    fn slab_lifetime(
+        &self,
+        stripe: &Stripe<K, V>,
+        key_bytes: &[u8],
+        hash: u64,
+        now_ms: u64,
+    ) -> Option<Option<(Hlc, Option<u64>)>> {
+        let live = stripe
+            .live
+            .find(hash, |l| record_key(&l.record) == key_bytes)?;
+        Some(
+            (!self.is_absent(live, key_bytes, &stripe.long_ttl, now_ms)).then(|| {
+                (
+                    live.ver(),
+                    decode_expiry(live.wall_ms, live.expiry, key_bytes, &stripe.long_ttl),
+                )
+            }),
+        )
+    }
+
+    /// [`Engine::lifetime_of`] with no disk read: `None` when only the record
+    /// behind a cold row can answer.
+    #[cfg(feature = "spill")]
+    #[allow(
+        clippy::option_option,
+        reason = "the outer `None` says only a record can answer"
+    )]
+    pub(crate) fn lifetime_in_ram(
+        &self,
+        key_bytes: &[u8],
+        hash: u64,
+        now_ms: u64,
+    ) -> Option<Option<(Hlc, Option<u64>)>> {
+        let hot = |stripe: &Stripe<K, V>| self.slab_lifetime(stripe, key_bytes, hash, now_ms);
+        self.probe_ram(key_bytes, hash, now_ms, false, hot)
+            .map(|probe| match probe {
+                Probe::Hot(held) => held,
+                Probe::Cold { .. } | Probe::Unreadable | Probe::Absent => None,
+            })
+    }
+
     /// What this engine stores for `key_bytes` at `now_ms`: a tombstone,
     /// a live entry resident or spilled, an entry a read no longer returns
     /// and a sweep has not reclaimed, or nothing. No recency touch and no
     /// value decode. One stripe read lock and no disk read, except for a key
     /// only a cold row can hold, whose record is read on the calling thread
-    /// for its version.
+    /// for its version: where that record cannot be read or used, the answer
+    /// is [`LocalRecord::Unreadable`].
     pub(crate) fn inspect(&self, key_bytes: &[u8], now_ms: u64) -> LocalRecord {
         let hash = hash_key_bytes(key_bytes);
         let hot = |stripe: &Stripe<K, V>| self.slab_record(stripe, key_bytes, hash, now_ms);
@@ -231,6 +268,7 @@ where
                         }
                     }
                 }
+                Probe::Unreadable => LocalRecord::Unreadable,
                 Probe::Absent => LocalRecord::Absent,
             }
         }
@@ -257,7 +295,7 @@ where
                     self.touch_row(hit.loc, hash, now_ms);
                     true
                 }
-                Probe::Absent => false,
+                Probe::Unreadable | Probe::Absent => false,
             }
         }
         #[cfg(not(feature = "spill"))]
@@ -328,7 +366,7 @@ where
         self.probe_ram(key_bytes, hash, now_ms, true, hot)
             .map(|probe| match probe {
                 Probe::Hot(record) => record,
-                Probe::Cold { .. } | Probe::Absent => LocalRecord::Absent,
+                Probe::Cold { .. } | Probe::Unreadable | Probe::Absent => LocalRecord::Absent,
             })
     }
 
@@ -474,7 +512,7 @@ where
             match self.cold_probe(key_bytes, hash, now_ms, false, hot) {
                 Probe::Hot(answer) => answer,
                 Probe::Cold { hit, .. } => Some(left(hit.expires_at_ms)),
-                Probe::Absent => None,
+                Probe::Unreadable | Probe::Absent => None,
             }
         }
         #[cfg(not(feature = "spill"))]

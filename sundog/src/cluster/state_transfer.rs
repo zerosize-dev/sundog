@@ -560,6 +560,17 @@ pub(crate) const fn vouches_for_bucket(refused: usize) -> bool {
     refused == 0
 }
 
+/// The log line for a withheld bucket ack, where `unreadable` records of the
+/// bucket met a stored record the shard cannot read. With none, every record
+/// not taken was refused for its stamp. Pure; unit tested directly.
+const fn withheld_ack_line(unreadable: usize) -> &'static str {
+    if unreadable == 0 {
+        "records of the bucket were refused for clock skew; its ack is withheld"
+    } else {
+        "records of the bucket were not taken; its ack is withheld"
+    }
+}
+
 /// [`pull_from_donor`]'s bucket-scoped sibling: applies every
 /// [`BucketStreamItem::Chunk`] the same way, but also invokes
 /// `on_bucket_done` as each [`BucketStreamItem::BucketDone`] arrives, ahead
@@ -598,6 +609,8 @@ where
     // Records not taken since the last `BucketDone`: the donor's copy of them
     // is the only one, so it must not be told the bucket landed.
     let mut refused: usize = 0;
+    // The ones among them that met a stored record the shard cannot read.
+    let mut unreadable: usize = 0;
     loop {
         match stream.next().await {
             Some(Ok(BucketStreamItem::Chunk(chunk))) => {
@@ -608,15 +621,13 @@ where
                 applied += chunk.len() as u64;
                 let taken = shard.apply_remote_batch_counted(chunk).await;
                 refused += taken.refused_for_skew + taken.unreadable;
+                unreadable += taken.unreadable;
             }
             Some(Ok(BucketStreamItem::BucketDone { bucket, veto })) => {
+                let line = withheld_ack_line(std::mem::take(&mut unreadable));
                 if !vouches_for_bucket(std::mem::take(&mut refused)) {
                     veto.withhold();
-                    tracing::debug!(
-                        %donor,
-                        bucket,
-                        "records of the bucket were not taken; its ack is withheld"
-                    );
+                    tracing::debug!(%donor, bucket, "{line}");
                 }
                 on_bucket_done(bucket);
             }
@@ -1077,6 +1088,14 @@ mod tests {
 
     #[test]
     fn a_bucket_is_vouched_for_only_when_no_record_was_refused() {
+        assert_eq!(
+            withheld_ack_line(0),
+            "records of the bucket were refused for clock skew; its ack is withheld"
+        );
+        assert_eq!(
+            withheld_ack_line(2),
+            "records of the bucket were not taken; its ack is withheld"
+        );
         assert!(vouches_for_bucket(0));
         assert!(!vouches_for_bucket(1));
         assert!(!vouches_for_bucket(usize::MAX));

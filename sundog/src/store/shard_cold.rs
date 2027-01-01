@@ -251,8 +251,12 @@ where
         let Ok(permit) = Arc::clone(&spill_read.semaphore).acquire_owned().await else {
             return ColdAt::Failed;
         };
+        #[cfg(test)]
+        let engine = Arc::clone(&self.engine);
         let read = tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            #[cfg(test)]
+            engine.debug_note_read_thread();
             read_cold_blocking::<V>(&tier, &hit, false)
         })
         .await

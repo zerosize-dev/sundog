@@ -362,6 +362,10 @@ value is on disk), or a `Lapsed` entry a read no longer returns because it
 `Invalidation` cache, or a cache with a merging resolver, reports `Absent` for
 it. A delete this node ignored because it arrived past its retention leaves no
 tombstone, so the key reads as the `Live` entry it holds or as `Absent`.
+Under the spill tier's fingerprint index, `explain` reads the record of a key
+spilled without one, and reports `Unreadable` when it cannot: the entry's
+version and expiry are unknown. An entry past its expiry or idle whose record
+cannot be read reports `Absent`.
 `source` predicts where a `fetch` takes its answer. In a `Distributed`
 cache, `distributed` adds:
 
@@ -378,8 +382,10 @@ cache, `distributed` adds:
   local hit untrusted. `releasing_for` is how long this node has kept a
   part it no longer owns.
 - `local_read`: what this node's copy makes of a fetch. `Hit` and `Miss`
-  answer here; `NotOwner`, `Distrusted` and `ColdMiss` ask the owners.
-- `serves_peers`: what this node answers another node's fetch.
+  answer here; `NotOwner`, `Distrusted`, `ColdMiss` and `Unreadable` ask the
+  owners.
+- `serves_peers`: what this node answers another node's fetch. It declines one
+  for an entry it cannot read.
 - `probes`: each other owner's answer to the fetch a read sends:
 
 | Answer | Meaning |
@@ -563,28 +569,37 @@ what a `SpillConfig::fingerprint_index` setting changed since the close reports.
 ### A spilled record cannot be read
 
 Under the spill tier's fingerprint index, a node that cannot read the record of
-a spilled key cannot tell which version it holds. A peer's write, delete or
-invalidation for it is then not stored, except in a `Mode::Invalidation` cache,
-which drops the entry. The first such refusal in each cache logs at `warn`
-`sundog spill: a write is not stored because the record of the stored value
-cannot be read, so the two cannot be ordered. A sender that keeps the record
-sends it again`, and every later one logs at `debug` `sundog spill: a write is
-not stored: the stored record cannot be read`. Both carry the `cache` and the
-write's `origin`.
+a spilled key cannot tell which version it holds. A peer's write or delete for
+it is then not stored, except in a `Mode::Invalidation` cache, which drops the
+entry. The first such refusal in each cache logs at `warn` `sundog spill: a
+write is not stored because the record of the stored value cannot be read, so
+the two cannot be ordered. A sender that keeps the record sends it again`, and
+every later one logs at `debug` `sundog spill: a write is not stored: the stored
+record cannot be read`. Both carry the `cache` and the write's `origin`.
+
+A peer's invalidation drops the entry in every mode, as a write or delete made
+on the node and `invalidate_local` do. Each entry one of these drops logs at
+`warn` `sundog spill: a stored record cannot be read; the entry is dropped`. An
+entry past its expiry or idle is removed with neither line.
+
 `keys`, `for_each_key` and an anti-entropy listing that meet such a record leave
 its key out and warn `sundog spill: stored records cannot be read; their keys
 are not listed`, with the count and the first error.
 
 `Cache::clear` returns `CacheError::SpillUnreadable`, which reads `cache "…"
-could not read N spilled entries, which clear did not remove`. Every key it can
+could not read N spilled entries, which clear did not delete`. Every key it can
 read is removed, and a later `clear` removes the rest once their records read.
+N also counts the entries `clear` finds damaged, which are dropped. Such
+an entry is gone from this node and is not tombstoned, since its key cannot be
+proven: it can return from another owner's copy, and a later `clear` removes
+what returned.
 
 Check the disk of the node that logs these. The failed reads of the calls that
 `sundog_spill_reads_total` counts raise its `outcome="io_error"`. The reads a
 write makes are not counted there, so a node that only refuses writes shows the
 log line and no rise in the counter. The refusals last until a read succeeds,
-or until the ring reclaims the region. A write or delete made on the node
-itself drops the unreadable copy and applies.
+the entry expires or goes idle, or the ring reclaims the region. A write or
+delete made on the node itself drops the unreadable copy and applies.
 
 ## Restarting and upgrading
 

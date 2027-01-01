@@ -159,6 +159,9 @@ async fn a_fingerprint_node_converges_with_a_classic_node() {
     /// Long enough for the fill and every check ahead of the expiry.
     const TTL_MS: &str = "60000";
     const EXPIRY_WAIT: Duration = Duration::from_secs(150);
+    /// Under the difference between what an entry spilled with its key and
+    /// one spilled without it are each charged.
+    const MIN_SAVED_PER_COLD_KEY: u64 = 20;
 
     require_containers!();
 
@@ -167,13 +170,18 @@ async fn a_fingerprint_node_converges_with_a_classic_node() {
     // Every read that promotes an entry spills another one again, so the ring
     // has room for many passes over the keys and reclaims no region.
     let spill_capacity_bytes = (total_weight + u64::from(FILL_COUNT) * 64) * 16;
-    let classic_env = spill_node_env(
+    let mut classic_env = spill_node_env(
         ram_budget_bytes,
         spill_capacity_bytes,
         SPILL_REGION_BYTES,
         spill_capacity_bytes,
         false,
     );
+    // A ceiling no fill reaches, so each node counts its resident bytes.
+    classic_env.push((
+        "SUNDOG_TESTNODE_MAX_RESIDENT_BYTES".to_string(),
+        (1u64 << 40).to_string(),
+    ));
     let mut fingerprint_env = classic_env.clone();
     fingerprint_env.push((
         "SUNDOG_TESTNODE_SPILL_FINGERPRINT_INDEX".to_string(),
@@ -244,6 +252,28 @@ async fn a_fingerprint_node_converges_with_a_classic_node() {
         "a has only {} filled keys spilled",
         cold.len()
     );
+    // Both nodes hold the same entries, and only the fingerprint tier drops
+    // the key of a spilled one, so its node counts fewer resident bytes.
+    let saved_at_least = cold.len() as u64 * MIN_SAVED_PER_COLD_KEY;
+    eventually_reporting(
+        "the fingerprint node counts fewer resident bytes than the classic one",
+        CONVERGE_WAIT,
+        &[&a, &b],
+        || async {
+            let a_bytes = scrape_metric(&a, "sundog_cache_bytes", ("cache", "it")).await;
+            let b_bytes = scrape_metric(&b, "sundog_cache_bytes", ("cache", "it")).await;
+            (a_bytes > 0 && b_bytes.saturating_sub(a_bytes) >= saved_at_least)
+                .then_some(())
+                .ok_or_else(|| {
+                    format!(
+                        "resident bytes of a {a_bytes} and b {b_bytes}, \
+                         expected a under b by {saved_at_least}"
+                    )
+                })
+        },
+    )
+    .await;
+
     let mut expected: BTreeMap<String, Option<String>> = (0..FILL_COUNT)
         .map(|i| (format!("k{i}"), Some(format!("v{i}"))))
         .collect();

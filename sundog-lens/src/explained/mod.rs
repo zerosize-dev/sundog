@@ -89,6 +89,9 @@ tokens! {
         /// The node owns the part but it is cold, so a miss says nothing and
         /// the fetch asks the owners.
         ColdMiss = "cold_miss" => "cold miss",
+        /// The node owns the part but cannot read its copy, so the fetch asks
+        /// the owners.
+        Unreadable = "unreadable" => "unreadable",
     }
 
     /// What a node answers a peer's fetch.
@@ -103,6 +106,8 @@ tokens! {
         DeclineDistrusted = "decline_distrusted" => "declines (distrusted)",
         /// The node declines because the part is cold.
         DeclineCold = "decline_cold" => "declines (cold)",
+        /// The node declines because it cannot read its copy.
+        DeclineUnreadable = "decline_unreadable" => "declines (unreadable)",
     }
 
     /// What a fetch makes of an owner's record.
@@ -204,6 +209,8 @@ pub enum Local {
         /// Why a read no longer returns it.
         cause: Lapse,
     },
+    /// The node holds an entry whose record it cannot read.
+    Unreadable,
     /// A kind this build has no name for, verbatim.
     Other(String),
 }
@@ -226,6 +233,7 @@ impl From<WireLocal> for Local {
     fn from(wire: WireLocal) -> Self {
         match wire.kind.as_str() {
             "absent" => Self::Absent,
+            "unreadable" => Self::Unreadable,
             "tombstone" => Self::Tombstone {
                 version: wire.version,
             },

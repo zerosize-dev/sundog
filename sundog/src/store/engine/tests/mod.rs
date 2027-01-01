@@ -223,6 +223,7 @@ where
         &key_bytes,
         &resolver,
         arrival,
+        now_ms,
         &mut prefetched_spilled,
     );
     let ctx = ApplyCtx {
@@ -269,6 +270,10 @@ where
 /// as the write path does, adding the value the thaw read to `prefetched`.
 /// The caller settles it after the apply.
 #[cfg(feature = "spill")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Engine::thaw_for_apply's arguments"
+)]
 fn thaw_for_apply<K, V>(
     engine: &Engine<K, V>,
     stripe: &mut Stripe<K, V>,
@@ -276,6 +281,7 @@ fn thaw_for_apply<K, V>(
     key_bytes: &Bytes,
     resolver: &dyn ConflictResolver,
     arrival: Arrival,
+    now_ms: u64,
     prefetched: &mut std::collections::HashMap<crate::store::spill::SpillLoc, Bytes>,
 ) -> Option<super::cold_read::Thawed>
 where
@@ -290,6 +296,7 @@ where
         &std::collections::HashMap::new(),
         resolver,
         super::cold_read::on_failed_read(arrival, engine.cold_drops_on_peer_failure()),
+        now_ms,
         prefetched,
     ) {
         super::cold_read::Thaw::Thawed(thawed, _) => Some(thawed),
@@ -344,6 +351,7 @@ where
         &key_bytes,
         resolver,
         Arrival::Local,
+        now_ms,
         &mut prefetched_spilled,
     );
     let ctx = ApplyCtx {

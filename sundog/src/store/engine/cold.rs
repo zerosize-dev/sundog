@@ -341,6 +341,13 @@ impl ColdStore {
         }
     }
 
+    /// Test-only: records the calling thread as one a record is read on,
+    /// running no hook.
+    #[cfg(test)]
+    pub(super) fn note_read_thread(&self) {
+        self.read_threads.lock().push(std::thread::current().id());
+    }
+
     /// Test-only: makes `hook` run before each record read.
     #[cfg(test)]
     pub(super) fn set_read_hook(&self, hook: ReadHook) {

@@ -4,6 +4,7 @@ mod claim_cancel;
 mod cold;
 mod cold_list;
 mod cold_serve;
+mod drops;
 mod fan_out;
 mod get_many;
 mod mutations;

@@ -326,15 +326,21 @@ where
         now_ms: u64,
     ) -> Option<(Hlc, Option<u64>)> {
         #[cfg(feature = "spill")]
-        if self.engine.needs_cold_read(key_bytes, hash) {
+        {
+            // One lock hold says what RAM holds or that a record must be read,
+            // so no entry moves to disk between the two.
+            let in_ram = self.engine.lifetime_in_ram(key_bytes, hash, now_ms);
+            self.engine.run_probe_hook(false);
+            if let Some(held) = in_ram {
+                return held;
+            }
             let engine = std::sync::Arc::clone(&self.engine);
             let key_bytes = key_bytes.clone();
-            return tokio::task::spawn_blocking(move || {
-                engine.lifetime_of(&key_bytes, hash, now_ms)
-            })
-            .await
-            .unwrap_or(None);
+            tokio::task::spawn_blocking(move || engine.lifetime_of(&key_bytes, hash, now_ms))
+                .await
+                .unwrap_or(None)
         }
+        #[cfg(not(feature = "spill"))]
         self.engine.lifetime_of(key_bytes, hash, now_ms)
     }
 
@@ -1291,6 +1297,62 @@ mod tests {
             .expect("the dropped pass released the key");
         s.engine.abandon_inflight(&key_bytes, hash, &freed);
         assert_eq!(s.get(&1).await, Some("a".to_string()));
+    }
+
+    #[cfg(feature = "spill")]
+    #[tokio::test]
+    async fn a_key_moving_to_disk_under_a_recheck_is_not_read_on_the_runtime_thread() {
+        let dir = std::env::temp_dir().join(format!(
+            "sundog-refresh-moving-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id(),
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = crate::store::spill::SpillConfig::new(&dir, 1 << 20)
+            .region_bytes(4096)
+            .fingerprint_index(true);
+        let s = Arc::new(
+            Shard::<u32, String>::new(
+                SmolStr::new("refresh-moving"),
+                Mode::Local,
+                NodeId::from(1),
+                1,
+                None,
+                None,
+            )
+            .with_spill(&cfg)
+            .expect("tier opens"),
+        );
+        s.insert(1, "v".to_string()).await.expect("insert");
+        let key_bytes = encode_key(&1u32).expect("encodes");
+        let hash = engine::hash_key_bytes(key_bytes.as_ref());
+        let moved = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (shard, ran) = (Arc::clone(&s), Arc::clone(&moved));
+        // Between what RAM says and what follows it, a second write pushes
+        // the key out to a cold row.
+        s.engine.set_probe_hook(move |_| {
+            if ran.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            shard.insert_sync(2, "w".to_string()).expect("insert");
+            let started = std::time::Instant::now();
+            while shard.engine.debug_cold_rows(hash).is_empty() {
+                assert!(started.elapsed() < Duration::from_secs(5), "a cold row");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let _ = s.engine.debug_take_read_threads();
+
+        let held = s.lifetime_off_thread(&key_bytes, hash, s.now_ms()).await;
+
+        assert!(moved.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(held.is_some());
+        let here = std::thread::current().id();
+        assert!(
+            !s.engine.debug_take_read_threads().contains(&here),
+            "a record is read on the runtime thread"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(feature = "spill")]

@@ -690,8 +690,8 @@ fn validate_snapshot_entries(
 }
 
 /// [`validate_snapshot_entries`] for a keyless snapshot: each record must
-/// verify against its entry's fingerprint, which covers its key and version.
-/// The versions come from the records, one read at a time, so no key stays in
+/// verify against its entry's fingerprint, which covers its key and version,
+/// and its key must hash to the entry's hash, which files it. The versions come from the records, one read at a time, so no key stays in
 /// RAM.
 fn validate_keyless_entries(
     region_files: &[File],
@@ -709,6 +709,7 @@ fn validate_keyless_entries(
         |hit, key, record| {
             max_ver = max_ver.max(Some(record.ver));
             entry_fingerprint(&key, record.ver) == hit.fingerprint
+                && hash_key_bytes(&key) == hit.hash
         },
     );
     Validated {

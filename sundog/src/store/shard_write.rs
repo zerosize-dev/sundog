@@ -128,10 +128,11 @@ where
     /// a [`Shard::with_max_resident_bytes`] ceiling and `None` without one:
     /// a fixed per-entry overhead for the entry slot and its index row,
     /// plus each record's heap-held key and value bytes. A spilled entry
-    /// counts only its key, or 41 bytes where the spill tier's fingerprint
-    /// index drops the key. A lower bound on the process memory the entries
-    /// occupy, since allocator rounding and spare arena capacity are not
-    /// counted.
+    /// counts only its key. One that the spill tier's fingerprint index holds
+    /// without its key counts 41 bytes, or 58 where its deadline is too far
+    /// off for its row, as with a TTL longer than about 49.7 days. A lower
+    /// bound on the process memory the entries occupy, since allocator
+    /// rounding and spare arena capacity are not counted.
     #[must_use]
     pub fn resident_bytes(&self) -> Option<u64> {
         self.engine.resident_bytes()
@@ -1147,16 +1148,20 @@ where
     ///
     /// As [`Shard::remove_many`]. With the spill tier's fingerprint index on,
     /// also `CacheError::SpillUnreadable` when the records naming some spilled
-    /// keys cannot be read: every key that can be read is tombstoned, and
-    /// those entries stay.
+    /// keys cannot be read or are damaged: every key that can be read is
+    /// tombstoned. An entry whose record cannot be read stays, and a later
+    /// `clear` removes it once the record reads. An entry whose record is
+    /// damaged is gone from this node and is not tombstoned, since its key
+    /// cannot be proven: it can return from another owner's copy, and a later
+    /// `clear` removes what returned.
     pub async fn clear(&self) -> Result<(), CacheError> {
         let (keys, unread) = self.keys_to_clear().await;
         self.remove_many(keys).await?;
         self.cleared(unread)
     }
 
-    /// The answer of a `clear` that removed every key it listed and could not
-    /// read `unread` spilled entries.
+    /// The answer of a `clear` that removed every key it listed and got no key
+    /// for `unread` spilled entries.
     #[cfg_attr(
         not(feature = "spill"),
         allow(
@@ -1189,7 +1194,8 @@ where
         let hash = engine::hash_key_bytes(&key_bytes);
         let mut ahead = self.read_ahead([&key_bytes]).await;
         self.with_read_ahead(&mut ahead, || {
-            self.engine.invalidate_local(&key_bytes, hash);
+            self.engine
+                .invalidate_local(&key_bytes, hash, self.now_ms());
         });
     }
 

@@ -78,7 +78,9 @@ pub(super) fn serve_reply(
         ServeVerdict::Stale => FetchServe::Stale {
             responder_view_hash: local_hash,
         },
-        ServeVerdict::DeclineDistrusted | ServeVerdict::DeclineCold => FetchServe::Unavailable,
+        ServeVerdict::DeclineDistrusted
+        | ServeVerdict::DeclineCold
+        | ServeVerdict::DeclineUnreadable => FetchServe::Unavailable,
     }
 }
 

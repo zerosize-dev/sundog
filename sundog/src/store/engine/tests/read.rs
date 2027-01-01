@@ -109,7 +109,7 @@ fn inspect_agrees_with_record_for_and_lifetime_of() {
             LocalRecord::Tombstone { version } => {
                 assert_eq!(record.map(|r| r.ver), Some(version), "key {key}");
             }
-            LocalRecord::Absent | LocalRecord::Lapsed { .. } => {}
+            LocalRecord::Absent | LocalRecord::Unreadable | LocalRecord::Lapsed { .. } => {}
         }
     }
 }

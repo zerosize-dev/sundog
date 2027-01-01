@@ -196,7 +196,9 @@ pub trait ShardOps: Send + Sync {
 
     /// Drops the local copy of `key` iff `ver` is newer than the locally stored
     /// version. Not routed through [`ConflictResolver`]: an invalidation
-    /// carries no value, so `Hlc` order is the only signal.
+    /// carries no value, so `Hlc` order is the only signal. A copy spilled
+    /// without its key whose record cannot be read is dropped, since its
+    /// version is unknown.
     fn invalidate(&self, key: Bytes, ver: Hlc) -> BoxFuture<'_, ()>;
 
     /// Serves a peer's [`crate::wire::Msg::Load`] for `keys`, encoded:
@@ -273,7 +275,8 @@ pub trait ShardOps: Send + Sync {
     /// listings, and the buckets whose listing lacks an entry this shard holds
     /// because its key cannot be read.
     /// Default: the listings and no such bucket, for a shard that holds every
-    /// key in memory.
+    /// key in memory. A wrapper around a shard forwards this method: the
+    /// default reports no bucket, whatever the wrapped shard cannot read.
     fn donor_entries_for_buckets(
         &self,
         buckets: Vec<u16>,
@@ -323,7 +326,8 @@ pub trait ShardOps: Send + Sync {
     /// requested [`BucketPart`].
     fn entries_for_parts(&self, parts: Vec<BucketPart>) -> BoxFuture<'_, PartEntries>;
 
-    /// [`ShardOps::donor_entries_for_buckets`] at part granularity.
+    /// [`ShardOps::donor_entries_for_buckets`] at part granularity. A wrapper
+    /// around a shard forwards it too.
     fn donor_entries_for_parts(
         &self,
         parts: Vec<BucketPart>,
@@ -338,7 +342,8 @@ pub trait ShardOps: Send + Sync {
     /// The full [`WireRecord`] for each entry of `bucket` whose key hash is in
     /// `hashes`, answering an `AePullHashes`.
     /// Default: the keys [`ShardOps::bucket_entries`] lists for those hashes,
-    /// read by [`ShardOps::records_for`].
+    /// read by [`ShardOps::records_for`]. A wrapper around a shard forwards
+    /// this method, so the wrapped shard answers by its own means.
     fn records_for_hashes(&self, bucket: u16, hashes: Vec<u64>) -> BoxFuture<'_, Vec<WireRecord>> {
         listed_records_for_hashes(self, bucket, hashes)
     }

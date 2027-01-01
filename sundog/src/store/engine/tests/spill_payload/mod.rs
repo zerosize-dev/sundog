@@ -1338,6 +1338,7 @@ fn tombstone_over_a_spilled_key_removes_it_and_corrects_weight_and_live_count() 
             &kb,
             &resolver,
             Arrival::Local,
+            0,
             &mut std::collections::HashMap::new(),
         );
         let apply_ctx = test_ctx(&engine, bucket, hash, &resolver, 60_000, 600_000, 0);
@@ -1383,7 +1384,7 @@ fn invalidate_removes_a_spilled_key_at_a_newer_version() {
     engine.debug_insert_spilled(&kb, ver, None, loc(0, 0, 4, 0), 0);
     assert_eq!(engine.debug_spill_entries_count(), 1);
 
-    let removed_ver = engine.invalidate(kb.as_ref(), hash, hlc(2, 1));
+    let removed_ver = engine.invalidate(kb.as_ref(), hash, hlc(2, 1), 0);
     assert_eq!(removed_ver, Some(ver));
     assert_eq!(engine.get(&key, 0), None);
     let (live_count, weight) = engine.debug_totals();
@@ -1404,7 +1405,7 @@ fn invalidate_local_removes_a_spilled_key_unconditionally() {
     engine.debug_insert_spilled(&kb, hlc(1, 1), None, loc(0, 0, 4, 0), 0);
     assert_eq!(engine.debug_spill_entries_count(), 1);
 
-    engine.invalidate_local(kb.as_ref(), hash);
+    engine.invalidate_local(kb.as_ref(), hash, 0);
     assert_eq!(engine.get(&key, 0), None);
     let (live_count, weight) = engine.debug_totals();
     assert_eq!((live_count, weight), (0, 0));

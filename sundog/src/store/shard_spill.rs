@@ -645,6 +645,53 @@ where
             .expect("the flusher drains its queue")
     }
 
+    /// Test-only: where the records of the cold rows filed under the hash of
+    /// `key` lie.
+    ///
+    /// # Panics
+    ///
+    /// Panics for a key that does not encode.
+    #[cfg(all(feature = "spill", test, not(feature = "sim")))]
+    pub(crate) fn debug_cold_locs(&self, key: &K) -> Vec<crate::store::spill::SpillLoc> {
+        let key_bytes = super::encode_key(key).expect("the key encodes");
+        let hash = super::engine::hash_key_bytes(key_bytes.as_ref());
+        self.engine
+            .debug_cold_rows(hash)
+            .iter()
+            .map(|hit| hit.loc)
+            .collect()
+    }
+
+    /// Test-only: the threads records have been read on since the last call,
+    /// by [`engine::Engine::debug_take_read_threads`].
+    #[cfg(all(feature = "spill", test, not(feature = "sim")))]
+    pub(crate) fn debug_take_read_threads(&self) -> Vec<std::thread::ThreadId> {
+        self.engine.debug_take_read_threads()
+    }
+
+    /// Test-only: drops the cold row of `key` as damaged before each later
+    /// record read, as a reader that meets the damaged record first does.
+    ///
+    /// # Panics
+    ///
+    /// Panics for a key with no cold row.
+    #[cfg(all(feature = "spill", test, not(feature = "sim")))]
+    pub(crate) fn debug_drop_row_before_reads(&self, key: &K) {
+        let key_bytes = super::encode_key(key).expect("the key encodes");
+        let hash = super::engine::hash_key_bytes(key_bytes.as_ref());
+        let loc = self.debug_cold_locs(key)[0];
+        let engine = Arc::downgrade(&self.engine);
+        self.engine.set_read_hook(move || {
+            let engine = engine.upgrade().expect("the shard holds its engine");
+            engine.drop_unreadable_spilled(
+                &[],
+                hash,
+                loc,
+                crate::store::spill::Unreadable::Damaged,
+            );
+        });
+    }
+
     /// Test-only: makes every later disk read of this shard's spill tier
     /// fail with an I/O error while `fail` holds.
     ///
