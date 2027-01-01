@@ -14,55 +14,14 @@
 //! Each `BENCH` line is one `key=value`-per-metric record, `grep`able.
 
 mod common;
+#[path = "common/counting_alloc.rs"]
+mod counting_alloc;
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use counting_alloc::live_heap_bytes;
+
 use sundog::{Cluster, Mode};
-
-/// Counts bytes currently allocated (live heap), unlike resident set
-/// which also carries retention after a free; [`entry_diet_rss_budget`]
-/// prints both.
-struct CountingAlloc;
-
-static LIVE_HEAP_BYTES: AtomicUsize = AtomicUsize::new(0);
-
-// SAFETY: every call forwards to `System` unchanged, only counting bytes.
-unsafe impl GlobalAlloc for CountingAlloc {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: forwards the caller's contract for `alloc` as is.
-        let ptr = unsafe { System.alloc(layout) };
-        if !ptr.is_null() {
-            LIVE_HEAP_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
-        }
-        ptr
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        LIVE_HEAP_BYTES.fetch_sub(layout.size(), Ordering::Relaxed);
-        // SAFETY: forwards the caller's contract for `dealloc` as is.
-        unsafe { System.dealloc(ptr, layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        // SAFETY: forwards the caller's contract for `realloc` as is.
-        let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
-        if !new_ptr.is_null() {
-            LIVE_HEAP_BYTES.fetch_sub(layout.size(), Ordering::Relaxed);
-            LIVE_HEAP_BYTES.fetch_add(new_size, Ordering::Relaxed);
-        }
-        new_ptr
-    }
-}
-
-#[global_allocator]
-static GLOBAL: CountingAlloc = CountingAlloc;
-
-/// Bytes the process holds allocated, per [`CountingAlloc`].
-fn live_heap_bytes() -> u64 {
-    u64::try_from(LIVE_HEAP_BYTES.load(Ordering::Relaxed)).unwrap_or(u64::MAX)
-}
 
 fn bench_enabled() -> bool {
     std::env::var("SUNDOG_BENCH").as_deref() == Ok("1")

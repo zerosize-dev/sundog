@@ -651,6 +651,46 @@ pulling.
 The [churn oracle](verification.md) checks exactly this list.
 `Cache::explain` shows which of these cases a read of one key is in.
 
+## Unreadable records under the fingerprint index
+
+With `SpillConfig::fingerprint_index(true)`, a spilled entry leaves no key or
+version in RAM, so an operation on its key reads its record to learn what the
+node holds. An entry with a TTL that keeps its key
+([Feature flags](features.md#spill)) behaves as with the setting off.
+
+A damaged record drops its entry on any path that reads it: its bytes fail
+their checksum, its file is cut short, or it does not match the row's
+fingerprint of key and version. A value that does not decode as the cache's
+value type drops its entry only on a path that uses the value: a `get` or
+`fetch`, `expire`, `touch` or `persist`, a record served to a peer, a state
+transfer, or a write under a resolver that reads stored values. `contains_key`,
+`ttl_of`, `keys` and an anti-entropy listing read only the key and version, so
+they still report such a key. The node stops counting and advertising a dropped
+entry, writes no tombstone, and marks the part damaged, as for a damaged record
+with the setting off, since the key cannot be proven.
+
+An I/O error on a read keeps the entry, because a later read can succeed. The
+answer is the one for a key the node cannot read: `contains_key` and `ttl_of`
+report it absent, `keys` leaves it out, and `fetch` asks the other owners.
+
+An I/O error on a mutation is decided by who asks, since the node cannot order
+the arriving record against a version it has not read:
+
+- A write or delete made on this node, and `invalidate_local`, supersede the
+  disk copy: the node drops the entry and applies.
+- In a `Mode::Invalidation` cache a peer's message drops the entry too: a lost
+  cached copy is a miss, and a kept one can be stale.
+- Every other arrival, a peer's write or delete, a forward, a release of a
+  clock-skew hold, a loader fill, a reload or a re-arm, keeps the entry and
+  stores nothing. A loader fill still returns its value to its callers.
+
+A record refused this way is not counted as applied: `BatchApplied::unreadable`
+counts it and `accepted` leaves it out. A node that pulls a bucket withholds the
+bucket's ack, and a forward gets no acknowledgment, so a writer that retains the
+record sends it again. Dropping an unreadable row cannot tell its key from
+another with the same 64-bit hash, so a local write or delete, or a peer's
+message in an `Invalidation` cache, drops that one too.
+
 ## What sundog does not promise
 
 - **Durability.** A cache that loses every node loses its data. The spill

@@ -575,3 +575,48 @@ async fn a_rearm_of_a_cold_key_moves_its_expiry() {
     assert_counts(&shard, 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn resident_bytes_counts_cold_rows() {
+    // A cold row costs its 32 bytes, its 8-byte index entry and the index's
+    // control byte, and 17 more in the side map for a deadline past about
+    // 49.7 days.
+    const ROW: u64 = 32 + 8 + 1;
+    const LONG_EXPIRY: u64 = 17;
+    let dir = temp_dir("cold-resident-bytes");
+    let cfg = SpillConfig::new(&dir, 1 << 20)
+        .region_bytes(4096)
+        .fingerprint_index(true);
+    let shard = Shard::<u32, String>::new(
+        SmolStr::new("cold-resident-bytes"),
+        Mode::Local,
+        NodeId::from(1u64),
+        0,
+        None,
+        None,
+    )
+    .with_max_resident_bytes(1 << 40)
+    .with_spill(&cfg)
+    .expect("tier opens");
+    assert_eq!(shard.resident_bytes(), Some(0));
+
+    spill_all(&shard, 0..3).await;
+    assert_eq!(
+        shard.resident_bytes(),
+        Some(3 * ROW),
+        "a cold row holds neither key nor value"
+    );
+
+    let ninety_days = Duration::from_hours(90 * 24);
+    shard
+        .insert_with_ttl(3, value(3), ninety_days)
+        .await
+        .expect("insert");
+    settled(&shard).await;
+    assert!(poll_until(POLL_TIMEOUT, || row(&shard, 3).is_some()).await);
+    assert_eq!(shard.resident_bytes(), Some(4 * ROW + LONG_EXPIRY));
+
+    shard.remove(&3).await.expect("remove");
+    assert_eq!(shard.resident_bytes(), Some(3 * ROW), "a dead row is free");
+    let _ = std::fs::remove_dir_all(&dir);
+}

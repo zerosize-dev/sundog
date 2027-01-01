@@ -4,9 +4,9 @@ use super::*;
 
 #[test]
 fn spill_config_from_env_is_none_without_a_dir() {
-    assert!(spill_config_from_env(None, None, None, None, false).is_none());
+    assert!(spill_config_from_env(None, None, None, None, false, false).is_none());
     assert!(
-        spill_config_from_env(None, Some(1 << 20), None, None, false).is_none(),
+        spill_config_from_env(None, Some(1 << 20), None, None, false, false).is_none(),
         "a capacity with no dir still opens spill-free"
     );
 }
@@ -18,6 +18,7 @@ fn spill_config_from_env_builds_from_a_dir_and_capacity() {
         Some(4096),
         None,
         None,
+        false,
         false,
     )
     .expect("dir plus capacity builds a config");
@@ -33,6 +34,7 @@ fn spill_config_from_env_applies_the_region_override() {
         None,
         None,
         false,
+        false,
     )
     .expect("builds")
     .region_bytes_value();
@@ -41,6 +43,7 @@ fn spill_config_from_env_applies_the_region_override() {
         Some(4096),
         Some(512),
         None,
+        false,
         false,
     )
     .expect("builds");
@@ -60,6 +63,7 @@ fn spill_config_from_env_applies_the_flush_queue_bytes_override() {
         None,
         None,
         false,
+        false,
     )
     .expect("builds")
     .flush_queue_bytes_value();
@@ -68,6 +72,7 @@ fn spill_config_from_env_applies_the_flush_queue_bytes_override() {
         Some(4096),
         None,
         Some(1024),
+        false,
         false,
     )
     .expect("builds");
@@ -87,6 +92,7 @@ fn spill_config_from_env_defaults_warm_reopen_to_false() {
         None,
         None,
         false,
+        false,
     )
     .expect("builds");
     assert!(!cfg.warm_reopen_value());
@@ -100,15 +106,53 @@ fn spill_config_from_env_applies_the_warm_reopen_override() {
         None,
         None,
         true,
+        false,
     )
     .expect("builds");
     assert!(cfg.warm_reopen_value());
 }
 
 #[test]
+fn spill_config_from_env_turns_the_fingerprint_index_on() {
+    let build = |fingerprint_index| {
+        spill_config_from_env(
+            Some("/tmp/spill-it".to_string()),
+            Some(4096),
+            None,
+            None,
+            false,
+            fingerprint_index,
+        )
+        .expect("builds")
+        .fingerprint_index_value()
+    };
+    assert!(build(true));
+    assert_eq!(
+        build(false),
+        sundog::SpillConfig::new("/tmp/spill-it", 4096).fingerprint_index_value(),
+        "off leaves the library's default"
+    );
+}
+
+#[test]
+fn parse_flag_override_reads_one_and_defaults_everything_else_to_off() {
+    assert!(parse_flag_override(Some("1")));
+    for raw in [None, Some(""), Some("0"), Some("true"), Some("11")] {
+        assert!(!parse_flag_override(raw), "{raw:?}");
+    }
+}
+
+#[test]
 #[should_panic(expected = "SUNDOG_TESTNODE_SPILL_CAPACITY_BYTES")]
 fn spill_config_from_env_panics_when_the_dir_is_set_without_a_capacity() {
-    let _ = spill_config_from_env(Some("/tmp/spill-it".to_string()), None, None, None, false);
+    let _ = spill_config_from_env(
+        Some("/tmp/spill-it".to_string()),
+        None,
+        None,
+        None,
+        false,
+        false,
+    );
 }
 
 #[test]

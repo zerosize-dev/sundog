@@ -22,6 +22,9 @@ bytes of hash index. The slot holds the version, the expiry, a last-access
 stamp and the encoded key and value together. A key and value that encode
 to 22 bytes or less between them live inside the slot with no heap
 allocation. A longer pair takes one allocation for the encoded bytes.
+A spilled entry that the spill tier's fingerprint index holds without its key
+takes a 32-byte row and an 8-byte index entry instead
+([The spill tier](#the-spill-tier)).
 
 Measured on a 4-core Linux machine under glibc, one node, settled resident
 memory divided by entry count:
@@ -163,7 +166,9 @@ Only a cache with a ceiling counts bytes. Without one, writes skip the
 check, `resident_bytes()` returns `None`, and neither metric is exported.
 
 `resident_bytes` counts each entry's slot and index bytes and its record's
-heap allocation. Allocator rounding, spare arena capacity, tombstones and
+heap allocation. A spilled entry that the fingerprint index holds without its
+key counts 41 bytes, or 58 with a TTL longer than about 49.7 days. Allocator
+rounding, spare arena capacity, tombstones and
 in-flight buffers are not counted, so set the ceiling below the memory you
 can give the cache: the counter reads about 180 bytes per entry where the
 resident set measures 212, for a 16-byte key and a 100-byte value.
@@ -188,6 +193,46 @@ compaction pass leaves such a value as it is, as it leaves a value on disk. A
 value whose disk write fails stays resident. A `Local` or `Invalidation`
 cache holds it past `max_capacity` until a later write evicts; `Replicated`
 and `Distributed` evict again once the flusher has resolved the failed batch.
+
+`SpillConfig::fingerprint_index(true)` drops the key and version of a spilled
+entry from RAM. Each such entry is a 32-byte row, in an array of its region,
+plus an 8-byte index entry and a control byte in a hash table between 7/16 and
+7/8 full: 32 + 9 / load, about 42 to 53 bytes, however long the key. Measured
+on a 4-core Linux machine, live heap allocated per entry, for 1,000,000 entries
+with 16-byte keys and 256-byte values in a `Local` cache that keeps 1,000 of
+them in RAM:
+
+| Spill index | TTL | Live heap per entry | `resident_bytes` per entry |
+|---|---|---:|---:|
+| keys (default) | none | 118.1 | 85.3 |
+| fingerprint | none | 51.4 | 41.3 |
+| keys (default) | 90 days | 243.7 | 85.3 |
+| fingerprint | 90 days | 73.8 | 58.3 |
+
+The figures count the bytes the process asks its allocator for, not its
+resident set. Both indexes hold a TTL past about 49.7 days in a side table.
+Measure both on your own build with:
+
+```sh
+SUNDOG_BENCH=1 cargo test --release -p sundog --features spill \
+    --test spill_index_bench -- --nocapture
+```
+
+Three things take more than those figures:
+
+- an entry with a TTL keeps its key, and saves nothing, in a `Replicated` or
+  `Distributed` cache whose resolver does not merge;
+- a row that a write, a promotion or an expiry leaves dead holds its 32 bytes
+  until its region is reclaimed, so churn holds at most one row for each record
+  the disk holds;
+- a row array grows in 16 KiB chunks, one partly filled for each region.
+
+The saving costs disk reads, since only the record names a row's key. An
+overwrite or a delete of a spilled key reads its record first, where the keyed
+index reads nothing under last-write-wins. `keys` and `for_each_key` read every
+spilled entry, and `clear` reads each one twice. An anti-entropy listing of a
+differing bucket reads each spilled entry it lists, and a state transfer of a
+bucket or part reads each one twice.
 
 `SpillConfig::new(dir, capacity_bytes)` bounds the disk, and
 `capacity_bytes` must hold at least two regions of `region_bytes`, 64 MiB

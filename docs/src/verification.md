@@ -129,17 +129,20 @@ SUNDOG_CONTAINER_TESTS=1 SUNDOG_CHAOS_SEED=<seed> SUNDOG_CHAOS_SECS=<secs> \
 The Kani proofs run locally with `cargo install --locked kani-verifier &&
 cargo kani setup && cargo kani -p sundog --features spill`.
 
-Four benchmark suites sit outside the layers, their benchmarks gated on
+Five benchmark suites sit outside the layers, their benchmarks gated on
 `SUNDOG_BENCH=1` so a plain `cargo test` never pays the benchmarks' wall-clock
 cost:
 `entry_diet_bench` (memory per entry and local read latency),
 `replication_bench` (bulk write and read latency across a live cluster),
-`spill_bench` (the spill tier) and `crdt_bench` (merge resolvers against
+`spill_bench` (the spill tier), `spill_index_bench` (memory per spilled entry
+under each spill index) and `crdt_bench` (merge resolvers against
 last-write-wins). Each is a test target of `sundog`:
 
 ```sh
 SUNDOG_BENCH=1 cargo test --release -p sundog --features spill,prometheus \
     --test spill_bench -- --test-threads=1 --nocapture
+SUNDOG_BENCH=1 cargo test --release -p sundog --features spill \
+    --test spill_index_bench -- --nocapture
 ```
 
 The `read_sweep` module of `spill_bench` measures only with

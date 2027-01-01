@@ -184,8 +184,9 @@ impl SpillConfig {
     /// its key and once to remove or send it. An anti-entropy listing of a
     /// differing bucket and a whole-cache snapshot read it once.
     /// `sundog_spill_reads_total` counts the reads that answer `get`,
-    /// `get_many`, a loader's disk check, peer fetches, pull-by-hash, fan-out
-    /// and state transfer.
+    /// `get_many`, a loader's disk check, `expire`, `touch`, `persist`, peer
+    /// fetches, the records anti-entropy serves (pulls by key or by hash, and
+    /// repair pushes), fan-out and state transfer.
     ///
     /// **A record that cannot be read.** This concerns an entry spilled without
     /// its key; one that keeps its key behaves as with the setting off. A

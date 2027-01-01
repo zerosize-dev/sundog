@@ -1006,3 +1006,57 @@ async fn a_close_whose_checkpoint_task_panics_is_run_by_the_next_close() {
     cluster.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn resident_bytes_counts_cold_rows() {
+    // A cold row costs its 32 bytes, its 8-byte index entry and the index's
+    // control byte, and 17 more in the side map for a deadline past about
+    // 49.7 days.
+    const ROW: u64 = 32 + 8 + 1;
+    const LONG_EXPIRY: u64 = 17;
+    let dir = fresh_spill_dir("cold-resident-bytes");
+    let cluster = solo_cluster_for("cache-it-cold-resident-bytes").await;
+    let cache = cluster
+        .cache::<u32, String>("keyless")
+        .mode(Mode::Local)
+        // Every entry outweighs the cap, so none stays in RAM.
+        .max_capacity(1)
+        .weigher(|_: &u32, _: &String| 2)
+        .max_resident_bytes(1 << 40)
+        .spill(
+            SpillConfig::new(&dir, 1 << 20)
+                .region_bytes(4096)
+                .fingerprint_index(true),
+        )
+        .open()
+        .await
+        .expect("opens");
+    assert_eq!(cache.resident_bytes(), Some(0));
+
+    for key in 0..3u32 {
+        cache.insert(key, key.to_string()).await.expect("insert");
+    }
+    wait_until(Duration::from_secs(5), "every entry spills", async || {
+        cache.shard.debug_pending_spill_weight() == 0 && cache.resident_bytes() == Some(3 * ROW)
+    })
+    .await;
+
+    let ninety_days = Duration::from_hours(90 * 24);
+    cache
+        .insert_with_ttl(3, "3".to_string(), ninety_days)
+        .await
+        .expect("insert");
+    wait_until(
+        Duration::from_secs(5),
+        "the expiring entry spills",
+        async || {
+            cache.shard.debug_pending_spill_weight() == 0
+                && cache.resident_bytes() == Some(4 * ROW + LONG_EXPIRY)
+        },
+    )
+    .await;
+    assert_eq!(cache.entry_count().await, 4);
+    cache.close().await;
+    cluster.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

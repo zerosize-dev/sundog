@@ -50,6 +50,7 @@ cache needs a tier to take a `max_capacity` at all.
 | `flush_queue_bytes` | one region | values queued for the flusher but not yet written; a record larger than the budget is admitted whenever the queue is empty |
 | `spill_wait_timeout` | 2 s | how long eviction waits for queue room |
 | `warm_reopen` | off | whether a clean close checkpoints the tier for a fast restart |
+| `fingerprint_index` | off | whether a spilled entry drops its key and version from RAM |
 
 When the flusher falls behind, a batch write's eviction waits up to
 `spill_wait_timeout` for queue room, its waits counted together and the
@@ -68,6 +69,40 @@ the refusal follows the policy above, never a stalled writer. A budget of
 12 MiB or less charges every value its length. A hand-off the channel cannot
 take because the tier closed or its flusher stopped counts as no eviction
 progress: the victim stays resident and the pass ends.
+
+With `fingerprint_index` on, a spilled entry keeps a fixed-size row in RAM:
+its key's hash, a fingerprint of its key and version, its record's location
+and its expiry. [Sizing](sizing.md#the-spill-tier) gives the bytes it saves.
+One kind of entry keeps its key and version as with the setting off: an entry
+with a TTL in a `Replicated` or `Distributed` cache whose resolver does not
+merge, so the tombstone its expiry leaves never depends on the disk. The setting
+can differ between the nodes of a cluster, since nothing on the wire changes.
+For every other spilled entry, which key a row names is known only from its
+record:
+
+- a write, a remove, an invalidation and a re-arm (`expire`, `touch`,
+  `persist`) of a spilled key read its record;
+- `contains_key_sync`, `ttl_of`, `keys` and `for_each_key` read the disk on the
+  calling thread, and so do `insert_sync` and `remove_sync` on a spilled key;
+- `get_sync` answers a miss for a spilled entry with no read, as with the
+  setting off;
+- `clear` removes every key it can read, and returns
+  `CacheError::SpillUnreadable` when a spilled entry's record cannot be read;
+- a write or delete made on this node, and `invalidate_local`, drop a disk copy
+  whose read fails and apply. A peer's write, delete or invalidation, a loader
+  fill, a reload and a re-arm store nothing until a later read succeeds, except
+  that in a `Mode::Invalidation` cache a peer's message drops the entry
+  ([Guarantees](guarantees.md#unreadable-records-under-the-fingerprint-index)).
+
+An owner in a `Distributed` cache that cannot read such an entry under
+`expire`, `touch` or `persist` asks the other owners for the record. With a
+live record from one of them it forwards the re-armed record to the part's
+owners and returns `true`; while its own record stays unreadable, its entry
+stays as it is and it stores nothing. The node does not retain that forward to
+resend it, and anti-entropy repairs an owner that misses it. The call returns
+`false` when the owner that answers holds no live record, and
+`CacheError::FetchUnavailable` when no owner answers. In the other modes it
+returns `false`.
 
 A read that finds a spilled record unreadable drops the entry: its bytes fail
 their checksum, lie past the end of a region file cut short, or no longer
@@ -138,6 +173,19 @@ cannot overwrite the snapshot of a cache that has reopened the directory
 since. The checkpoint runs on its own task: a `close` dropped part-way, such
 as one cut short by a timeout, leaves it running, and the next `close` waits
 for it.
+
+With `fingerprint_index` on, the snapshot holds the key's hash, the
+fingerprint, the expiry and the disk location of each spilled entry, resident
+entries the close wrote included, and no key or version. A reopen reads each
+record twice: once to check them all, as for a snapshot with keys, where one bad
+record opens the whole tier cold, and once to learn the key and version it
+installs. An expired entry or one whose part the node does not own is dropped
+without the second read. An entry that the second read cannot serve is skipped
+and its part is not treated as warm: the part's other entries are replayed, and
+a `Distributed` node, which holds every replayed part unverified, pulls this
+one. A setting changed between the close and the open opens cold with reason
+`stale_snapshot`. A release without the setting cannot read this snapshot and
+opens cold.
 
 A warm reopen advances the node's clock past the greatest version it
 replays, so a write or delete made after the restart stamps after every

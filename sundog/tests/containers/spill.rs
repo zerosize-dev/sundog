@@ -2,7 +2,7 @@
 
 use crate::container_util::{
     DISTRIBUTED_RUST_LOG, METRICS_PORT, Node, build_previous_testnode, build_testnode, eventually,
-    seed, wait_for_peers,
+    eventually_reporting, seed, wait_for_peers,
 };
 use crate::distributed::{fetch_mismatches, kv_entry, sample_kv_entries, sum_counts};
 use crate::support::{CONVERGE_WAIT, scrape_metric};
@@ -11,6 +11,7 @@ use futures::stream::StreamExt as _;
 use rand::rngs::StdRng;
 use rand::{RngExt as _, SeedableRng as _};
 use rightsize::{Network, Wait};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -98,6 +99,221 @@ async fn sample_mismatches(node: &Node, keys: Vec<u32>) -> Vec<String> {
         })
         .collect()
         .await
+}
+
+/// What `node`'s own copy says of each of `keys`: its `explain` of the key's
+/// local record.
+async fn local_records(node: &Node, keys: &[String]) -> Vec<(String, serde_json::Value)> {
+    stream::iter(keys.to_vec())
+        .map(|key| async move {
+            let reply = node.explain(&key).await.expect("explain answers");
+            let local = reply["local"].clone();
+            (key, local)
+        })
+        .buffer_unordered(64)
+        .collect()
+        .await
+}
+
+/// The keys of `records` that are live with their value in the spill tier,
+/// in key order.
+fn spilled_keys(records: &[(String, serde_json::Value)]) -> Vec<String> {
+    let mut keys: Vec<String> = records
+        .iter()
+        .filter(|(_, local)| local["kind"] == "live" && local["spilled"] == true)
+        .map(|(key, _)| key.clone())
+        .collect();
+    keys.sort();
+    keys
+}
+
+/// A description of every key `node` reads differently from `expected`, where
+/// `None` is a key that reads absent.
+async fn unexpected_reads(node: &Node, expected: &BTreeMap<String, Option<String>>) -> Vec<String> {
+    stream::iter(expected.clone())
+        .map(|(key, want)| async move {
+            let got = node.get(&key).await;
+            (key, want, got)
+        })
+        .buffer_unordered(64)
+        .filter_map(|(key, want, got)| async move {
+            (got != Ok(want.clone())).then(|| format!("{key}: expected {want:?}, got {got:?}"))
+        })
+        .collect()
+        .await
+}
+
+/// A spilling `Mode::Replicated` node that keeps a fingerprint for a spilled
+/// entry and one that keeps its key converge on the same live keys and values
+/// through overwrites, deletes and TTL expiry of spilled keys, each written
+/// through both. A third node, which gives every entry it writes a TTL,
+/// writes the expiring keys.
+#[tokio::test]
+#[allow(clippy::too_many_lines, reason = "one scripted end-to-end scenario")]
+async fn a_fingerprint_node_converges_with_a_classic_node() {
+    const FILL_COUNT: u32 = 3_000;
+    const EXPIRING_COUNT: u32 = 200;
+    const BATCH: usize = 50;
+    const SPILL_REGION_BYTES: u64 = 16 * 1024;
+    const CLUSTER: &str = "spill-fingerprint-mixed-layout";
+    /// Long enough for the fill and every check ahead of the expiry.
+    const TTL_MS: &str = "60000";
+    const EXPIRY_WAIT: Duration = Duration::from_secs(150);
+
+    require_containers!();
+
+    let total_weight = fill_weight_bytes(FILL_COUNT);
+    let ram_budget_bytes = total_weight / 3;
+    // Every read that promotes an entry spills another one again, so the ring
+    // has room for many passes over the keys and reclaims no region.
+    let spill_capacity_bytes = (total_weight + u64::from(FILL_COUNT) * 64) * 16;
+    let classic_env = spill_node_env(
+        ram_budget_bytes,
+        spill_capacity_bytes,
+        SPILL_REGION_BYTES,
+        spill_capacity_bytes,
+        false,
+    );
+    let mut fingerprint_env = classic_env.clone();
+    fingerprint_env.push((
+        "SUNDOG_TESTNODE_SPILL_FINGERPRINT_INDEX".to_string(),
+        "1".to_string(),
+    ));
+    let a_env: Vec<(&str, &str)> = fingerprint_env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let b_env: Vec<(&str, &str)> = classic_env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+
+    let net = Arc::new(Network::new_network());
+    let a = Node::spawn_with_env(&net, CLUSTER, "a", &[], &a_env).await;
+    let b = Node::spawn_with_env(&net, CLUSTER, "b", &[&seed("a")], &b_env).await;
+    let c = Node::spawn_with_env(
+        &net,
+        CLUSTER,
+        "c",
+        &[&seed("a"), &seed("b")],
+        &[("SUNDOG_TESTNODE_TTL_MS", TTL_MS)],
+    )
+    .await;
+    wait_for_peers(&[&a, &b, &c], 2).await;
+    assert!(a.logs().await.contains("spill fingerprint_index=true"));
+    assert!(b.logs().await.contains("spill fingerprint_index=false"));
+
+    // The expiring keys go first, so the fill pushes them out of RAM.
+    let expiring: Vec<String> = (0..EXPIRING_COUNT).map(|i| format!("t{i}")).collect();
+    stream::iter(&expiring)
+        .map(|key| c.put(key, "expiring"))
+        .buffer_unordered(64)
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .collect::<Result<Vec<()>, _>>()
+        .expect("expiring writes through c succeed");
+    b.fill(FILL_COUNT)
+        .await
+        .expect("bulk fill through b succeeds");
+    for node in [&a, &b] {
+        eventually(CONVERGE_WAIT, || async {
+            node.count().await == Ok((FILL_COUNT + EXPIRING_COUNT) as usize)
+        })
+        .await;
+        assert!(
+            scrape_metric(node, "sundog_spill_entries", ("cache", "it")).await > 0,
+            "each node's tiny RAM budget spills part of the fill"
+        );
+    }
+
+    let records = local_records(&a, &expiring).await;
+    assert!(
+        records.iter().all(|(_, local)| local["kind"] == "live"),
+        "every expiring key is live on a ahead of its expiry: {records:?}"
+    );
+    assert!(
+        !spilled_keys(&records).is_empty(),
+        "some expiring key is spilled on a"
+    );
+
+    let filled: Vec<String> = (0..FILL_COUNT).map(|i| format!("k{i}")).collect();
+    let cold = spilled_keys(&local_records(&a, &filled).await);
+    assert!(
+        cold.len() >= 4 * BATCH,
+        "a has only {} filled keys spilled",
+        cold.len()
+    );
+    let mut expected: BTreeMap<String, Option<String>> = (0..FILL_COUNT)
+        .map(|i| (format!("k{i}"), Some(format!("v{i}"))))
+        .collect();
+    let mut batches = cold.chunks(BATCH);
+    for writer in [&a, &b] {
+        for key in batches.next().expect("a batch to overwrite") {
+            let value = format!("new-{key}");
+            writer.put(key, &value).await.expect("overwrite succeeds");
+            expected.insert(key.clone(), Some(value));
+        }
+    }
+    for writer in [&a, &b] {
+        for key in batches.next().expect("a batch to delete") {
+            writer.del(key).await.expect("delete succeeds");
+            expected.insert(key.clone(), None);
+        }
+    }
+    expected.extend(expiring.iter().map(|key| (key.clone(), None)));
+
+    // Deletes and expiry both leave the count at the surviving fill.
+    let live = (FILL_COUNT as usize) - 2 * BATCH;
+    eventually_reporting(
+        "both layouts drop the deleted and expired keys",
+        EXPIRY_WAIT,
+        &[&a, &b],
+        || async {
+            let counts = (a.count().await, b.count().await);
+            (counts == (Ok(live), Ok(live)))
+                .then_some(())
+                .ok_or_else(|| format!("counts of a and b: {counts:?}, expected {live}"))
+        },
+    )
+    .await;
+    eventually_reporting(
+        "both layouts read every key alike",
+        CONVERGE_WAIT,
+        &[&a, &b],
+        || async {
+            for node in [&a, &b] {
+                let mismatches = unexpected_reads(node, &expected).await;
+                if !mismatches.is_empty() {
+                    return Err(format!("{}: {mismatches:?}", node.name()));
+                }
+            }
+            Ok(())
+        },
+    )
+    .await;
+    assert_eq!(
+        a.digest().await.expect("a's digest"),
+        b.digest().await.expect("b's digest"),
+        "the two nodes hold the same live content"
+    );
+
+    for node in [&a, &b] {
+        assert!(
+            scrape_metric(node, "sundog_spill_entries", ("cache", "it")).await > 0,
+            "each node still holds spilled entries"
+        );
+        assert_eq!(
+            scrape_metric(node, "sundog_spill_reads_total", ("outcome", "io_error")).await,
+            0
+        );
+    }
+
+    let (a_stopped, b_stopped, c_stopped) = tokio::join!(a.stop(), b.stop(), c.stop());
+    a_stopped.expect("a stops");
+    b_stopped.expect("b stops");
+    c_stopped.expect("c stops");
+    net.close().await.expect("network closes");
 }
 
 /// A tiny RAM budget on node `a`, backed by a spill tier generously sized to

@@ -217,6 +217,19 @@ fn bool_env(name: &str) -> bool {
     parse_bool_override(env::var(name).ok().as_deref())
 }
 
+/// Parses `raw` as an on/off env override: `"1"` is on, anything else is
+/// off. Backs `SUNDOG_TESTNODE_SPILL_FINGERPRINT_INDEX`, default off.
+#[cfg(feature = "spill")]
+fn parse_flag_override(raw: Option<&str>) -> bool {
+    raw == Some("1")
+}
+
+/// Reads `name` as an on/off env override via [`parse_flag_override`].
+#[cfg(feature = "spill")]
+fn flag_env(name: &str) -> bool {
+    parse_flag_override(env::var(name).ok().as_deref())
+}
+
 /// Decides `"it"`'s [`Mode`] from `SUNDOG_TESTNODE_MODE`/`SUNDOG_TESTNODE_OWNERS`'s
 /// already-read values: `mode` absent or `"replicated"` is always
 /// `Mode::Replicated` (`owners` is only meaningful in distributed mode, so
@@ -403,9 +416,11 @@ fn resolve_byte_budget(bytes: Option<u64>, mib: Option<u64>) -> Option<u64> {
 /// Builds `"it"`'s optional spill tier from
 /// `SUNDOG_TESTNODE_SPILL_DIR`/`SUNDOG_TESTNODE_SPILL_CAPACITY_BYTES`/
 /// `SUNDOG_TESTNODE_SPILL_REGION_BYTES`/
-/// `SUNDOG_TESTNODE_SPILL_FLUSH_QUEUE_BYTES`/`SUNDOG_TESTNODE_WARM_REOPEN`'s
-/// already-parsed values (byte knobs folded with their `_MB` counterpart):
-/// `None` when no spill dir is set. `warm_reopen` defaults to `false`.
+/// `SUNDOG_TESTNODE_SPILL_FLUSH_QUEUE_BYTES`/`SUNDOG_TESTNODE_WARM_REOPEN`/
+/// `SUNDOG_TESTNODE_SPILL_FINGERPRINT_INDEX`'s already-parsed values (byte
+/// knobs folded with their `_MB` counterpart): `None` when no spill dir is
+/// set. `warm_reopen` defaults to `false`, and `fingerprint_index` set turns
+/// the tier's fingerprint index on, leaving the library's default otherwise.
 ///
 /// # Panics
 ///
@@ -418,6 +433,7 @@ fn spill_config_from_env(
     region_bytes: Option<u64>,
     flush_queue_bytes: Option<u64>,
     warm_reopen: bool,
+    fingerprint_index: bool,
 ) -> Option<SpillConfig> {
     let dir = dir?;
     let capacity_bytes = capacity_bytes.expect(
@@ -429,6 +445,9 @@ fn spill_config_from_env(
     }
     if let Some(flush_queue_bytes) = flush_queue_bytes {
         cfg = cfg.flush_queue_bytes(flush_queue_bytes);
+    }
+    if fingerprint_index {
+        cfg = cfg.fingerprint_index(true);
     }
     Some(cfg)
 }
@@ -576,9 +595,16 @@ async fn open_it_cache(
                 u64_env("SUNDOG_TESTNODE_SPILL_FLUSH_QUEUE_MB"),
             ),
             bool_env("SUNDOG_TESTNODE_WARM_REOPEN"),
+            flag_env("SUNDOG_TESTNODE_SPILL_FINGERPRINT_INDEX"),
         );
         match spill_cfg {
-            Some(spill_cfg) => it_builder.spill(spill_cfg),
+            Some(spill_cfg) => {
+                eprintln!(
+                    "sundog-testnode: spill fingerprint_index={}",
+                    spill_cfg.fingerprint_index_value()
+                );
+                it_builder.spill(spill_cfg)
+            }
             None => it_builder,
         }
     };

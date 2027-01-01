@@ -130,7 +130,7 @@ are per node; see [Two nodes share a node id](#two-nodes-share-a-node-id).
 | `sundog_spill_entries{cache}` | entries whose values live on disk |
 | `sundog_spill_bytes_used{cache}` | bytes the region files hold |
 | `sundog_spill_writes_total{cache}` | values written to disk |
-| `sundog_spill_reads_total{cache, outcome}` | disk reads other than a conflict resolution's: `hit`; `stale`, the region rotated past the entry; `corrupt`, the record failed its checksum, was cut short or did not decode, and the entry is dropped; or `io_error`. A write that no peer or co-owner takes is not read for fan-out |
+| `sundog_spill_reads_total{cache, outcome}` | disk reads other than a conflict resolution's: `hit`; `stale`, the region rotated past the entry; `corrupt`, the record failed its checksum, was cut short or did not decode, and the entry is dropped; or `io_error`. A write that no peer or co-owner takes is not read for fan-out. Under the spill tier's fingerprint index it counts the reads that answer `get`, `get_many`, a loader's disk check, `expire`, `touch`, `persist`, peer fetches, the records anti-entropy serves (pulls by key or by hash, and repair pushes), fan-out and state transfer, and not those made only to learn which key a record names: a write's, remove's or invalidation's, a `contains_key` or `ttl_of`, `keys`, `clear`, a listing or a reopen. A state transfer donor's listing counts each read that yields no record |
 | `sundog_spill_read_duration_seconds{cache}` | histogram of the duration of every disk read `sundog_spill_reads_total` counts |
 | `sundog_spill_promotions_total{cache}` | spilled entries promoted back to RAM |
 | `sundog_spill_region_reclaims_total{cache}` | regions reclaimed as the ring wrapped |
@@ -557,7 +557,34 @@ the write that left the node over `max_capacity` counted that entry.
 cache, `no_snapshot` after a crash, `downtime_exceeded` when the node was down
 longer than `tombstone_ttl`, `clock_behind_snapshot` when the snapshot's close
 stamp leads the clock at reopen by more than `max_clock_skew`, and `stale_snapshot`, `config_mismatch` or `bad_region`
-when the files on disk do not match the configuration.
+when the files on disk do not match the configuration. `stale_snapshot` is also
+what a `SpillConfig::fingerprint_index` setting changed since the close reports.
+
+### A spilled record cannot be read
+
+Under the spill tier's fingerprint index, a node that cannot read the record of
+a spilled key cannot tell which version it holds. A peer's write, delete or
+invalidation for it is then not stored, except in a `Mode::Invalidation` cache,
+which drops the entry. The first such refusal in each cache logs at `warn`
+`sundog spill: a write is not stored because the record of the stored value
+cannot be read, so the two cannot be ordered. A sender that keeps the record
+sends it again`, and every later one logs at `debug` `sundog spill: a write is
+not stored: the stored record cannot be read`. Both carry the `cache` and the
+write's `origin`.
+`keys`, `for_each_key` and an anti-entropy listing that meet such a record leave
+its key out and warn `sundog spill: stored records cannot be read; their keys
+are not listed`, with the count and the first error.
+
+`Cache::clear` returns `CacheError::SpillUnreadable`, which reads `cache "…"
+could not read N spilled entries, which clear did not remove`. Every key it can
+read is removed, and a later `clear` removes the rest once their records read.
+
+Check the disk of the node that logs these. The failed reads of the calls that
+`sundog_spill_reads_total` counts raise its `outcome="io_error"`. The reads a
+write makes are not counted there, so a node that only refuses writes shows the
+log line and no rise in the counter. The refusals last until a read succeeds,
+or until the ring reclaims the region. A write or delete made on the node
+itself drops the unreadable copy and applies.
 
 ## Restarting and upgrading
 
