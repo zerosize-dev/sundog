@@ -148,7 +148,7 @@ async fn a_moved_row_does_not_list_a_resident_key_of_its_hash_twice() {
 
     rotate_one_read();
     let listed = rig.engine.collect_buckets_cold(&buckets, now_ms());
-    let listed = list_cold(
+    let (listed, lacking) = list_cold(
         Arc::clone(&rig.engine),
         None,
         "cold-resident-twice",
@@ -164,4 +164,5 @@ async fn a_moved_row_does_not_list_a_resident_key_of_its_hash_twice() {
         .collect();
     keys.sort_unstable();
     assert_eq!(keys, [1, 2]);
+    assert_eq!(lacking, Vec::<u16>::new(), "every row is read");
 }

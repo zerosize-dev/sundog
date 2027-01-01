@@ -16,9 +16,13 @@ use serde::de::DeserializeOwned;
 
 #[cfg(feature = "spill")]
 use super::SpillRead;
+#[cfg(feature = "spill")]
+use super::engine::Lapsed;
 use super::resolver::exchanges_both_records;
+#[cfg(feature = "spill")]
+use super::shard_cold::cold_snapshot;
 use super::shard_forward::{sort_group_answers, unread_entries};
-use super::shard_ops::MaskedDigest;
+use super::shard_ops::{MaskedDigest, listed_records_for_hashes};
 use super::shard_oversize::Refused;
 #[cfg(feature = "spill")]
 use super::spill::{SpillReadAt, Unreadable};
@@ -603,6 +607,51 @@ where
         }
     }
 
+    /// The bucket listings of the fingerprint layout, and the buckets whose
+    /// listing lacks a key that cannot be read off disk.
+    #[cfg(feature = "spill")]
+    async fn cold_bucket_listings(&self, buckets: Vec<u16>) -> (BucketEntries, Vec<u16>) {
+        let now = self.now_ms();
+        let listed = self.resident_backfill(
+            buckets,
+            |residency, bucket| Self::is_resident_bucket(residency, bucket),
+            |resident| {
+                self.engine
+                    .collect_buckets_cold(&resident, now)
+                    .into_iter()
+                    .map(|(bucket, entries, rows)| (bucket, (entries, rows)))
+                    .collect()
+            },
+        );
+        let listed = listed
+            .into_iter()
+            .map(|(bucket, (entries, rows))| (bucket, entries, rows))
+            .collect();
+        self.list_cold_buckets(listed, now).await
+    }
+
+    /// [`Shard::cold_bucket_listings`] at part granularity.
+    #[cfg(feature = "spill")]
+    async fn cold_part_listings(&self, parts: Vec<BucketPart>) -> (PartEntries, Vec<BucketPart>) {
+        let now = self.now_ms();
+        let listed = self.resident_backfill(
+            parts,
+            |residency, part: BucketPart| Self::is_resident_part(residency, PartId::from(part)),
+            |resident| {
+                self.engine
+                    .collect_parts_cold(&resident, now)
+                    .into_iter()
+                    .map(|(part, entries, rows)| (part, (entries, rows)))
+                    .collect()
+            },
+        );
+        let listed = listed
+            .into_iter()
+            .map(|(part, (entries, rows))| (part, entries, rows))
+            .collect();
+        self.list_cold_parts(listed, now).await
+    }
+
     /// The readable record view for callers that already hold typed `K`s:
     /// [`Shard::serve_load_encoded`] answering a `Load`. Encodes each key
     /// straight to the bytes `engine::Engine::record_for` looks entries up
@@ -658,6 +707,14 @@ where
     ) -> Vec<WireRecord> {
         #[cfg(feature = "spill")]
         {
+            if self.engine.is_cold_layout() {
+                return self
+                    .cold_records(keys.to_vec(), now, Lapsed::Shown, move |expires_at_ms| {
+                        spilled_needs_read(ships_values, expires_at_ms, now)
+                    })
+                    .await
+                    .0;
+            }
             let (records, spilled) = self.engine.written_records_or_spilled(keys, now);
             let spilled = spilled
                 .into_iter()
@@ -692,7 +749,7 @@ where
     /// tier's read semaphore and dropped if the read fails; the one spilled
     /// read [`ShardOps::records_for`] and [`Shard::fan_out_records`] share.
     #[cfg(feature = "spill")]
-    async fn with_spilled_reads(
+    pub(super) async fn with_spilled_reads(
         &self,
         mut records: Vec<WireRecord>,
         spilled: Vec<engine::SpilledPointer>,
@@ -804,6 +861,20 @@ where
         engine.drop_unreadable_spilled(&key_bytes, hash, loc, why);
     }
     (out, damaged)
+}
+
+/// Leaves in `unread` how many entries a snapshot does not vouch for, and
+/// warns when that is any.
+#[cfg(feature = "spill")]
+fn note_unread(unread: &AtomicUsize, cache_name: &str, gap: usize) {
+    unread.store(gap, Ordering::Relaxed);
+    if gap > 0 {
+        tracing::warn!(
+            cache = %cache_name,
+            keys = gap,
+            "spilled keys unreadable; the snapshot is not reported done"
+        );
+    }
 }
 
 /// Keeps in `keys` each key that no record in `records` names.
@@ -1005,6 +1076,7 @@ where
             return Box::pin(async move {
                 self.list_cold_buckets(listed, now)
                     .await
+                    .0
                     .pop()
                     .map(|(_, entries)| entries)
                     .unwrap_or_default()
@@ -1024,23 +1096,7 @@ where
         // learns to push even for buckets this peer holds nothing in.
         #[cfg(feature = "spill")]
         if self.engine.is_cold_layout() {
-            let now = self.now_ms();
-            let listed = self.resident_backfill(
-                buckets,
-                |residency, bucket| Self::is_resident_bucket(residency, bucket),
-                |resident| {
-                    self.engine
-                        .collect_buckets_cold(&resident, now)
-                        .into_iter()
-                        .map(|(bucket, entries, rows)| (bucket, (entries, rows)))
-                        .collect()
-                },
-            );
-            let listed = listed
-                .into_iter()
-                .map(|(bucket, (entries, rows))| (bucket, entries, rows))
-                .collect();
-            return Box::pin(self.list_cold_buckets(listed, now));
+            return Box::pin(async move { self.cold_bucket_listings(buckets).await.0 });
         }
         let entries = self.resident_backfill(
             buckets,
@@ -1048,6 +1104,28 @@ where
             |resident| self.engine.collect_buckets(&resident, self.now_ms()),
         );
         Box::pin(async move { entries })
+    }
+
+    fn donor_entries_for_buckets(
+        &self,
+        buckets: Vec<u16>,
+    ) -> BoxFuture<'_, (BucketEntries, Vec<u16>)> {
+        #[cfg(feature = "spill")]
+        if self.engine.is_cold_layout() {
+            return Box::pin(self.cold_bucket_listings(buckets));
+        }
+        Box::pin(async move { (self.entries_for_buckets(buckets).await, Vec::new()) })
+    }
+
+    fn donor_entries_for_parts(
+        &self,
+        parts: Vec<BucketPart>,
+    ) -> BoxFuture<'_, (PartEntries, Vec<BucketPart>)> {
+        #[cfg(feature = "spill")]
+        if self.engine.is_cold_layout() {
+            return Box::pin(self.cold_part_listings(parts));
+        }
+        Box::pin(async move { (self.entries_for_parts(parts).await, Vec::new()) })
     }
 
     fn bucket_lens(&self, buckets: Vec<u16>) -> BoxFuture<'_, Vec<BucketLen>> {
@@ -1085,23 +1163,7 @@ where
     fn entries_for_parts(&self, parts: Vec<BucketPart>) -> BoxFuture<'_, PartEntries> {
         #[cfg(feature = "spill")]
         if self.engine.is_cold_layout() {
-            let now = self.now_ms();
-            let listed = self.resident_backfill(
-                parts,
-                |residency, part: BucketPart| Self::is_resident_part(residency, PartId::from(part)),
-                |resident| {
-                    self.engine
-                        .collect_parts_cold(&resident, now)
-                        .into_iter()
-                        .map(|(part, entries, rows)| (part, (entries, rows)))
-                        .collect()
-                },
-            );
-            let listed = listed
-                .into_iter()
-                .map(|(part, (entries, rows))| (part, entries, rows))
-                .collect();
-            return Box::pin(self.list_cold_parts(listed, now));
+            return Box::pin(async move { self.cold_part_listings(parts).await.0 });
         }
         let entries = self.resident_backfill(
             parts,
@@ -1122,6 +1184,13 @@ where
         let keys = self.resident_keys(keys);
         #[cfg(feature = "spill")]
         {
+            if self.engine.is_cold_layout() {
+                return Box::pin(async move {
+                    self.cold_records(keys, now, Lapsed::Hidden, |_| true)
+                        .await
+                        .0
+                });
+            }
             let (records, spilled) = self.engine.records_for_or_spilled(&keys, now);
             Box::pin(self.with_spilled_reads(records, spilled))
         }
@@ -1135,6 +1204,27 @@ where
         }
     }
 
+    /// In the fingerprint layout one look finds the tombstones, the slab
+    /// entries and the cold rows of the wanted hashes, so no key is listed to
+    /// be looked up again.
+    fn records_for_hashes(&self, bucket: u16, hashes: Vec<u64>) -> BoxFuture<'_, Vec<WireRecord>> {
+        #[cfg(feature = "spill")]
+        if self.engine.is_cold_layout() {
+            let now = self.now_ms();
+            let residency = self.residency_check();
+            let wanted = hashes
+                .into_iter()
+                .filter(|&hash| {
+                    residency.as_ref().is_none_or(|residency| {
+                        Self::is_resident_part(residency, PartId::from_hash(hash))
+                    })
+                })
+                .collect();
+            return Box::pin(self.cold_records_for_hashes(bucket, wanted, now));
+        }
+        listed_records_for_hashes(self, bucket, hashes)
+    }
+
     /// Serves a fetch or a donation to a pull. A spilled entry whose read
     /// yields no record gets one more look: by then it can be resident,
     /// deleted, or spilled at another place, as an entry is whose region
@@ -1146,6 +1236,24 @@ where
         #[cfg(feature = "spill")]
         {
             let keys = self.resident_keys(keys);
+            if self.engine.is_cold_layout() {
+                let now = self.now_ms();
+                return Box::pin(async move {
+                    let (mut records, mut unreadable) =
+                        self.cold_records(keys, now, Lapsed::Hidden, |_| true).await;
+                    if !unreadable.is_empty() {
+                        let again = self
+                            .cold_records(unreadable.clone(), self.now_ms(), Lapsed::Hidden, |_| {
+                                true
+                            })
+                            .await
+                            .0;
+                        keys_without_record(&mut unreadable, &again);
+                        records.extend(again);
+                    }
+                    (records, unreadable)
+                });
+            }
             let (records, spilled) = self.engine.records_for_or_spilled(&keys, self.now_ms());
             Box::pin(async move {
                 let wanted = records.len() + spilled.len();
@@ -1203,7 +1311,18 @@ where
             #[cfg(not(feature = "spill"))]
             let records = engine.snapshot_records(now);
             #[cfg(feature = "spill")]
-            let records = {
+            let records = if engine.is_cold_layout() {
+                let (records, gap) = cold_snapshot(
+                    Arc::clone(&engine),
+                    spill_read,
+                    &name,
+                    residency.as_ref(),
+                    now,
+                )
+                .await;
+                note_unread(&unread, &name, gap);
+                records
+            } else {
                 let (mut records, mut spilled) = engine.snapshot_records_or_spilled(now);
                 // A key this shard does not serve is neither read nor counted.
                 if let Some(residency) = &residency {
@@ -1225,14 +1344,7 @@ where
                     records.extend(read);
                     gap = unanswered;
                 }
-                unread.store(gap, Ordering::Relaxed);
-                if gap > 0 {
-                    tracing::warn!(
-                        cache = %name,
-                        keys = gap,
-                        "spilled keys unreadable; the snapshot is not reported done"
-                    );
-                }
+                note_unread(&unread, &name, gap);
                 records
             };
             // The outbound-serving guard, over a full snapshot's records.

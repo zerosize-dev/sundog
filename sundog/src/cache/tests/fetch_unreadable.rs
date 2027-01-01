@@ -1001,6 +1001,16 @@ async fn warmed_lone_donor(
     config: &ClusterConfig,
     dir: &Path,
 ) -> (Cluster, Cache<u32, String>, Cluster) {
+    let spill = SpillConfig::new(dir, 1 << 20).region_bytes(4096);
+    warmed_lone_donor_over(name, config, spill).await
+}
+
+/// [`warmed_lone_donor`] with `b` spilling as `spill` says.
+async fn warmed_lone_donor_over(
+    name: &'static str,
+    config: &ClusterConfig,
+    spill: SpillConfig,
+) -> (Cluster, Cache<u32, String>, Cluster) {
     let b = Cluster::builder(name)
         .seeds(std::iter::empty())
         .config(config.clone())
@@ -1011,7 +1021,7 @@ async fn warmed_lone_donor(
         .cache::<u32, String>(name)
         .mode(Mode::distributed())
         .max_capacity(1)
-        .spill(SpillConfig::new(dir, 1 << 20).region_bytes(4096))
+        .spill(spill)
         .open()
         .await
         .expect("b opens");
@@ -1153,16 +1163,34 @@ async fn a_joiner_whose_only_donor_drops_a_damaged_record_serves_what_landed() {
 /// it does only a pull can bring the key.
 #[cfg(not(feature = "sim"))]
 #[tokio::test]
-#[allow(clippy::too_many_lines, reason = "one walk-through of one joiner")]
 async fn a_key_its_only_donor_cannot_read_during_a_pull_keeps_the_joiners_part_cold_until_the_disk_reads()
  {
+    only_donor_cannot_read_a_key_during_a_pull("cache-it-unreadable-only-donor", false).await;
+}
+
+/// The same where the donor keeps no key for a spilled entry, so its listing
+/// for the pull lacks the key whose record it cannot read.
+#[cfg(not(feature = "sim"))]
+#[tokio::test]
+async fn a_key_its_only_donor_cannot_list_during_a_pull_keeps_the_joiners_part_cold_until_the_disk_reads()
+ {
+    only_donor_cannot_read_a_key_during_a_pull("cache-it-unlisted-only-donor", true).await;
+}
+
+/// Runs a joiner against its only donor while the donor's disk fails, then
+/// while it reads. `keyless` turns the donor's fingerprint index on.
+#[cfg(not(feature = "sim"))]
+#[allow(clippy::too_many_lines, reason = "one walk-through of one joiner")]
+async fn only_donor_cannot_read_a_key_during_a_pull(name: &'static str, keyless: bool) {
     let recorder = DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
     let _guard = metrics::set_default_local_recorder(&recorder);
-    let name = "cache-it-unreadable-only-donor";
     let dir = spill_dir(name);
     let config = without_repair(patient_config());
-    let (b, cache_b, warmer) = warmed_lone_donor(name, &config, &dir).await;
+    let spill = SpillConfig::new(&dir, 1 << 20)
+        .region_bytes(4096)
+        .fingerprint_index(keyless);
+    let (b, cache_b, warmer) = warmed_lone_donor_over(name, &config, spill).await;
     // Stored through the peer-apply path, which queues no fan-out: `b` reads
     // the spilled one off disk only to serve the joiner.
     let key = hold_spilled(&cache_b, b.node_id(), &[1, 2]).await[0];
@@ -1205,11 +1233,13 @@ async fn a_key_its_only_donor_cannot_read_during_a_pull_keeps_the_joiners_part_c
         counter_total(&seen, "sundog_spill_reads_total", ("outcome", "io_error")) >= 1,
         "the donor's read failed"
     );
+    // With no key in memory, only a read that works names the key.
     let key_bytes = encode_key(&key).expect("u32 encodes");
-    assert!(matches!(
+    let held = matches!(
         cache_b.shard.local_record(&key_bytes).1,
         LocalRecord::Live { spilled: true, .. }
-    ));
+    );
+    assert_eq!(held, !keyless);
     assert!(!cache_b.shard.is_cold_part(part_of(key)));
 
     cache_b.shard.debug_fail_spill_reads(false);

@@ -844,9 +844,14 @@ async fn cluster_request_handler_st_serve_holds_back_a_spilled_key_it_cannot_rea
     let owners = std::num::NonZeroU8::new(2).expect("nonzero");
     let node = NodeId::from(1u64);
     let key_bytes = |key: u32| Bytes::from(postcard::to_stdvec(&key).expect("test key encodes"));
-    for granularity in [Granularity::Part, Granularity::Bucket] {
+    for (granularity, keyless) in [
+        (Granularity::Part, false),
+        (Granularity::Bucket, false),
+        (Granularity::Part, true),
+        (Granularity::Bucket, true),
+    ] {
         let dir = std::env::temp_dir().join(format!(
-            "sundog-cluster-st-serve-unreadable-{granularity:?}-{}",
+            "sundog-cluster-st-serve-unreadable-{granularity:?}-{keyless}-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -869,7 +874,11 @@ async fn cluster_request_handler_st_serve_holds_back_a_spilled_key_it_cannot_rea
                 None,
             )
             .with_ownership(tracker, Arc::new(crate::ownership::ResidencySet::new()))
-            .with_spill(&SpillConfig::new(&dir, 1 << 20).region_bytes(4096))
+            .with_spill(
+                &SpillConfig::new(&dir, 1 << 20)
+                    .region_bytes(4096)
+                    .fingerprint_index(keyless),
+            )
             .expect("tier opens"),
         );
         let keys = [1u32, 2];
@@ -940,10 +949,12 @@ async fn cluster_request_handler_st_serve_holds_back_a_spilled_key_it_cannot_rea
                 "id {id} at {granularity:?}"
             );
         }
-        assert!(held_spilled(spilled), "{granularity:?}");
+        // With no key in memory, only a read that works names the key.
+        assert_eq!(held_spilled(spilled), !keyless, "{granularity:?}");
         assert!(!shard.is_cold_part(spilled_part), "{granularity:?}");
 
         shard.debug_fail_spill_reads(false);
+        assert!(held_spilled(spilled), "{granularity:?}");
         let StServe::Stream {
             chunks, holds_back, ..
         } = handler.st_serve(name.clone(), ids, view.view_hash()).await
@@ -991,6 +1002,18 @@ fn unread_ids_holds_only_ids_noted_with_a_key_and_clones_share_them() {
     assert!(!shared.contains(8));
     assert!(!shared.note(7, &[]));
     assert!(ids.contains(7), "an empty read takes no id back");
+}
+
+#[test]
+fn unread_ids_marks_the_ids_whose_listing_lacks_a_key() {
+    let ids = UnreadIds::default();
+    let shared = ids.clone();
+    ids.mark([]);
+    assert!(!ids.contains(3));
+    shared.mark([3, 4]);
+    assert!(ids.contains(3));
+    assert!(ids.contains(4));
+    assert!(!ids.contains(5));
 }
 
 /// `records_for_fetch`'s default body is `records_for` with no unreadable
@@ -1187,5 +1210,68 @@ async fn the_snapshot_handler_holds_back_for_a_spilled_key_it_cannot_read() {
         drain_snapshot(&handler, &SmolStr::new("unknown")).await,
         (0, false)
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(all(feature = "spill", not(feature = "sim")))]
+#[tokio::test]
+async fn records_for_hashes_reaches_a_shard_that_reads_the_record_off_disk() {
+    let dir = std::env::temp_dir().join(format!("sundog-hashes-cold-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cfg = crate::SpillConfig::new(&dir, 1 << 20)
+        .region_bytes(4096)
+        .fingerprint_index(true);
+    let name = SmolStr::new("hashes-cold");
+    let shard = crate::store::Shard::<u32, String>::new(
+        name.clone(),
+        Mode::Replicated,
+        NodeId::from(1u64),
+        0,
+        None,
+        None,
+    )
+    .with_spill(&cfg)
+    .expect("tier opens");
+    let shard = Arc::new(shard);
+    // Two keys of one bucket, both on disk: an answer made by listing the
+    // bucket reads the other key's record too.
+    let bucket = bucket_of_u32(1);
+    let other = (2..u32::MAX)
+        .find(|&key| bucket_of_u32(key) == bucket)
+        .expect("a second key of the bucket");
+    for stored in [1, other] {
+        shard
+            .insert(stored, format!("value {stored}"))
+            .await
+            .expect("insert");
+    }
+    let key = Bytes::from(postcard::to_stdvec(&1u32).expect("test key encodes"));
+    let hash = xxhash_rust::xxh3::xxh3_64(&key);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while shard.debug_pending_spill_weight() != 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the keys spill");
+    assert_eq!(shard.get_sync(&1), None, "no value in RAM");
+    assert_eq!(shard.get_sync(&other), None, "no value in RAM");
+    let handler = handler_for(&name, Arc::clone(&shard) as Arc<dyn ShardOps>);
+    let before = shard.debug_spill_read_calls();
+
+    let records = handler
+        .records_for_hashes(name.clone(), bucket, vec![hash])
+        .await;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].key, key);
+    assert_eq!(
+        shard.debug_spill_read_calls() - before,
+        1,
+        "one row is read"
+    );
+    let unknown = handler
+        .records_for_hashes(SmolStr::new("nowhere"), bucket, vec![hash])
+        .await;
+    assert_eq!(unknown, Vec::<WireRecord>::new());
     let _ = std::fs::remove_dir_all(&dir);
 }

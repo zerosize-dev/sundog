@@ -263,7 +263,7 @@ where
 
     /// The disk read of [`Engine::read_for`], with the I/O error of a failed
     /// one returned and not logged. Blocking.
-    pub(super) fn read_record_for(
+    pub(crate) fn read_record_for(
         &self,
         hit: &ColdHit,
         decode: bool,

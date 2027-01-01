@@ -54,7 +54,10 @@ pub(crate) struct CheckpointFinalizeCounts {
 
 /// `live`'s pointer when it is spilled.
 #[cfg(feature = "spill")]
-fn spilled_pointer<K, V>(live: &Live<K, V>, stripe: &Stripe<K, V>) -> Option<SpilledPointer> {
+pub(super) fn spilled_pointer<K, V>(
+    live: &Live<K, V>,
+    stripe: &Stripe<K, V>,
+) -> Option<SpilledPointer> {
     match &live.state {
         EntryState::Spilled(loc) => Some((
             record_key_bytes(&live.record),
@@ -69,6 +72,19 @@ fn spilled_pointer<K, V>(live: &Live<K, V>, stripe: &Stripe<K, V>) -> Option<Spi
         )),
         EntryState::Resident => None,
     }
+}
+
+/// What [`Engine::slab_lookup`] found for a key.
+#[cfg(feature = "spill")]
+pub(super) enum InSlab {
+    /// Neither a tombstone nor a slab entry.
+    Missing,
+    /// A slab entry the record view does not show.
+    Gone,
+    /// A tombstone or a resident entry, as a record.
+    Record(WireRecord),
+    /// A spilled slab entry.
+    Spilled(SpilledPointer),
 }
 
 impl<K, V> Engine<K, V>
@@ -268,51 +284,59 @@ where
         for key_bytes in keys {
             let hash = hash_key_bytes(key_bytes.as_ref());
             let stripe = self.stripes[stripe_index_from_hash(hash)].read();
-            if let Some(t) = stripe.tombstones.get(key_bytes.as_ref()) {
-                records.push(WireRecord {
-                    key: key_bytes.clone(),
-                    value: None,
-                    ver: t.ver,
-                    expires_at_ms: t.expired_at_ms,
-                });
-                continue;
-            }
-            let Some(live) = stripe
-                .live
-                .find(hash, |l| record_key(&l.record) == key_bytes.as_ref())
-            else {
-                continue;
-            };
-            if self.is_absent_under(live, key_bytes.as_ref(), &stripe.long_ttl, now_ms, lapsed) {
-                continue;
-            }
-            match &live.state {
-                EntryState::Resident => records.push(WireRecord {
-                    key: key_bytes.clone(),
-                    value: Some(record_value_bytes(&live.record)),
-                    ver: live.ver(),
-                    expires_at_ms: decode_expiry(
-                        live.wall_ms,
-                        live.expiry,
-                        key_bytes.as_ref(),
-                        &stripe.long_ttl,
-                    ),
-                }),
-                EntryState::Spilled(loc) => {
-                    spilled.push((
-                        key_bytes.clone(),
-                        live.ver(),
-                        decode_expiry(
-                            live.wall_ms,
-                            live.expiry,
-                            key_bytes.as_ref(),
-                            &stripe.long_ttl,
-                        ),
-                        *loc,
-                    ));
-                }
+            match self.slab_lookup(&stripe, key_bytes, hash, now_ms, lapsed) {
+                InSlab::Record(record) => records.push(record),
+                InSlab::Spilled(pointer) => spilled.push(pointer),
+                InSlab::Missing | InSlab::Gone => {}
             }
         }
         (records, spilled)
+    }
+
+    /// What the tombstone map and the slab of `stripe` hold for `key_bytes`,
+    /// hashed `hash`, under the record view `lapsed` at `now_ms`.
+    #[cfg(feature = "spill")]
+    pub(super) fn slab_lookup(
+        &self,
+        stripe: &Stripe<K, V>,
+        key_bytes: &Bytes,
+        hash: u64,
+        now_ms: u64,
+        lapsed: Lapsed,
+    ) -> InSlab {
+        if let Some(t) = stripe.tombstones.get(key_bytes.as_ref()) {
+            return InSlab::Record(WireRecord {
+                key: key_bytes.clone(),
+                value: None,
+                ver: t.ver,
+                expires_at_ms: t.expired_at_ms,
+            });
+        }
+        let Some(live) = stripe
+            .live
+            .find(hash, |l| record_key(&l.record) == key_bytes.as_ref())
+        else {
+            return InSlab::Missing;
+        };
+        if self.is_absent_under(live, key_bytes.as_ref(), &stripe.long_ttl, now_ms, lapsed) {
+            return InSlab::Gone;
+        }
+        let expires_at_ms = decode_expiry(
+            live.wall_ms,
+            live.expiry,
+            key_bytes.as_ref(),
+            &stripe.long_ttl,
+        );
+        match &live.state {
+            EntryState::Resident => InSlab::Record(WireRecord {
+                key: key_bytes.clone(),
+                value: Some(record_value_bytes(&live.record)),
+                ver: live.ver(),
+                expires_at_ms,
+            }),
+            EntryState::Spilled(loc) => {
+                InSlab::Spilled((key_bytes.clone(), live.ver(), expires_at_ms, *loc))
+            }
+        }
     }
 }

@@ -430,7 +430,7 @@ async fn a_key_promoted_between_a_probe_and_its_recheck_is_still_present() {
 /// Sets a probe hook that files one more colliding row, holding key 2, under
 /// key 1's hash each time an off-lock read of key 1 is checked, so the
 /// candidates differ every round. Returns the `locked` flag of each run.
-fn keep_losing(shard: &Shard<u32, String>) -> Arc<Mutex<Vec<bool>>> {
+pub(super) fn keep_losing(shard: &Shard<u32, String>) -> Arc<Mutex<Vec<bool>>> {
     let runs = Arc::new(Mutex::new(Vec::new()));
     let engine = Arc::downgrade(&shard.engine);
     let seen = Arc::clone(&runs);

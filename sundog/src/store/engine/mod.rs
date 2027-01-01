@@ -120,7 +120,7 @@ pub(crate) use self::checkpoint::CheckpointFinalizeCounts;
 #[cfg(feature = "spill")]
 pub(crate) use self::cold::{ColdHit, ColdPolicy};
 #[cfg(feature = "spill")]
-pub(crate) use self::cold_list::{ListedPass, Unread};
+pub(crate) use self::cold_list::{ListedPass, LockedRecord, Reading, Unread};
 #[cfg(feature = "spill")]
 pub(crate) use self::cold_read::{
     Candidate, ColdRead, ColdReads, LockedRead, judge_candidate, read_cold_blocking,

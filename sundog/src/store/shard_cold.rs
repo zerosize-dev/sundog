@@ -8,12 +8,18 @@
 //! rounds, [`Shard::read_cold_locked`] reads under the stripe read lock.
 //!
 //! A listing names the keys behind many rows at once: [`read_cold`] reads them
-//! on blocking threads, in batches of at most [`COLD_READ_BATCH_BYTES`].
+//! on blocking threads, in batches of at most [`COLD_READ_BATCH_BYTES`]. A
+//! state transfer ([`cold_snapshot`]) and a pull by hash read their rows the
+//! same way, keeping the values. An answer to named keys
+//! ([`Shard::cold_records`]) reads in the same batches and looks each key up
+//! again, as a point read does.
 
 use std::collections::HashSet;
 use std::hash::Hash;
+use std::io;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use bytes::Bytes;
 use serde::Serialize;
@@ -21,13 +27,16 @@ use serde::de::DeserializeOwned;
 use tokio::task::JoinError;
 
 use super::engine::{
-    Candidate, ColdHit, ColdRead, Engine, ListedPass, LockedRead, SpilledLookup, Unread,
-    judge_candidate, read_cold_blocking,
+    Candidate, ColdHit, ColdRead, Engine, Lapsed, ListedPass, LockedRead, LockedRecord, Reading,
+    SpilledLookup, SpilledPointer, Unread, judge_candidate, read_cold_blocking,
 };
+use super::shard_serve::{keys_without_record, read_for_snapshot, read_spilled_batch};
 use super::shard_spill::{SPILL_READ_ROUNDS, SpilledRead};
 use super::spill::{SpillTier, Unreadable};
 use super::{BucketPart, KeyVersion, Origin, PartId, Shard, SpillRead, encode_key, engine};
 use crate::hlc::Hlc;
+use crate::ownership::{OwnershipView, ResidencySet};
+use crate::wire::WireRecord;
 
 /// One candidate row's read, its value decoded, counted.
 enum ColdAt<V> {
@@ -41,6 +50,20 @@ enum ColdAt<V> {
     Failed,
     /// The record rotated out before the read.
     Rotated,
+}
+
+impl<V> ColdAt<V> {
+    /// The same outcome with no decoded value, for a caller that sends the
+    /// value bytes.
+    fn without_value(self) -> ColdAt<()> {
+        match self {
+            Self::Match(ver, _, encoded) => ColdAt::Match(ver, (), encoded),
+            Self::Collision => ColdAt::Collision,
+            Self::Damaged(why) => ColdAt::Damaged(why),
+            Self::Failed => ColdAt::Failed,
+            Self::Rotated => ColdAt::Rotated,
+        }
+    }
 }
 
 /// What the reads of one round of candidate rows found.
@@ -116,13 +139,13 @@ where
         }
     }
 
-    /// The bucket listings of `listed` with their cold keys read in
-    /// ([`list_cold`]).
+    /// The bucket listings of `listed` with their cold keys read in, and the
+    /// buckets with a row that cannot be read ([`list_cold`]).
     pub(super) async fn list_cold_buckets(
         &self,
         listed: Vec<(u16, Vec<KeyVersion>, Vec<ColdHit>)>,
         now_ms: u64,
-    ) -> Vec<(u16, Vec<KeyVersion>)> {
+    ) -> (Vec<(u16, Vec<KeyVersion>)>, Vec<u16>) {
         list_cold(
             Arc::clone(&self.engine),
             self.spill_read.get().cloned(),
@@ -139,7 +162,7 @@ where
         &self,
         listed: Vec<(BucketPart, Vec<KeyVersion>, Vec<ColdHit>)>,
         now_ms: u64,
-    ) -> Vec<(BucketPart, Vec<KeyVersion>)> {
+    ) -> (Vec<(BucketPart, Vec<KeyVersion>)>, Vec<BucketPart>) {
         list_cold(
             Arc::clone(&self.engine),
             self.spill_read.get().cloned(),
@@ -300,6 +323,414 @@ where
     }
 }
 
+/// What one key's candidate reads found, with the rows the lookup found.
+struct KeyRead {
+    key: Bytes,
+    hits: Vec<ColdHit>,
+    round: ColdRound<()>,
+    /// The I/O error of a failed read.
+    error: Option<io::Error>,
+}
+
+/// The record a matching candidate answers its key with.
+fn record_of(key: Bytes, found: (ColdHit, Hlc, (), Bytes)) -> WireRecord {
+    let (hit, ver, (), encoded) = found;
+    WireRecord {
+        key,
+        value: Some(encoded),
+        ver,
+        expires_at_ms: hit.expires_at_ms,
+    }
+}
+
+/// The keys an answer to named keys could not read, and the I/O errors among
+/// them.
+#[derive(Default)]
+struct UnreadKeys {
+    keys: Vec<Bytes>,
+    failed: usize,
+    first: Option<io::Error>,
+}
+
+impl UnreadKeys {
+    /// Keeps `key`, whose candidates no read could answer for, with the error
+    /// of its failed read.
+    fn note(&mut self, key: Bytes, error: Option<io::Error>) {
+        self.keys.push(key);
+        if let Some(error) = error {
+            self.failed += 1;
+            self.first.get_or_insert(error);
+        }
+    }
+
+    /// Logs one warning for the failed reads, and none with no such read.
+    fn warn(&self, cache: &str) {
+        if let Some(error) = &self.first {
+            tracing::warn!(
+                %cache,
+                keys = self.failed,
+                %error,
+                "sundog spill: anti-entropy/snapshot read failed"
+            );
+        }
+    }
+}
+
+impl<K, V> Shard<K, V>
+where
+    K: Hash + Eq + Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+    V: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+{
+    /// The records of `keys` in the fingerprint layout, and the keys among
+    /// them it could not read. `view` is the record view RAM entries are read
+    /// under, and `wanted` says by its deadline whether a spilled entry's
+    /// value is read. Nothing here promotes or counts as an access.
+    ///
+    /// Each key's candidate rows are read on a blocking thread and the key
+    /// looked up again, as [`Shard::read_cold_hits`] does, and a key that
+    /// keeps moving is read under its stripe read lock. A key is unreadable
+    /// when no candidate holds it and one could not be read.
+    pub(super) async fn cold_records(
+        &self,
+        keys: Vec<Bytes>,
+        now_ms: u64,
+        view: Lapsed,
+        wanted: impl Fn(Option<u64>) -> bool + Copy + Send + 'static,
+    ) -> (Vec<WireRecord>, Vec<Bytes>) {
+        let mut records = Vec::new();
+        let mut keyed = Vec::new();
+        let mut unread = UnreadKeys::default();
+        let mut pending = keys;
+        for _ in 0..SPILL_READ_ROUNDS {
+            if pending.is_empty() {
+                break;
+            }
+            let mut looked = self.engine.cold_lookups(&pending, now_ms, view);
+            records.append(&mut looked.records);
+            keyed.append(&mut looked.keyed);
+            looked
+                .cold
+                .retain(|(_, hits)| hits.iter().any(|hit| wanted(hit.expires_at_ms)));
+            pending = Vec::new();
+            for batch in key_batches(looked.cold) {
+                let asked: Vec<Bytes> = batch.iter().map(|(key, _)| key.clone()).collect();
+                let Some(reads) = self.read_keys(batch, wanted).await else {
+                    for key in asked {
+                        unread.note(key, None);
+                    }
+                    continue;
+                };
+                for read in reads {
+                    self.settle_key_read(read, now_ms, &mut records, &mut pending, &mut unread);
+                }
+            }
+        }
+        for key in pending {
+            self.read_key_locked(
+                key,
+                now_ms,
+                view,
+                wanted,
+                &mut records,
+                &mut keyed,
+                &mut unread,
+            )
+            .await;
+        }
+        unread.warn(&self.name);
+        let mut unreadable = unread.keys;
+        keyed.retain(|pointer| wanted(pointer.2));
+        if !keyed.is_empty() {
+            let mut asked: Vec<Bytes> = keyed.iter().map(|pointer| pointer.0.clone()).collect();
+            records = self.with_spilled_reads(records, keyed).await;
+            keys_without_record(&mut asked, &records);
+            unreadable.append(&mut asked);
+        }
+        (records, unreadable)
+    }
+
+    /// Reads the candidate rows of each key of `batch`, up to the first that
+    /// holds it, behind one permit on a blocking thread, each read counted in
+    /// the spill read metrics unless it holds another key. `None` with no
+    /// tier, or no permit.
+    async fn read_keys(
+        &self,
+        batch: Vec<(Bytes, Vec<ColdHit>)>,
+        wanted: impl Fn(Option<u64>) -> bool + Send + 'static,
+    ) -> Option<Vec<KeyRead>> {
+        let spill_read = self.spill_read.get()?.clone();
+        let permit = Arc::clone(&spill_read.semaphore)
+            .acquire_owned()
+            .await
+            .ok()?;
+        let engine = Arc::clone(&self.engine);
+        finished(
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                batch
+                    .into_iter()
+                    .map(|(key, hits)| {
+                        let mut round = ColdRound::new();
+                        let mut error = None;
+                        for &hit in hits.iter().filter(|hit| wanted(hit.expires_at_ms)) {
+                            let started = Instant::now();
+                            let (read, failed) = engine.read_record_for(&hit, false);
+                            error = error.or(failed);
+                            let at = count_cold_read::<V>(
+                                &spill_read,
+                                started,
+                                judge_candidate(read, &key),
+                            );
+                            if round.note(hit, at.without_value()) {
+                                break;
+                            }
+                        }
+                        KeyRead {
+                            key,
+                            hits,
+                            round,
+                            error,
+                        }
+                    })
+                    .collect()
+            })
+            .await,
+        )
+    }
+
+    /// Looks the key of `read` up again. An unchanged lookup answers: with the
+    /// record found, or as unreadable where a candidate could not be read. A
+    /// changed one, or a rotated record, puts the key back in `pending`.
+    fn settle_key_read(
+        &self,
+        read: KeyRead,
+        now_ms: u64,
+        records: &mut Vec<WireRecord>,
+        pending: &mut Vec<Bytes>,
+        unread: &mut UnreadKeys,
+    ) {
+        let KeyRead {
+            key,
+            hits,
+            round,
+            error,
+        } = read;
+        let hash = engine::hash_key_bytes(&key);
+        self.engine.run_probe_hook(false);
+        let current = !round.rotated
+            && self.engine.spilled_loc(&key, hash, now_ms) == SpilledLookup::Cold(hits);
+        self.drop_damaged_rows(&key, hash, &round.damaged);
+        if !current {
+            pending.push(key);
+        } else if let Some(found) = round.found {
+            records.push(record_of(key, found));
+        } else if round.failed || !round.damaged.is_empty() {
+            unread.note(key, error);
+        }
+    }
+
+    /// The round that ends an answer which keeps losing for `key`: looks it up
+    /// and reads its rows on a blocking thread holding the stripe read lock,
+    /// where a live row is neither killed nor rotated away.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the key, how it is read and the three places its answer can go"
+    )]
+    async fn read_key_locked(
+        &self,
+        key: Bytes,
+        now_ms: u64,
+        view: Lapsed,
+        wanted: impl Fn(Option<u64>) -> bool + Send + 'static,
+        records: &mut Vec<WireRecord>,
+        keyed: &mut Vec<SpilledPointer>,
+        unread: &mut UnreadKeys,
+    ) {
+        let Some(spill_read) = self.spill_read.get() else {
+            return unread.note(key, None);
+        };
+        let Ok(permit) = Arc::clone(&spill_read.semaphore).acquire_owned().await else {
+            return unread.note(key, None);
+        };
+        let engine = Arc::clone(&self.engine);
+        let asked = key.clone();
+        let looked = finished(
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                engine.read_record_locked(&asked, now_ms, view, |hit| wanted(hit.expires_at_ms))
+            })
+            .await,
+        );
+        match looked {
+            None => unread.note(key, None),
+            Some(LockedRecord::Ram(record)) => records.extend(record),
+            Some(LockedRecord::Keyed(pointer)) => keyed.push(pointer),
+            Some(LockedRecord::Cold(reads)) => {
+                let hash = engine::hash_key_bytes(&key);
+                let mut round = ColdRound::new();
+                let mut error = None;
+                for read in reads {
+                    error = error.or(read.error);
+                    let at = count_cold_read::<V>(
+                        spill_read,
+                        read.started,
+                        judge_candidate(read.read, &key),
+                    );
+                    let _ = round.note(read.hit, at.without_value());
+                }
+                self.drop_damaged_rows(&key, hash, &round.damaged);
+                if let Some(found) = round.found {
+                    records.push(record_of(key, found));
+                } else if round.failed || round.rotated || !round.damaged.is_empty() {
+                    unread.note(key, error);
+                }
+            }
+        }
+    }
+
+    /// The records a peer pulling the entries of `bucket` by the hashes in
+    /// `wanted` is sent in the fingerprint layout: the tombstones and resident
+    /// entries, the keyed spilled entries and every cold row with such a hash,
+    /// read and verified. An entry that cannot be read is left out.
+    pub(super) async fn cold_records_for_hashes(
+        &self,
+        bucket: u16,
+        wanted: HashSet<u64>,
+        now_ms: u64,
+    ) -> Vec<WireRecord> {
+        let (mut records, mut keyed, rows) = self.engine.hits_for_hashes(bucket, &wanted, now_ms);
+        let served = read_cold(
+            Arc::clone(&self.engine),
+            self.spill_read.get().cloned(),
+            rows,
+            now_ms,
+            true,
+            value_record,
+        )
+        .await;
+        served.unread.warn_failed_reads(&self.name);
+        keyed.extend(served.keyed);
+        let mut seen: HashSet<Bytes> = records.iter().map(|record| record.key.clone()).collect();
+        extend_unseen(&mut records, &mut seen, served.items.into_iter().flatten());
+        keyed.retain(|pointer| seen.insert(pointer.0.clone()));
+        self.with_spilled_reads(records, keyed).await
+    }
+}
+
+/// The record of an entry read with its value, `None` for a read that has no
+/// value bytes to send.
+fn value_record(
+    key: &Bytes,
+    ver: Hlc,
+    expires_at_ms: Option<u64>,
+    value: Option<&Bytes>,
+) -> Option<WireRecord> {
+    value.map(|value| WireRecord {
+        key: key.clone(),
+        value: Some(value.clone()),
+        ver,
+        expires_at_ms,
+    })
+}
+
+/// Appends each of `more` to `records` whose key is not in `seen`, and notes
+/// its key there.
+fn extend_unseen(
+    records: &mut Vec<WireRecord>,
+    seen: &mut HashSet<Bytes>,
+    more: impl IntoIterator<Item = WireRecord>,
+) {
+    records.extend(
+        more.into_iter()
+            .filter(|record| seen.insert(record.key.clone())),
+    );
+}
+
+/// What a state transfer of the fingerprint layout sends, and how many entries
+/// it does not vouch for: rows a read found damaged, plus entries still held
+/// after two reads. `residency` filters the entries before any is read, as it
+/// filters the records sent.
+///
+/// A row the first read cannot read has its hash looked up again, and what is
+/// held there is read once more. A keyed entry is read as `read_for_snapshot`
+/// reads one.
+pub(super) async fn cold_snapshot<K, V>(
+    engine: Arc<Engine<K, V>>,
+    reader: Option<SpillRead>,
+    cache: &str,
+    residency: Option<&(Arc<OwnershipView>, Arc<ResidencySet>)>,
+    now_ms: u64,
+) -> (Vec<WireRecord>, usize)
+where
+    K: Hash + Eq + Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+    V: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+{
+    let (mut records, mut keyed, mut rows) = engine.snapshot_records_and_cold(now_ms);
+    if let Some(residency) = residency {
+        keyed.retain(|pointer| {
+            Shard::<K, V>::is_resident_part(residency, PartId::of_key(pointer.0.as_ref()))
+        });
+        rows.retain(|hit| Shard::<K, V>::is_resident_part(residency, PartId::from_hash(hit.hash)));
+    }
+    let mut seen: HashSet<Bytes> = records.iter().map(|record| record.key.clone()).collect();
+    let first = read_cold(
+        Arc::clone(&engine),
+        reader.clone(),
+        rows,
+        now_ms,
+        true,
+        value_record,
+    )
+    .await;
+    first.unread.warn_failed_reads(cache);
+    keyed.extend(first.keyed);
+    extend_unseen(&mut records, &mut seen, first.items.into_iter().flatten());
+    let mut gap = first.dropped;
+    let again = first.unread.hashes();
+    if !again.is_empty() {
+        let mut resident = Vec::new();
+        let rows = engine.resolve_moved(
+            &again,
+            now_ms,
+            true,
+            &mut keyed,
+            &mut |key, ver, expires, value| {
+                resident.extend(value_record(&key, ver, expires, value.as_ref()));
+            },
+        );
+        extend_unseen(&mut records, &mut seen, resident);
+        let second = read_cold(
+            Arc::clone(&engine),
+            reader.clone(),
+            rows,
+            now_ms,
+            true,
+            value_record,
+        )
+        .await;
+        second.unread.warn_failed_reads(cache);
+        keyed.extend(second.keyed);
+        extend_unseen(&mut records, &mut seen, second.items.into_iter().flatten());
+        gap += second.dropped;
+        gap += usize::try_from(second.unread.keys()).unwrap_or(usize::MAX);
+    }
+    keyed.retain(|pointer| seen.insert(pointer.0.clone()));
+    if !keyed.is_empty() {
+        let engine = engine.as_ref();
+        let reader = reader.as_ref();
+        let (read, unanswered) = read_for_snapshot(
+            keyed,
+            |pointer: &SpilledPointer| pointer.0.clone(),
+            |keys| engine.records_for_or_spilled(keys, now_ms),
+            move |pointers| read_spilled_batch(engine, reader, cache, pointers),
+        )
+        .await;
+        records.extend(read);
+        gap += unanswered;
+    }
+    (records, gap)
+}
+
 /// Decodes a matching record's value and counts the read's outcome in
 /// `sundog_spill_reads_total`. A read of another key is not counted.
 fn count_cold_read<V: DeserializeOwned>(
@@ -334,31 +765,78 @@ fn count_cold_read<V: DeserializeOwned>(
     }
 }
 
+/// Counts in `sundog_spill_reads_total` one read of a row's record that names
+/// its own key, as a state transfer's and a pull by hash's do.
+fn count_outcome(spill_read: &SpillRead, read: &ColdRead, started: Instant) {
+    let outcome = match read {
+        ColdRead::Record { .. } => &spill_read.reads_hit,
+        ColdRead::Damaged(_) => &spill_read.reads_corrupt,
+        ColdRead::Failed => &spill_read.reads_io_error,
+        ColdRead::Rotated => &spill_read.reads_stale,
+    };
+    spill_read.finish(outcome, started);
+}
+
+/// The observer of a pass of [`read_cold`]: counts each read in `counter`'s
+/// metrics, and none with no counter.
+fn observer(counter: Option<&SpillRead>) -> impl Fn(&ColdRead, Instant) + '_ {
+    move |read, started| {
+        if let Some(counter) = counter {
+            count_outcome(counter, read, started);
+        }
+    }
+}
+
 /// The record bytes ([`SpillLoc::len`](super::spill::SpillLoc)) one batch of
-/// [`read_cold`] reads at most; a batch holds at least one record.
+/// cold reads takes at most; a batch holds at least one row, or one key.
 const COLD_READ_BATCH_BYTES: u64 = 1 << 20;
 
-/// `hits` in the order of their records on disk, cut into batches of at most
-/// [`COLD_READ_BATCH_BYTES`] of records and at least one. Pure; unit tested
-/// directly.
-fn cold_batches(mut hits: Vec<ColdHit>) -> Vec<Vec<ColdHit>> {
-    hits.sort_unstable_by_key(|hit| (hit.loc.region, hit.loc.offset));
-    let mut batches: Vec<Vec<ColdHit>> = Vec::new();
+/// `items` in the order `place` gives their records on disk, cut into batches
+/// of at most [`COLD_READ_BATCH_BYTES`] of records, as `len` counts them, and
+/// at least one item. Pure; unit tested directly.
+fn batched<T>(
+    mut items: Vec<T>,
+    place: impl Fn(&T) -> (u32, u32),
+    len: impl Fn(&T) -> u64,
+) -> Vec<Vec<T>> {
+    items.sort_unstable_by_key(place);
+    let mut batches: Vec<Vec<T>> = Vec::new();
     let mut bytes = 0;
-    for hit in hits {
-        let len = u64::from(hit.loc.len);
+    for item in items {
+        let len = len(&item);
         match batches.last_mut() {
             Some(batch) if bytes + len <= COLD_READ_BATCH_BYTES => {
-                batch.push(hit);
+                batch.push(item);
                 bytes += len;
             }
             _ => {
-                batches.push(vec![hit]);
+                batches.push(vec![item]);
                 bytes = len;
             }
         }
     }
     batches
+}
+
+/// [`batched`] over candidate rows.
+fn cold_batches(hits: Vec<ColdHit>) -> Vec<Vec<ColdHit>> {
+    batched(
+        hits,
+        |hit| (hit.loc.region, hit.loc.offset),
+        |hit| u64::from(hit.loc.len),
+    )
+}
+
+/// [`batched`] over keys with their candidate rows, placed by the first.
+fn key_batches(lookups: Vec<(Bytes, Vec<ColdHit>)>) -> Vec<Vec<(Bytes, Vec<ColdHit>)>> {
+    batched(
+        lookups,
+        |(_, hits)| {
+            hits.first()
+                .map_or((0, 0), |hit| (hit.loc.region, hit.loc.offset))
+        },
+        |(_, hits)| hits.iter().map(|hit| u64::from(hit.loc.len)).sum(),
+    )
 }
 
 /// What [`read_cold`] has taken so far: one `T` per key.
@@ -376,26 +854,42 @@ impl<T> Taken<T> {
     }
 }
 
+/// What [`read_cold`] made of the rows it was given.
+pub(super) struct ColdServed<T> {
+    /// What `project` made of each key, once per key.
+    pub(super) items: Vec<T>,
+    /// The keyed entries found while looking a moved hash up, which a value
+    /// read leaves to the caller.
+    pub(super) keyed: Vec<SpilledPointer>,
+    /// The rows that stay and could not be read.
+    pub(super) unread: Unread,
+    /// How many damaged rows the reads dropped.
+    pub(super) dropped: usize,
+}
+
 /// Reads the records behind `hits` on blocking threads and returns what
-/// `project` makes of each key, once per key. `project` is given the key,
-/// version, deadline and, where the read has them, value bytes, and copies
-/// what it keeps, so each record's bytes are dropped as the next is read. One
-/// permit of `reader`'s semaphore covers each batch.
+/// `project` makes of each key. `project` is given the key, version, deadline
+/// and, where the read has them, value bytes, and copies what it keeps, so
+/// each record's bytes are dropped as the next is read. One permit of
+/// `reader`'s semaphore covers each batch.
+///
+/// With `values` the caller sends what it reads: a value that does not decode
+/// as `V` is damaged, each read is counted in the spill read metrics, a keyed
+/// entry is handed back to be read, and nothing is read without a permit.
+/// Without it no read is counted.
 ///
 /// A record that cannot be used drops its row. A row that rotated out before
 /// its read has its hash looked up again, and after [`SPILL_READ_ROUNDS`] such
-/// rounds
-/// the last one reads under the stripe read lock. Rows that cannot be read are
-/// logged in one warning. None of these reads is counted in the spill read
-/// metrics.
+/// rounds the last one reads under the stripe read lock. The rows that cannot
+/// be read are the caller's to report.
 pub(super) async fn read_cold<K, V, T>(
     engine: Arc<Engine<K, V>>,
     reader: Option<SpillRead>,
-    cache: &str,
     hits: Vec<ColdHit>,
     now_ms: u64,
+    values: bool,
     project: impl Fn(&Bytes, Hlc, Option<u64>, Option<&Bytes>) -> T + Send + Sync + 'static,
-) -> Vec<T>
+) -> ColdServed<T>
 where
     K: Hash + Eq + Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
     V: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
@@ -406,15 +900,30 @@ where
         seen: HashSet::new(),
         out: Vec::with_capacity(hits.len()),
     };
+    let mut keyed = Vec::new();
     let mut unread = Unread::default();
+    let mut dropped = 0;
     let mut pending = hits;
     for round in 1..=SPILL_READ_ROUNDS {
         let mut moved = Vec::new();
         for batch in cold_batches(std::mem::take(&mut pending)) {
             let engine = Arc::clone(&engine);
             let project = Arc::clone(&project);
-            let pass = read_batch(reader.as_ref(), taken, move |taken| {
-                engine.read_listed_pass(&batch, &mut |key, ver, expires, value| {
+            let counter = reader.clone().filter(|_| values);
+            let pass = read_batch(reader.as_ref(), taken, move |taken, permitted| {
+                if values && !permitted {
+                    let mut pass = ListedPass::default();
+                    for hit in &batch {
+                        pass.unread.note(hit, None);
+                    }
+                    return pass;
+                }
+                let observe = observer(counter.as_ref());
+                let reading = Reading {
+                    values,
+                    observe: &observe,
+                };
+                engine.read_listed_pass(&batch, &reading, &mut |key, ver, expires, value| {
                     let item = project(&key, ver, expires, value.as_ref());
                     taken.take(key, item);
                 })
@@ -423,31 +932,62 @@ where
             taken = kept;
             moved.extend(pass.moved);
             unread.add(pass.unread);
+            keyed.extend(pass.keyed);
+            dropped += pass.dropped;
         }
         if moved.is_empty() {
             break;
         }
         if round < SPILL_READ_ROUNDS {
-            pending = engine.resolve_moved(&moved, now_ms, &mut |key, ver, expires, value| {
-                let item = project(&key, ver, expires, value.as_ref());
-                taken.take(key, item);
-            });
+            pending = engine.resolve_moved(
+                &moved,
+                now_ms,
+                values,
+                &mut keyed,
+                &mut |key, ver, expires, value| {
+                    let item = project(&key, ver, expires, value.as_ref());
+                    taken.take(key, item);
+                },
+            );
         } else {
             let engine = Arc::clone(&engine);
             let project = Arc::clone(&project);
-            let (kept, pass) = read_batch(reader.as_ref(), taken, move |taken| {
-                engine.read_listed_locked(&moved, now_ms, &mut |key, ver, expires, value| {
-                    let item = project(&key, ver, expires, value.as_ref());
-                    taken.take(key, item);
-                })
+            let counter = reader.clone().filter(|_| values);
+            let (kept, pass) = read_batch(reader.as_ref(), taken, move |taken, permitted| {
+                if values && !permitted {
+                    return engine.skip_listed(&moved, now_ms, &mut |key, ver, expires, value| {
+                        let item = project(&key, ver, expires, value.as_ref());
+                        taken.take(key, item);
+                    });
+                }
+                let observe = observer(counter.as_ref());
+                let reading = Reading {
+                    values,
+                    observe: &observe,
+                };
+                engine.read_listed_locked(
+                    &moved,
+                    now_ms,
+                    &reading,
+                    &mut |key, ver, expires, value| {
+                        let item = project(&key, ver, expires, value.as_ref());
+                        taken.take(key, item);
+                    },
+                )
             })
             .await;
             taken = kept;
             unread.add(pass.unread);
+            keyed.extend(pass.keyed);
+            dropped += pass.dropped;
         }
     }
-    unread.warn(cache);
-    taken.out
+    ColdServed {
+        items: taken.out,
+        keyed,
+        unread,
+        dropped,
+    }
 }
 
 /// What a blocking task returned, or `None` where the runtime cancelled it as
@@ -463,21 +1003,23 @@ fn finished<T>(joined: Result<T, JoinError>) -> Option<T> {
 }
 
 /// Runs `read` over `taken` on a blocking thread, behind one permit of
-/// `reader`'s semaphore. A panic in `read` is resumed on the caller. A batch
+/// `reader`'s semaphore, and tells it whether it has the permit, which a
+/// closed semaphore refuses. A panic in `read` is resumed on the caller. A batch
 /// the runtime cancels as it shuts down yields nothing, and what was taken
 /// before it is dropped with it.
 async fn read_batch<T: Send + 'static>(
     reader: Option<&SpillRead>,
     mut taken: Taken<T>,
-    read: impl FnOnce(&mut Taken<T>) -> ListedPass + Send + 'static,
+    read: impl FnOnce(&mut Taken<T>, bool) -> ListedPass + Send + 'static,
 ) -> (Taken<T>, ListedPass) {
     let permit = match reader {
         Some(reader) => Arc::clone(&reader.semaphore).acquire_owned().await.ok(),
         None => None,
     };
+    let permitted = reader.is_none() || permit.is_some();
     let joined = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let pass = read(&mut taken);
+        let pass = read(&mut taken, permitted);
         (taken, pass)
     })
     .await;
@@ -491,8 +1033,9 @@ async fn read_batch<T: Send + 'static>(
 }
 
 /// The listing of each group of `listed` with the keys behind its cold rows
-/// read in. `group_of` names the group a key hash belongs to, which is where
-/// a key read from disk goes.
+/// read in, and the groups whose listing lacks a key because its row cannot be
+/// read, ascending. `group_of` names the group a key hash belongs to, which is
+/// where a key read from disk goes.
 pub(super) async fn list_cold<K, V, G>(
     engine: Arc<Engine<K, V>>,
     reader: Option<SpillRead>,
@@ -500,7 +1043,7 @@ pub(super) async fn list_cold<K, V, G>(
     listed: Vec<(G, Vec<KeyVersion>, Vec<ColdHit>)>,
     now_ms: u64,
     group_of: impl Fn(u64) -> G,
-) -> Vec<(G, Vec<KeyVersion>)>
+) -> (Vec<(G, Vec<KeyVersion>)>, Vec<G>)
 where
     K: Hash + Eq + Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
     V: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
@@ -515,15 +1058,20 @@ where
         })
         .collect();
     if hits.is_empty() {
-        return out;
+        return (out, Vec::new());
     }
-    let read = read_cold(engine, reader, cache, hits, now_ms, |key, ver, _, _| {
+    let served = read_cold(engine, reader, hits, now_ms, false, |key, ver, _, _| {
         KeyVersion {
             key: key.clone(),
             version: ver,
         }
     })
     .await;
+    served.unread.warn(cache);
+    let mut lacking: Vec<G> = served.unread.hashes().into_iter().map(&group_of).collect();
+    lacking.sort_unstable();
+    lacking.dedup();
+    let read = served.items;
     // A row that moved can be listed from RAM already, under another key of
     // its hash.
     let held: HashSet<Bytes> = out
@@ -540,7 +1088,7 @@ where
             out[at].1.push(entry);
         }
     }
-    out
+    (out, lacking)
 }
 
 #[cfg(test)]
@@ -609,6 +1157,95 @@ mod tests {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || finished(joined)));
         let panic = resumed.expect_err("the panic is resumed");
         assert_eq!(panic.downcast_ref::<&str>(), Some(&"the read panics"));
+    }
+
+    #[test]
+    fn key_batches_places_each_key_by_its_first_row_and_counts_all_its_rows() {
+        let half = u32::try_from(COLD_READ_BATCH_BYTES / 2).expect("fits");
+        let lookups = vec![
+            (Bytes::from_static(b"b"), vec![hit(1, 0, half)]),
+            (
+                Bytes::from_static(b"a"),
+                vec![hit(0, 0, half), hit(2, 0, half)],
+            ),
+            (Bytes::from_static(b"c"), vec![hit(1, half, half)]),
+        ];
+
+        let batches: Vec<Vec<Bytes>> = key_batches(lookups)
+            .into_iter()
+            .map(|batch| batch.into_iter().map(|(key, _)| key).collect())
+            .collect();
+
+        assert_eq!(batches, [vec!["a"], vec!["b", "c"]]);
+    }
+
+    #[test]
+    fn value_record_sends_only_a_read_with_value_bytes() {
+        let key = Bytes::from_static(b"k");
+        let ver = Hlc {
+            wall_ms: 1,
+            logical: 0,
+            node: crate::node::NodeId::from(1u64),
+        };
+        let value = Bytes::from_static(b"v");
+
+        assert_eq!(value_record(&key, ver, Some(9), None), None);
+        let record = value_record(&key, ver, Some(9), Some(&value)).expect("a record");
+        assert_eq!(record.value, Some(value.clone()));
+        assert_eq!(record.expires_at_ms, Some(9));
+        let found = (hit(0, 0, 1), ver, (), value.clone());
+        assert_eq!(record_of(key.clone(), found).value, Some(value));
+
+        let mut records = vec![record];
+        let mut seen = HashSet::from([key.clone()]);
+        let other = value_record(&Bytes::from_static(b"o"), ver, None, Some(&records[0].key))
+            .expect("a record");
+        let again = records[0].clone();
+        extend_unseen(&mut records, &mut seen, [again, other.clone()]);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[1], other);
+    }
+
+    #[test]
+    fn unread_keys_counts_only_the_failed_reads_in_its_warning() {
+        let mut unread = UnreadKeys::default();
+        unread.note(Bytes::from_static(b"a"), None);
+        unread.note(Bytes::from_static(b"b"), Some(io::Error::other("first")));
+        unread.note(Bytes::from_static(b"c"), Some(io::Error::other("second")));
+
+        assert_eq!(unread.keys.len(), 3);
+        assert_eq!(unread.failed, 2);
+        assert_eq!(
+            unread.first.map(|err| err.to_string()).as_deref(),
+            Some("first")
+        );
+    }
+
+    #[test]
+    fn a_read_without_its_value_keeps_its_outcome() {
+        let ver = Hlc {
+            wall_ms: 1,
+            logical: 0,
+            node: crate::node::NodeId::from(1u64),
+        };
+        let found: ColdAt<u8> = ColdAt::Match(ver, 3, Bytes::from_static(b"v"));
+        assert!(matches!(found.without_value(), ColdAt::Match(v, (), _) if v == ver));
+        let outcomes: [ColdAt<u8>; 4] = [
+            ColdAt::Collision,
+            ColdAt::Damaged(Unreadable::Damaged),
+            ColdAt::Failed,
+            ColdAt::Rotated,
+        ];
+        let outcomes = outcomes.map(ColdAt::without_value);
+        assert!(matches!(
+            outcomes,
+            [
+                ColdAt::Collision,
+                ColdAt::Damaged(Unreadable::Damaged),
+                ColdAt::Failed,
+                ColdAt::Rotated
+            ]
+        ));
     }
 
     #[test]

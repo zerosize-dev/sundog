@@ -15,6 +15,10 @@ use super::keys::{digest_slot, hash_key_bytes, part_index_from_hash};
 use super::record::{record_key, record_key_bytes, record_value_bytes};
 use super::{Engine, Live, Stripe, is_resident};
 
+/// What a snapshot does with a live entry whose value is not in RAM, given its
+/// stripe.
+pub(super) type Elsewhere<'a, K, V> = dyn FnMut(&Live<K, V>, &Stripe<K, V>) + 'a;
+
 /// The parts `wanted` names, gathered by bucket, ascending and each once. An
 /// out-of-range bucket ([`BUCKET_COUNT`] or past) or part ([`PART_COUNT`] or
 /// past) is left out.
@@ -211,32 +215,44 @@ where
         let mut out = Vec::new();
         for stripe_lock in &self.stripes {
             let stripe = stripe_lock.read();
-            for live in stripe.live.iter().filter(|live| {
-                !self.is_absent(live, record_key(&live.record), &stripe.long_ttl, now_ms)
-            }) {
-                if !is_resident(live) {
-                    elsewhere(live, &stripe);
-                    continue;
-                }
-                out.push(WireRecord {
-                    key: record_key_bytes(&live.record),
-                    value: Some(record_value_bytes(&live.record)),
-                    ver: live.ver(),
-                    expires_at_ms: decode_expiry(
-                        live.wall_ms,
-                        live.expiry,
-                        record_key(&live.record),
-                        &stripe.long_ttl,
-                    ),
-                });
-            }
-            out.extend(stripe.tombstones.iter().map(|(key_bytes, t)| WireRecord {
-                key: key_bytes.clone(),
-                value: None,
-                ver: t.ver,
-                expires_at_ms: t.expired_at_ms,
-            }));
+            self.snapshot_stripe(&stripe, now_ms, &mut elsewhere, &mut out);
         }
         out
+    }
+
+    /// [`Engine::snapshot_resident`]'s share of one stripe, whose read lock the
+    /// caller holds, appended to `out`.
+    pub(super) fn snapshot_stripe(
+        &self,
+        stripe: &Stripe<K, V>,
+        now_ms: u64,
+        elsewhere: &mut Elsewhere<'_, K, V>,
+        out: &mut Vec<WireRecord>,
+    ) {
+        for live in stripe.live.iter().filter(|live| {
+            !self.is_absent(live, record_key(&live.record), &stripe.long_ttl, now_ms)
+        }) {
+            if !is_resident(live) {
+                elsewhere(live, stripe);
+                continue;
+            }
+            out.push(WireRecord {
+                key: record_key_bytes(&live.record),
+                value: Some(record_value_bytes(&live.record)),
+                ver: live.ver(),
+                expires_at_ms: decode_expiry(
+                    live.wall_ms,
+                    live.expiry,
+                    record_key(&live.record),
+                    &stripe.long_ttl,
+                ),
+            });
+        }
+        out.extend(stripe.tombstones.iter().map(|(key_bytes, t)| WireRecord {
+            key: key_bytes.clone(),
+            value: None,
+            ver: t.ver,
+            expires_at_ms: t.expired_at_ms,
+        }));
     }
 }

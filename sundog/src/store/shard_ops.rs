@@ -1,12 +1,14 @@
 //! The type-erased `ShardOps` surface the network layer drives a shard
 //! through, and the scoped digests its anti-entropy answers carry.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
+use xxhash_rust::xxh3::xxh3_64;
 
 use super::{
     BUCKET_COUNT, BatchApplied, BucketDigest, BucketEntries, BucketLen, BucketPart,
@@ -267,6 +269,18 @@ pub trait ShardOps: Send + Sync {
     /// anti-entropy round stays linear in shard size instead of quadratic.
     fn entries_for_buckets(&self, buckets: Vec<u16>) -> BoxFuture<'_, BucketEntries>;
 
+    /// [`ShardOps::entries_for_buckets`] for a donation to a pull: the
+    /// listings, and the buckets whose listing lacks an entry this shard holds
+    /// because its key cannot be read.
+    /// Default: the listings and no such bucket, for a shard that holds every
+    /// key in memory.
+    fn donor_entries_for_buckets(
+        &self,
+        buckets: Vec<u16>,
+    ) -> BoxFuture<'_, (BucketEntries, Vec<u16>)> {
+        Box::pin(async move { (self.entries_for_buckets(buckets).await, Vec::new()) })
+    }
+
     /// The number of live entries plus un-GC'd tombstones in each of
     /// `buckets`, without materializing any of them: an anti-entropy
     /// responder's cheap check for whether a mismatched bucket passes
@@ -309,9 +323,25 @@ pub trait ShardOps: Send + Sync {
     /// requested [`BucketPart`].
     fn entries_for_parts(&self, parts: Vec<BucketPart>) -> BoxFuture<'_, PartEntries>;
 
+    /// [`ShardOps::donor_entries_for_buckets`] at part granularity.
+    fn donor_entries_for_parts(
+        &self,
+        parts: Vec<BucketPart>,
+    ) -> BoxFuture<'_, (PartEntries, Vec<BucketPart>)> {
+        Box::pin(async move { (self.entries_for_parts(parts).await, Vec::new()) })
+    }
+
     /// The full [`WireRecord`] for each of `keys` this shard holds, present
     /// entries and tombstones alike, answering an `AePull`.
     fn records_for(&self, keys: Vec<Bytes>) -> BoxFuture<'_, Vec<WireRecord>>;
+
+    /// The full [`WireRecord`] for each entry of `bucket` whose key hash is in
+    /// `hashes`, answering an `AePullHashes`.
+    /// Default: the keys [`ShardOps::bucket_entries`] lists for those hashes,
+    /// read by [`ShardOps::records_for`].
+    fn records_for_hashes(&self, bucket: u16, hashes: Vec<u64>) -> BoxFuture<'_, Vec<WireRecord>> {
+        listed_records_for_hashes(self, bucket, hashes)
+    }
 
     /// [`ShardOps::records_for`] for a fetch or a donation to a pull: the
     /// records, and the keys among `keys` whose spilled entry this shard
@@ -571,4 +601,25 @@ pub trait ShardOps: Send + Sync {
     fn ae_exchanges_both(&self) -> bool {
         false
     }
+}
+
+/// [`ShardOps::records_for_hashes`] by way of `shard`'s listing of `bucket`:
+/// the keys listed with a hash in `hashes`, read as [`ShardOps::records_for`]
+/// reads them.
+pub(super) fn listed_records_for_hashes<S: ShardOps + ?Sized>(
+    shard: &S,
+    bucket: u16,
+    hashes: Vec<u64>,
+) -> BoxFuture<'_, Vec<WireRecord>> {
+    Box::pin(async move {
+        let wanted: HashSet<u64> = hashes.into_iter().collect();
+        let keys: Vec<Bytes> = shard
+            .bucket_entries(bucket)
+            .await
+            .into_iter()
+            .filter(|entry| wanted.contains(&xxh3_64(&entry.key)))
+            .map(|entry| entry.key)
+            .collect();
+        shard.records_for(keys).await
+    })
 }

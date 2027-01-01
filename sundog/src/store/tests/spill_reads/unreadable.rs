@@ -30,6 +30,25 @@ async fn classic_replicated_with_one_spilled(
     (shard, key, value, dir)
 }
 
+/// [`replicated_with_one_spilled`] with the fingerprint index on.
+async fn cold_replicated_with_one_spilled(
+    label: &str,
+) -> (Shard<u32, String>, u32, String, PathBuf) {
+    let (shard, dir) = cold_spill_shard_in(label, Mode::Replicated);
+    let (shard, key, value) = with_one_spilled(shard).await;
+    (shard, key, value, dir)
+}
+
+/// A shard over a fresh tier with the fingerprint index on, holding one entry
+/// in RAM.
+fn cold_spill_shard_in(label: &str, mode: Mode) -> (Shard<u32, String>, PathBuf) {
+    let dir = temp_dir(label);
+    let cfg = SpillConfig::new(&dir, 1 << 20)
+        .region_bytes(4096)
+        .fingerprint_index(true);
+    spill_shard_over(&cfg, "unreadable", mode, 1, dir)
+}
+
 /// `shard`, a spilling shard that holds one entry in RAM, holding `1 =>
 /// "one"` and `2 => "two"` with exactly one of them spilled, and the spilled
 /// one.
@@ -116,6 +135,18 @@ fn attach_two_owners(
 
 async fn distributed_with_one_spilled(label: &str) -> Distributed {
     let (shard, dir) = spill_shard_in(label, "unreadable", Mode::distributed(), 1);
+    distributed_over(shard, dir).await
+}
+
+/// [`distributed_with_one_spilled`] with the fingerprint index off.
+async fn classic_distributed_with_one_spilled(label: &str) -> Distributed {
+    let (shard, dir) = classic_spill_shard_in(label, "unreadable", Mode::distributed(), 1);
+    distributed_over(shard, dir).await
+}
+
+/// The rig of [`distributed_with_one_spilled`] over `shard`, whose tier is in
+/// `dir`.
+async fn distributed_over(shard: Shard<u32, String>, dir: PathBuf) -> Distributed {
     let (shard, residency, views) = attach_two_owners(shard);
     let (shard, key, value) = with_one_spilled(shard).await;
     let rig = Distributed {
@@ -194,7 +225,7 @@ pub(super) fn reads(snapshotter: &Snapshotter) -> HashMap<String, u64> {
 }
 
 /// `outcome => count` pairs, for comparing with [`reads`].
-fn counts(pairs: &[(&str, u64)]) -> HashMap<String, u64> {
+pub(super) fn counts(pairs: &[(&str, u64)]) -> HashMap<String, u64> {
     pairs
         .iter()
         .map(|&(outcome, n)| (outcome.to_string(), n))
@@ -1225,7 +1256,7 @@ async fn a_batch_read_behind_an_io_error_leaves_the_key_out_keeps_the_entry_and_
     let recorder = DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
     let _guard = metrics::set_default_local_recorder(&recorder);
-    let rig = distributed_with_one_spilled("batch-io-error").await;
+    let rig = classic_distributed_with_one_spilled("batch-io-error").await;
     let watch = ShardOps::watch_damage(&rig.shard).expect("a distributed shard watches");
     let tier = Arc::clone(rig.shard.engine.spill().expect("a tier"));
     tier.fail_reads(true);
@@ -1249,7 +1280,7 @@ async fn a_batch_read_of_a_record_that_rotated_out_leaves_the_key_out_keeps_the_
     let recorder = DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
     let _guard = metrics::set_default_local_recorder(&recorder);
-    let rig = distributed_with_one_spilled("batch-rotated").await;
+    let rig = classic_distributed_with_one_spilled("batch-rotated").await;
     let watch = ShardOps::watch_damage(&rig.shard).expect("a distributed shard watches");
     let tier = Arc::clone(rig.shard.engine.spill().expect("a tier"));
     tier.rotate_reads(true);
@@ -1261,6 +1292,57 @@ async fn a_batch_read_of_a_record_that_rotated_out_leaves_the_key_out_keeps_the_
     assert_kept_and_unmarked(&rig, &watch);
 
     tier.rotate_reads(false);
+    let records = ShardOps::records_for(&rig.shard, vec![key_bytes(&rig.key)]).await;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].key, key_bytes(&rig.key));
+    let _ = std::fs::remove_dir_all(&rig.dir);
+}
+
+#[tokio::test]
+async fn a_batch_read_of_a_cold_key_behind_an_io_error_keeps_the_row_and_marks_no_part() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let (shard, dir) = cold_spill_shard_in("batch-io-error-cold", Mode::distributed());
+    let rig = distributed_over(shard, dir).await;
+    let watch = ShardOps::watch_damage(&rig.shard).expect("a distributed shard watches");
+    let tier = Arc::clone(rig.shard.engine.spill().expect("a tier"));
+    tier.fail_reads(true);
+    let _ = snapshotter.snapshot();
+
+    let records = ShardOps::records_for(&rig.shard, vec![key_bytes(&rig.key)]).await;
+    assert_eq!(records, Vec::<WireRecord>::new());
+    assert_eq!(reads(&snapshotter), counts(&[("io_error", 1)]), "one look");
+
+    tier.fail_reads(false);
+    assert_kept_and_unmarked(&rig, &watch);
+    let records = ShardOps::records_for(&rig.shard, vec![key_bytes(&rig.key)]).await;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].key, key_bytes(&rig.key));
+    let _ = std::fs::remove_dir_all(&rig.dir);
+}
+
+/// A record that reports rotated while its row stays is looked up again, and
+/// read a last time under the stripe lock, before the key is left out.
+#[tokio::test]
+async fn a_batch_read_of_a_cold_record_that_keeps_rotating_reads_every_round_and_keeps_the_entry() {
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let (shard, dir) = cold_spill_shard_in("batch-rotated-cold", Mode::distributed());
+    let rig = distributed_over(shard, dir).await;
+    let watch = ShardOps::watch_damage(&rig.shard).expect("a distributed shard watches");
+    let tier = Arc::clone(rig.shard.engine.spill().expect("a tier"));
+    tier.rotate_reads(true);
+    let _ = snapshotter.snapshot();
+
+    let records = ShardOps::records_for(&rig.shard, vec![key_bytes(&rig.key)]).await;
+    assert_eq!(records, Vec::<WireRecord>::new());
+    let looks = u64::from(crate::store::shard_spill::SPILL_READ_ROUNDS) + 1;
+    assert_eq!(reads(&snapshotter), counts(&[("stale", looks)]));
+
+    tier.rotate_reads(false);
+    assert_kept_and_unmarked(&rig, &watch);
     let records = ShardOps::records_for(&rig.shard, vec![key_bytes(&rig.key)]).await;
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].key, key_bytes(&rig.key));
@@ -1635,7 +1717,7 @@ async fn snapshot_noting(shard: &Shard<u32, String>) -> (Vec<WireRecord>, usize)
 
 #[tokio::test]
 async fn a_snapshot_counts_a_spilled_key_it_cannot_read() {
-    let (shard, key, _value, dir) = replicated_with_one_spilled("snapshot-io-error").await;
+    let (shard, key, _value, dir) = classic_replicated_with_one_spilled("snapshot-io-error").await;
     let resident = key_bytes(&(3 - key));
     let tier = Arc::clone(shard.engine.spill().expect("a tier"));
     tier.fail_reads(true);
@@ -1653,6 +1735,34 @@ async fn a_snapshot_counts_a_spilled_key_it_cannot_read() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A record that cannot be read proves no key, so the row is asked about once
+/// the disk reads.
+#[tokio::test]
+async fn a_snapshot_counts_a_cold_row_it_cannot_read_and_keeps_it() {
+    let (shard, key, _value, dir) =
+        cold_replicated_with_one_spilled("snapshot-cold-unreadable").await;
+    let resident = key_bytes(&(3 - key));
+    let tier = Arc::clone(shard.engine.spill().expect("a tier"));
+
+    for rotated in [false, true] {
+        tier.fail_reads(!rotated);
+        tier.rotate_reads(rotated);
+        let (records, unread) = snapshot_noting(&shard).await;
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].key, resident);
+        assert_eq!(unread, 1, "rotated: {rotated}");
+        assert!(!shard.contains_key(&key).await, "no read proves the key");
+
+        tier.fail_reads(false);
+        tier.rotate_reads(false);
+        assert!(shard.contains_key(&key).await, "the row is kept");
+        let (records, unread) = snapshot_noting(&shard).await;
+        assert_eq!(records.len(), 2);
+        assert_eq!(unread, 0);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn a_snapshot_takes_a_second_look_before_it_counts_a_key() {
     let (shard, _key, _value, dir) = replicated_with_one_spilled("snapshot-second-look").await;
@@ -1666,7 +1776,7 @@ async fn a_snapshot_takes_a_second_look_before_it_counts_a_key() {
 
 #[tokio::test]
 async fn a_snapshot_counts_a_held_key_whose_reads_report_rotated() {
-    let (shard, key, _value, dir) = replicated_with_one_spilled("snapshot-rotated").await;
+    let (shard, key, _value, dir) = classic_replicated_with_one_spilled("snapshot-rotated").await;
     shard.engine.spill().expect("a tier").rotate_reads(true);
 
     let (records, unread) = snapshot_noting(&shard).await;

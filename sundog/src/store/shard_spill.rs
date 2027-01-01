@@ -655,6 +655,19 @@ where
             .fail_reads(fail);
     }
 
+    /// Test-only: how many records this shard has read off its spill tier.
+    ///
+    /// # Panics
+    ///
+    /// Panics without a spill tier.
+    #[cfg(all(feature = "spill", test, not(feature = "sim")))]
+    pub(crate) fn debug_spill_read_calls(&self) -> u64 {
+        self.engine
+            .spill()
+            .expect("a spill tier is attached")
+            .read_calls()
+    }
+
     /// Test-only: takes every one of this shard's spill read permits, so no
     /// disk read starts until the returned permit drops.
     ///

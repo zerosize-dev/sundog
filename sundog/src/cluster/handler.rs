@@ -82,8 +82,8 @@ pub(super) fn serve_reply(
     }
 }
 
-/// The ids of one bucket stream with a key this node listed and could not
-/// read. Clones share the ids.
+/// The ids of one bucket stream with a key this node holds and could not
+/// read, for its listing or for its record. Clones share the ids.
 #[derive(Debug, Clone, Default)]
 pub(super) struct UnreadIds(Arc<Mutex<HashSet<u16>>>);
 
@@ -96,6 +96,11 @@ impl UnreadIds {
             self.0.lock().insert(id);
         }
         unread
+    }
+
+    /// Notes each of `ids`, whose listing lacks a key that cannot be read.
+    pub(super) fn mark(&self, ids: impl IntoIterator<Item = u16>) {
+        self.0.lock().extend(ids);
     }
 
     /// Whether `id` was noted.
@@ -181,6 +186,22 @@ impl RequestHandler for ClusterRequestHandler {
         Box::pin(async move {
             match self.lookup(&cache) {
                 Some(shard) => shard.skip_unframeable(shard.records_for(keys).await),
+                None => Vec::new(),
+            }
+        })
+    }
+
+    fn records_for_hashes(
+        &self,
+        cache: SmolStr,
+        bucket: u16,
+        hashes: Vec<u64>,
+    ) -> BoxFuture<'_, Vec<WireRecord>> {
+        Box::pin(async move {
+            match self.lookup(&cache) {
+                Some(shard) => {
+                    shard.skip_unframeable(shard.records_for_hashes(bucket, hashes).await)
+                }
                 None => Vec::new(),
             }
         })
@@ -466,8 +487,9 @@ pub(super) fn bucket_runs(granularity: Granularity, ids: &[u16]) -> impl Iterato
 /// Streams the records of `ids`, in [`serve_order`], as frames tagged with
 /// their id: one entries read per bucket run, then `chunk_bytes`-sized key
 /// batches read one at a time, each split on the frame cap. An id holding
-/// nothing yields no frame. A batch with a key that cannot be read notes its
-/// id in `unread` before any frame of a later id is yielded.
+/// nothing yields no frame. A listing that lacks a key, or a batch with a key,
+/// that cannot be read notes its id in `unread` before any frame of a later id
+/// is yielded.
 fn id_chunks(
     shard: Arc<dyn ShardOps>,
     granularity: Granularity,
@@ -477,8 +499,16 @@ fn id_chunks(
 ) -> BoxStream<'static, (u16, Vec<WireRecord>)> {
     let runs: Vec<Vec<u16>> = bucket_runs(granularity, ids).map(<[u16]>::to_vec).collect();
     let keys_shard = Arc::clone(&shard);
+    let keys_unread = unread.clone();
     stream::iter(runs)
-        .then(move |run| id_keys(Arc::clone(&keys_shard), granularity, run))
+        .then(move |run| {
+            id_keys(
+                Arc::clone(&keys_shard),
+                granularity,
+                run,
+                keys_unread.clone(),
+            )
+        })
         .flat_map(move |keyed| {
             stream::iter(keyed.into_iter().flat_map(move |(id, keys)| {
                 st_bucket_key_sub_batches(keys, chunk_bytes)
@@ -512,25 +542,41 @@ fn id_chunks(
 }
 
 /// The keys each id of one bucket run holds, in one entries read; an id
-/// holding nothing is left out.
+/// listing nothing is left out. An id whose listing lacks a key that cannot be
+/// read is noted in `unread`.
 async fn id_keys(
     shard: Arc<dyn ShardOps>,
     granularity: Granularity,
     run: Vec<u16>,
+    unread: UnreadIds,
 ) -> Vec<(u16, Vec<Bytes>)> {
-    let listed: Vec<(u16, Vec<KeyVersion>)> = match granularity {
-        Granularity::Bucket => shard.entries_for_buckets(run).await,
-        Granularity::Part => shard
-            .entries_for_parts(
-                run.iter()
-                    .map(|&id| PartId::from_raw(id).bucket_part())
+    let (listed, lacking): (Vec<(u16, Vec<KeyVersion>)>, Vec<u16>) = match granularity {
+        Granularity::Bucket => shard.donor_entries_for_buckets(run).await,
+        Granularity::Part => {
+            let parts = run
+                .iter()
+                .map(|&id| PartId::from_raw(id).bucket_part())
+                .collect();
+            let (listed, lacking) = shard.donor_entries_for_parts(parts).await;
+            (
+                listed
+                    .into_iter()
+                    .map(|(bp, entries)| (PartId::from(bp).raw(), entries))
+                    .collect(),
+                lacking
+                    .into_iter()
+                    .map(|bp| PartId::from(bp).raw())
                     .collect(),
             )
-            .await
-            .into_iter()
-            .map(|(bp, entries)| (PartId::from(bp).raw(), entries))
-            .collect(),
+        }
     };
+    if !lacking.is_empty() {
+        tracing::debug!(
+            ids = lacking.len(),
+            "spilled keys unreadable; the pull does not report their ids done"
+        );
+        unread.mark(lacking);
+    }
     listed
         .into_iter()
         .filter(|(_, entries)| !entries.is_empty())
