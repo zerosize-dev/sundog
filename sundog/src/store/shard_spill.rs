@@ -739,9 +739,12 @@ where
     /// checkpointed close joining it waits until
     /// [`Shard::debug_resume_spill_flusher`]. A flusher already blocked
     /// waiting for a job does not see the pause until that wait returns: it
-    /// takes the job it is waiting for, flushes it, then parks. A test queues
-    /// at least one eviction job before the close; with none queued, the
-    /// close ends the wait, the flusher exits, and the join does not block.
+    /// takes the job that wakes it plus whatever else is queued by then,
+    /// flushes that one batch, then parks. A test that counts queued
+    /// hand-offs sets `spill::START_FLUSHER_PAUSED` before the attach
+    /// instead. A test of the close queues at least one eviction job before
+    /// it; with none queued, the close ends the wait, the flusher exits, and
+    /// the join does not block.
     ///
     /// # Panics
     ///

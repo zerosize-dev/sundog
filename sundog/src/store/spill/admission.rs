@@ -300,8 +300,10 @@ impl SpillTier {
     /// upstream, a hand-off's weight stays in
     /// `crate::store::engine::Engine::pending_spill_weight`) for as long as
     /// the test needs. A flusher already blocked in the receive takes the job
-    /// that wakes it, flushes it, and parks after.
-    /// [`SpillTier::resume_flusher`] undoes this.
+    /// that wakes it plus whatever else is queued by then, flushes that one
+    /// batch, and parks after.
+    /// [`START_FLUSHER_PAUSED`](super::START_FLUSHER_PAUSED) parks a flusher
+    /// before its first receive. [`SpillTier::resume_flusher`] undoes this.
     #[cfg(all(test, not(feature = "sim")))]
     pub(crate) fn pause_flusher(&self) {
         self.inner.flusher_paused.store(true, Ordering::Release);

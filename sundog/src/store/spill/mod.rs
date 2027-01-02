@@ -75,6 +75,8 @@ use rules::{FLUSH_QUEUE_CAPACITY, record_too_large, refusal_drop_reason};
 #[cfg(all(test, not(feature = "sim")))]
 pub(crate) use flusher::ATTACH_PAUSE;
 #[cfg(all(test, not(feature = "sim")))]
+pub(crate) use flusher::START_FLUSHER_PAUSED;
+#[cfg(all(test, not(feature = "sim")))]
 pub(crate) use open::REOPEN_FAIL_READS;
 #[cfg(test)]
 use record::decode_record;

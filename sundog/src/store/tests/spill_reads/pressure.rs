@@ -248,6 +248,9 @@ async fn retry_reservation_deficit_deletes_the_leftover_victim_once_its_own_budg
         // tiny tier total, covering at most one victim.
         .flush_queue_bytes(u64::from(record_len_0))
         .spill_wait_timeout(Duration::from_millis(150));
+    // The flusher starts paused, so it takes no job and nothing ever frees a
+    // byte back.
+    spill::START_FLUSHER_PAUSED.with(|paused| paused.set(true));
     let shard = Shard::<u32, String>::new(
         SmolStr::new("retry-deficit-shard-fallback"),
         Mode::Local,
@@ -259,11 +262,6 @@ async fn retry_reservation_deficit_deletes_the_leftover_victim_once_its_own_budg
     .with_weigher(|_k: &u32, v: &String| u32::try_from(v.len()).unwrap_or(u32::MAX))
     .with_spill(&cfg)
     .expect("tier opens");
-    let tier = Arc::clone(shard.engine.spill().expect("with_spill attaches a tier"));
-    // Paused before this call enqueues anything, so nothing ever
-    // frees a byte back.
-    tier.pause_flusher();
-
     shard
         .insert_many(keys.iter().map(|&k| (k, value.clone())))
         .await
@@ -292,9 +290,9 @@ async fn retry_reservation_deficit_deletes_the_leftover_victim_once_its_own_budg
 /// `retry_reservation_deficit` leaves the batch's own entries for
 /// last: its closing pass starts in stripe 0, where the batch wrote
 /// a key, and evicts an older key elsewhere instead. Three writes
-/// over the cap need three victims, while the paused flusher takes at
-/// most one job and the flush queue holds one record, so the retry
-/// times out and the closing pass deletes a victim.
+/// over the cap need three victims, while the flush queue holds one
+/// record and the flusher, paused from its start, takes no job, so the
+/// retry times out and the closing pass deletes a victim.
 #[tokio::test]
 async fn retry_reservation_deficit_keeps_the_batchs_own_entries() {
     let dir = temp_dir("retry-deficit-keeps-the-batch");
@@ -321,6 +319,7 @@ async fn retry_reservation_deficit_keeps_the_batchs_own_entries() {
         .region_bytes(4096)
         .flush_queue_bytes(u64::from(record_len))
         .spill_wait_timeout(Duration::from_millis(150));
+    spill::START_FLUSHER_PAUSED.with(|paused| paused.set(true));
     let shard = Shard::<u32, String>::new(
         SmolStr::new("retry-deficit-keeps-the-batch"),
         Mode::Local,
@@ -332,8 +331,6 @@ async fn retry_reservation_deficit_keeps_the_batchs_own_entries() {
     .with_weigher(|_k: &u32, v: &String| u32::try_from(v.len()).unwrap_or(u32::MAX))
     .with_spill(&cfg)
     .expect("tier opens");
-    let tier = Arc::clone(shard.engine.spill().expect("with_spill attaches a tier"));
-    tier.pause_flusher();
     for k in older {
         shard.insert(k, value.clone()).await.expect("insert");
     }
@@ -424,7 +421,8 @@ async fn a_write_over_a_populated_shard_spills_only_the_overage() {
     )
     .with_spill(&cfg)
     .expect("tier opens");
-    // A flusher already waiting for a job takes one before it parks.
+    // A flusher already waiting for a job takes what is queued when it wakes
+    // before it parks.
     shard.debug_pause_spill_flusher();
     shard
         .insert_many(keys.iter().map(|&k| (k, "value".to_string())))
@@ -494,6 +492,7 @@ async fn apply_grouped_bounds_its_whole_reservation_wait_to_one_spill_wait_timeo
         .region_bytes(4096)
         .flush_queue_bytes(u64::from(record_len_0))
         .spill_wait_timeout(SPILL_WAIT_TIMEOUT);
+    spill::START_FLUSHER_PAUSED.with(|paused| paused.set(true));
     let shard = Shard::<u32, String>::new(
         SmolStr::new("retry-deficit-shared-budget"),
         Mode::Local,
@@ -506,7 +505,6 @@ async fn apply_grouped_bounds_its_whole_reservation_wait_to_one_spill_wait_timeo
     .with_spill(&cfg)
     .expect("tier opens");
     let tier = Arc::clone(shard.engine.spill().expect("with_spill attaches a tier"));
-    tier.pause_flusher();
 
     // Holds the whole admission budget for `HOG_HOLD`, forcing
     // `reserve_for_batch` below to wait a known slice of its timeout.
@@ -575,6 +573,7 @@ async fn a_batch_whose_own_work_outlasts_the_wait_budget_still_waits_for_room() 
         .region_bytes(64 * 1024)
         .flush_queue_bytes(record_len * 4)
         .spill_wait_timeout(SPILL_WAIT_TIMEOUT);
+    spill::START_FLUSHER_PAUSED.with(|paused| paused.set(true));
     let shard = Shard::<u32, String>::new(
         SmolStr::new(NAME),
         Mode::Replicated,
@@ -586,7 +585,6 @@ async fn a_batch_whose_own_work_outlasts_the_wait_budget_still_waits_for_room() 
     .with_spill(&cfg)
     .expect("tier opens");
     let tier = Arc::clone(shard.engine.spill().expect("with_spill attaches a tier"));
-    tier.pause_flusher();
     let resume = std::thread::spawn(move || {
         std::thread::sleep(WORK + FLUSHER_PAUSED_PAST_WORK);
         tier.resume_flusher();
@@ -768,6 +766,7 @@ async fn a_batch_past_a_clamped_reservation_never_waits_out_its_budget() {
             .region_bytes(64 * 1024)
             .flush_queue_bytes(record_len * 10 + record_len / 2)
             .spill_wait_timeout(Duration::from_secs(5));
+        spill::START_FLUSHER_PAUSED.with(|paused| paused.set(true));
         let shard = Shard::<u32, String>::new(
             SmolStr::new(name),
             Mode::Local,
@@ -779,7 +778,6 @@ async fn a_batch_past_a_clamped_reservation_never_waits_out_its_budget() {
         .with_spill(&cfg)
         .expect("tier opens");
         let tier = Arc::clone(shard.engine.spill().expect("with_spill attaches a tier"));
-        tier.pause_flusher();
         let resume = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(100));
             tier.resume_flusher();

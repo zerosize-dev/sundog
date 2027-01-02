@@ -374,6 +374,8 @@ async fn a_close_with_queued_hand_offs_counts_no_cold_entry_gone() {
     let _guard = metrics::set_default_local_recorder(&recorder);
     let dir = dir("close-queued");
     let cluster = lone("cache-it-spill-drops-close-queued").await;
+    // The flusher starts paused, so every hand-off stays queued.
+    crate::store::spill::START_FLUSHER_PAUSED.with(|paused| paused.set(true));
     let cache = cluster
         .cache::<u32, String>("sessions")
         .mode(Mode::Local)
@@ -382,8 +384,6 @@ async fn a_close_with_queued_hand_offs_counts_no_cold_entry_gone() {
         .open()
         .await
         .expect("open succeeds");
-    // The flusher parks after the first job it takes, so hand-offs queue.
-    cache.shard.debug_pause_spill_flusher();
     for key in 0..20 {
         cache
             .insert(key, format!("value-{key}"))

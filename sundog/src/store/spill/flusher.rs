@@ -45,6 +45,10 @@ impl SpillTier {
         let (tx, rx) = mpsc::sync_channel(flush_queue_slots(self.inner.flush_queue_bytes));
         let inner = Arc::clone(&self.inner);
         let name = format!("sundog-spill-{}", inner.cache_name);
+        #[cfg(all(test, not(feature = "sim")))]
+        if START_FLUSHER_PAUSED.with(std::cell::Cell::take) {
+            self.pause_flusher();
+        }
         let handle = thread::Builder::new()
             .name(name)
             .spawn(move || flusher_loop(&inner, &rx, &sink))
@@ -67,6 +71,17 @@ thread_local! {
     /// watches what the tier's publication shows meanwhile.
     pub(crate) static ATTACH_PAUSE: std::cell::Cell<Option<Duration>> =
         const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, not(feature = "sim")))]
+thread_local! {
+    /// Makes the next [`SpillTier::attach`] on this thread pause the flusher,
+    /// as [`SpillTier::pause_flusher`] does, before it spawns the thread, and
+    /// clears itself. The flusher parks at the top of its first loop turn, so
+    /// it takes no job until [`SpillTier::resume_flusher`], for a test that
+    /// counts queued hand-offs.
+    pub(crate) static START_FLUSHER_PAUSED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 pub(super) fn flusher_loop(

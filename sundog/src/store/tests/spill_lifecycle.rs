@@ -1272,7 +1272,7 @@ async fn wait_for(what: &str, cond: impl Fn() -> bool) {
 }
 
 /// A warm-reopen shard named `label` over a fresh tier, with the fingerprint
-/// index set to `keyless`, whose flusher is paused and whose cap of 3 keeps
+/// index set to `keyless`, whose flusher starts paused and whose cap of 3 keeps
 /// queued hand-offs in RAM: 20 keys written.
 #[cfg(all(feature = "spill", not(feature = "sim")))]
 async fn shard_with_queued_hand_offs(
@@ -1296,14 +1296,41 @@ async fn shard_with_queued_hand_offs(
         None,
         None,
     );
+    spill::START_FLUSHER_PAUSED.with(|paused| paused.set(true));
     shard
         .attach_spill(&cfg)
         .expect("a brand-new directory opens cold");
-    shard.debug_pause_spill_flusher();
     for k in 0..20u32 {
         shard.insert(k, "v".repeat(40)).await.expect("insert");
     }
     (shard, dir)
+}
+
+/// A flusher attached under `START_FLUSHER_PAUSED` takes no hand-off until it
+/// is resumed, and the setting covers that one attach.
+#[cfg(all(feature = "spill", not(feature = "sim")))]
+#[tokio::test]
+async fn start_flusher_paused_holds_every_hand_off_until_the_flusher_resumes() {
+    for keyless in [false, true] {
+        let (shard, dir) = shard_with_queued_hand_offs("start-paused", keyless).await;
+        assert!(
+            !spill::START_FLUSHER_PAUSED.with(std::cell::Cell::get),
+            "{keyless}: the attach consumes the setting"
+        );
+        let queued = shard.debug_pending_spill_weight();
+        assert!(queued > 0, "{keyless}");
+        // Time for a running flusher to drain the queue.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(shard.debug_pending_spill_weight(), queued, "{keyless}");
+
+        shard.debug_resume_spill_flusher();
+        wait_for("the hand-offs resolve", || {
+            shard.debug_pending_spill_weight() == 0
+        })
+        .await;
+        shard.engine.spill().expect("a tier").close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// An entry the flusher moves to disk between the checkpoint's capture and its
