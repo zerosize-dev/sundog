@@ -254,7 +254,8 @@ previous release's node against the current one in both directions on
 every change.
 
 Forwarded writes are acknowledged and resent between nodes of wire protocol
-11 or later (see [guarantees](guarantees.md#forwarded-writes)). A writer
+11 or later, a release from 0.6.18 (see
+[guarantees](guarantees.md#forwarded-writes)). A writer
 releases a record whose owners all run an older release once it has sent it,
 does not wait for the older ones among mixed owners, and never sends an
 older owner a resend; an owner sends no acknowledgement to an older writer.

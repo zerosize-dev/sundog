@@ -11,18 +11,22 @@ All notable changes to this project are documented in this file. Format follows
   `SpillConfig::fingerprint_index(true)` keeps no key or version in RAM for a
   spilled entry, only a fixed-size row with the key's hash, a fingerprint of
   the key and version, the record's location and the expiry. Default off, and
-  with it off the tier, the snapshot and the wire are unchanged. An entry with
-  an expiry keeps its key in a `Replicated` or `Distributed` cache whose
-  resolver does not merge. With it on, writes, removes and invalidations of a
-  spilled key read its record; `contains_key_sync`, `ttl_of`, `keys` and
-  `for_each_key` read the disk on the calling thread; and a failed disk read
-  leaves a peer's write unapplied until a later read succeeds (a
-  `Mode::Invalidation` cache drops the entry instead). A delete, made on the
-  node or by a peer, a write made on the node, `invalidate_local` and a peer's
-  invalidation drop the unreadable entry, and an entry past its expiry or idle
-  is removed. A peer's delete already past its retention is ignored and drops
-  nothing. A warm reopen
-  replays only a snapshot written with the same setting. See the
+  with it off the tier, the snapshot and the wire are unchanged. The
+  `spill-fingerprint-default` Cargo feature, which `--all-features` enables,
+  turns it on in every `SpillConfig` that does not set it; the feature is for
+  sundog's own tests, not for applications. An entry with an expiry keeps its
+  key in a `Replicated` or `Distributed` cache whose resolver does not merge.
+  With it on, writes, removes and invalidations of a spilled key read its
+  record; `insert_sync`, `remove_sync`, `contains_key_sync`, `ttl_of`, `keys`
+  and `for_each_key` read the disk on the calling thread; and a failed disk
+  read leaves a peer's write, a loader fill, a reload and a re-arm (`expire`,
+  `touch`, `persist`) unapplied until a later read succeeds (in a
+  `Mode::Invalidation` cache a peer's message drops the entry instead). A
+  delete, made on the node or by a peer, a write made on the node,
+  `invalidate_local` and a peer's invalidation drop the unreadable entry, and
+  an entry past its expiry or idle is removed. A peer's delete already past
+  its retention is ignored and drops nothing. A warm reopen replays only a
+  snapshot written with the same setting. See the
   `SpillConfig::fingerprint_index` rustdoc for the full contract. The library
   gains `SpillConfig::fingerprint_index` and
   `SpillConfig::fingerprint_index_value`, and the `ShardOps` methods
@@ -40,7 +44,8 @@ All notable changes to this project are documented in this file. Format follows
   other owners, and that a peer's fetch is declined.
 - **`BatchApplied::unreadable`** counts the writes of a batch stored nowhere
   because the stored record of their key cannot be read. They are not among
-  `accepted`. A delete is not among them: it drops the entry and is accepted.
+  `accepted`. A delete is not among them: it drops the entry and is accepted,
+  or, already past its retention, is ignored.
 - **Forwarded writes are acknowledged and resent.** A `Mode::Distributed` node
   that writes a key it does not own retains a copy in memory, at most 65,536
   records and 32 MiB per shard, counting each record's key, value and 128
@@ -50,13 +55,15 @@ All notable changes to this project are documented in this file. Format follows
   again when its ownership view changes, or after a backoff of 2 s doubling to
   60 s. A receiver applies a resend only within `tombstone_ttl` less twice
   `max_clock_skew` of the record's stamp, and a writer with no
-  `max_clock_skew` retains nothing. A write held for clock skew therefore
-  survives the loss of the owners that hold it while its writer is up, within
-  those bounds. The wire gains `Msg::ForwardAck` and `Msg::ForwardResend`; the
-  library gains the `store::ForwardAnswers` type and the `ShardOps` methods
-  `apply_forward_run_settling`, `fresh_resends`, `forward_answered`,
-  `forwards_unacked_in_flight` and `close_forward_ledger`, each with a
-  default.
+  `max_clock_skew` retains nothing. A lifetime change that `expire`, `touch`
+  or `persist` forwards is sent once and not retained. A write held for clock
+  skew therefore survives the loss of the owners that hold it while its writer
+  is up, within those bounds. The wire gains `Msg::ForwardAck`,
+  `Msg::ForwardResend`, `wire::ForwardAckId`, `wire::PROTOCOL_FORWARD_ACK` and
+  `wire::FORWARD_ACK_BATCH`; the library gains the `store::ForwardAnswers`
+  type and the `ShardOps` methods `apply_forward_run_settling`,
+  `fresh_resends`, `forward_answered`, `forwards_unacked_in_flight` and
+  `close_forward_ledger`, each with a default.
 - **Metrics for forwarded writes:** `sundog_forward_retained{cache}`,
   `sundog_forward_retained_bytes{cache}`, `sundog_forward_acked_total{cache}`,
   `sundog_forward_resends_total{cache}`,
@@ -64,6 +71,9 @@ All notable changes to this project are documented in this file. Format follows
   `sundog_forward_unretained_total{cache}` and
   `sundog_forward_stale_dropped_total{cache}`. `sundog_fan_out_backlog{cache}`
   counts a backlog the fan-out has taken until it is retained.
+  `sundog_fan_out_lost_writes_total{cache}` counts a forwarded write that no
+  owner's outbox takes on its first send, including one that is retained and
+  sent again.
 - **The bench measures moka and embedded Olric.** `sundog-bench` has two more
   in-process targets: `moka`, a `moka::sync::Cache` with no capacity bound,
   and `olric-embedded`, one Olric node embedded in the Go program in
