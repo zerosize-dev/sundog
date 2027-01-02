@@ -724,6 +724,20 @@ row cannot tell its key from another with the same 64-bit hash, so a local
 write, a delete, `invalidate_local`, a peer's invalidation, or a peer's message
 in an `Invalidation` cache drops that one too.
 
+Until a read succeeds, a node that refuses a peer's write holds its copy as a
+node that missed the write does. Under a non-merging resolver that copy has no
+TTL, since an entry with one keeps its key and is not refused. When the refused
+write expires on a node that stores it, that node keeps its
+[expiry tombstone](#expiry), which drops the copy as a delete does while the
+tombstone is retained: until `tombstone_ttl` after the expiry. A copy that
+outlives that retention can bring its value back to the other owners once its
+reads succeed, with no expiry, as the copy of a node away that long can. Where
+no node stores the write when it expires, as when the sole owner of a
+`Distributed` key refuses a non-owner's forward, there is no tombstone, and the
+copy stays unless the write reaches that owner again. A merging resolver keeps
+no expiry tombstone, so under one any copy that outlives the refused write can
+bring its value back, limited by its own expiry.
+
 ## What sundog does not promise
 
 - **Durability.** A cache that loses every node loses its data. The spill

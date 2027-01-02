@@ -9,7 +9,7 @@ use super::*;
 /// a real [`ConflictResolver::merge`] reply through end to end, including
 /// the redelivery no-op case. Falls back to plain `Hlc` order whenever
 /// either side is a tombstone or spilled.
-struct MaxStringResolver;
+pub(super) struct MaxStringResolver;
 
 impl ConflictResolver for MaxStringResolver {
     fn winner(&self, _key: &[u8], a: RecordView<'_>, b: RecordView<'_>) -> Winner {

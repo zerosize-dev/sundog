@@ -8,7 +8,9 @@ use super::cold::Rig;
 use super::*;
 use crate::explain::LocalRecord;
 use crate::hlc::Hlc;
-use crate::store::engine::cold_read::{ColdReads, OnFailedRead, Thaw};
+use crate::store::engine::apply::ArrivalRule;
+use crate::store::engine::cold_read::{ColdRead, ColdReads, OnFailedRead, Thaw};
+use crate::store::engine::tests::apply::MaxStringResolver;
 use crate::store::engine::{ApplyOutcome, ApplyScope, Arrival, FreshLoad, Written};
 use crate::store::resolver::Merged;
 use crate::store::{RecordView, Winner, now_ms};
@@ -271,4 +273,156 @@ fn a_peer_tombstone_drops_a_row_it_cannot_read_and_a_peer_put_leaves_it() {
         rig.engine.inspect(key_bytes(1).as_ref(), now),
         LocalRecord::Tombstone { version } if version == delete
     ));
+}
+
+/// The value the record of `key`'s cold row holds.
+fn row_value(rig: &Rig, key: u32) -> String {
+    let hit = rig.row(key).expect("a row").1;
+    let ColdRead::Record {
+        encoded: Some(encoded),
+        ..
+    } = rig.engine.read_for(&hit, true)
+    else {
+        panic!("the row's record reads");
+    };
+    postcard::from_bytes(&encoded).expect("the value decodes")
+}
+
+/// Applies `entry` as a peer's batch of one at `now` under `resolver`, with a
+/// delete retention of `ttl_ms`.
+fn peer_arrival(
+    rig: &Rig,
+    entry: BatchEntry<u32, String>,
+    resolver: &dyn ConflictResolver,
+    ttl_ms: u64,
+    now: u64,
+) -> ApplyOutcome<u32, String> {
+    rig.engine
+        .apply_many_in(
+            ApplyScope::Any,
+            Arrival::Peer,
+            stripe_index_from_hash(entry.0),
+            vec![entry],
+            resolver,
+            ttl_ms,
+            600_000,
+            now,
+            None,
+            &mut Written::default(),
+        )
+        .0
+        .pop()
+        .expect("one outcome")
+}
+
+#[test]
+fn a_peer_expiry_tombstone_drops_a_row_it_cannot_read_while_it_is_retained() {
+    const TTL_MS: u64 = 60_000;
+    let now = now_ms();
+    let version = Hlc {
+        wall_ms: now,
+        logical: 0,
+        node: NodeId::from(2),
+    };
+    let rule = ArrivalRule {
+        from_peer: true,
+        deferring: false,
+        ttl_ms: TTL_MS,
+        max_ttl_ms: 600_000,
+        now_ms: now,
+    };
+    for (label, expired_at_ms, retained) in [
+        ("drops-expiry-retained", now - TTL_MS + 1, true),
+        ("drops-expiry-lapsed", now - TTL_MS, false),
+    ] {
+        let rig = Rig::new(label, false);
+        let residency = Arc::new(ResidencySet::new());
+        rig.engine.set_residency(Arc::clone(&residency));
+        rig.spill(1, None);
+        let tombstone = || Incoming::<String>::Tombstone {
+            expired_at_ms: Some(expired_at_ms),
+        };
+        assert_eq!(
+            rule.ignores(rule.deadlines(&tombstone(), version)),
+            !retained,
+            "{label}"
+        );
+        let held = rig.row(1).expect("a row").1;
+        let held_len = row_value(&rig, 1).len();
+
+        rig.tier.fail_reads(true);
+        let entry = (hash(1), 1, key_bytes(1), version, tombstone());
+        let outcome = peer_arrival(&rig, entry, &LwwResolver, TTL_MS, now);
+        rig.tier.fail_reads(false);
+
+        let marked = residency
+            .damaged_parts()
+            .contains(PartId::from_hash(hash(1)));
+        let record = rig.engine.inspect(key_bytes(1).as_ref(), now);
+        if retained {
+            assert!(
+                matches!(outcome, ApplyOutcome::Tombstoned { key: 1, version: v } if v == version),
+                "{label}: the tombstone is stored"
+            );
+            assert!(rig.row(1).is_none(), "{label}");
+            assert!(marked, "{label}");
+            assert!(
+                matches!(record, LocalRecord::Tombstone { version: v } if v == version),
+                "{label}"
+            );
+            assert_eq!(rig.engine.tombstone_count(), 1, "{label}");
+            rig.assert_counts(0);
+        } else {
+            assert!(matches!(outcome, ApplyOutcome::Rejected), "{label}");
+            assert_eq!(rig.row(1).expect("the row stays").1, held, "{label}");
+            assert!(!marked, "{label}");
+            assert_eq!(rig.engine.tombstone_count(), 0, "{label}");
+            rig.assert_counts(1);
+            assert_eq!(row_value(&rig, 1).len(), held_len, "{label}");
+        }
+    }
+}
+
+#[test]
+fn a_peer_put_with_a_deadline_leaves_an_unreadable_row_without_one_under_a_merging_resolver() {
+    let rig = Rig::new("drops-merging-put", false);
+    let residency = Arc::new(ResidencySet::new());
+    rig.engine.set_residency(Arc::clone(&residency));
+    rig.spill(1, None);
+    let now = now_ms();
+    let held = rig.row(1).expect("a row").1;
+    let own = row_value(&rig, 1);
+    let digests = rig.engine.digests();
+    // The merge takes the greater string, so a fold would show this one.
+    let theirs = "z";
+    assert!(own.as_str() < theirs);
+    let version = Hlc {
+        wall_ms: now,
+        logical: 0,
+        node: NodeId::from(2),
+    };
+
+    rig.tier.fail_reads(true);
+    let entry = put_entry(1, theirs, version, Some(now + 60_000));
+    let outcome = peer_arrival(&rig, entry, &MaxStringResolver, 60_000, now);
+    rig.tier.fail_reads(false);
+
+    assert!(outcome.is_unreadable());
+    assert_eq!(rig.row(1).expect("the row stays").1, held);
+    assert_eq!(held.expires_at_ms, None);
+    assert_eq!(row_value(&rig, 1), own);
+    assert!(matches!(
+        rig.engine.inspect(key_bytes(1).as_ref(), now),
+        LocalRecord::Live {
+            expires_at_ms: None,
+            ..
+        }
+    ));
+    assert_eq!(rig.engine.digests(), digests);
+    assert!(
+        !residency
+            .damaged_parts()
+            .contains(PartId::from_hash(hash(1)))
+    );
+    rig.assert_counts(1);
 }

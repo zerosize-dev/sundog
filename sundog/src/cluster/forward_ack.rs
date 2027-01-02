@@ -25,9 +25,10 @@ const LINGER_POLL: Duration = Duration::from_millis(20);
 
 /// How long an answer the inbound loop owes a writer is gathered before it is
 /// due. The loop sends a due answer between two messages of a batch, or from a
-/// timer while no frame arrives. A longer wait delays the writer's release of its copy; a shorter
-/// one puts fewer records in each frame, down to one frame per record. It is
-/// far below the writer's first resend backoff and [`FORWARD_CLOSE_LINGER`].
+/// timer while no frame arrives. A longer wait delays the writer's release of
+/// its copy; a shorter one puts fewer records in each frame, down to one frame
+/// per record. It is far below the writer's first resend backoff and
+/// [`FORWARD_CLOSE_LINGER`].
 pub(super) const FORWARD_ACK_LINGER: Duration = Duration::from_millis(5);
 
 /// The ids of one [`Msg::ForwardAck`] toward one writer.

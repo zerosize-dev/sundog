@@ -557,3 +557,82 @@ async fn a_peer_delete_of_a_rotated_record_drops_the_row() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn a_peer_expiry_tombstone_of_an_unreadable_record_is_accepted_while_it_is_retained() {
+    for (label, retained) in [
+        ("drop-peer-expiry-retained", true),
+        ("drop-peer-expiry-lapsed", false),
+    ] {
+        let (build, residency) = distributed();
+        let (shard, dir) = build.open::<String>(label, |shard| shard);
+        let _ = spill_value(&shard, 1, value(1)).await;
+        let held = row(&shard, 1);
+        let version = build.clock.version();
+        // An expiry tombstone's retention runs from the expiry.
+        let lapses_now = shard.now_ms() - shard.tombstone_ttl_ms;
+        let tombstone = WireRecord {
+            key: key_bytes(&1u32),
+            value: None,
+            ver: version,
+            expires_at_ms: Some(lapses_now + u64::from(retained)),
+        };
+        tier(&shard).fail_reads(true);
+
+        let applied = ShardOps::apply_remote_batch_counted(&*shard, vec![tombstone.clone()]).await;
+        tier(&shard).fail_reads(false);
+
+        assert_eq!(
+            (applied.accepted, applied.unreadable),
+            (usize::from(retained), 0),
+            "{label}"
+        );
+        assert_eq!(marked(&residency, 1), retained, "{label}");
+        assert_eq!(
+            shard.engine.tombstone_count(),
+            u64::from(retained),
+            "{label}"
+        );
+        if retained {
+            assert_eq!(row(&shard, 1), None, "{label}");
+            assert_eq!(shard.engine.live_entry_count(), 0, "{label}");
+            assert_eq!(shard.get(&1).await, None, "{label}");
+            assert_eq!(
+                ShardOps::records_for(&*shard, vec![key_bytes(&1u32)]).await,
+                [tombstone],
+                "{label}"
+            );
+        } else {
+            assert_eq!(row(&shard, 1), held, "{label}");
+            assert_eq!(shard.get(&1).await, Some(value(1)), "{label}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[tokio::test]
+async fn a_peer_put_with_a_deadline_over_an_unreadable_counter_is_counted_as_unreadable() {
+    let (build, residency) = distributed();
+    let (shard, dir) = build.open::<PnCounter>("drop-peer-merging-put", |shard| {
+        shard.with_resolver(Arc::new(PnCounterResolver))
+    });
+    let own = PnCounter::local_delta(WriterId::new(NodeId::from(1u64), 0), 5);
+    let _ = spill_value(&shard, 1, own).await;
+    let held = shard.engine.debug_cold_rows(hash(1));
+    assert_eq!(held.len(), 1);
+    let theirs = PnCounter::local_delta(WriterId::new(NodeId::from(2u64), 0), 7);
+    let mut put = peer_put(1, &theirs, build.clock.version());
+    put.expires_at_ms = Some(shard.now_ms() + 60_000);
+    tier(&shard).fail_reads(true);
+
+    let applied = ShardOps::apply_remote_batch_counted(&*shard, vec![put]).await;
+    tier(&shard).fail_reads(false);
+
+    assert_eq!((applied.accepted, applied.unreadable), (0, 1));
+    assert_eq!(shard.engine.debug_cold_rows(hash(1)), held);
+    assert_eq!(held[0].expires_at_ms, None);
+    assert_eq!(shard.get(&1).await.map(|counter| counter.value()), Some(5));
+    assert!(!marked(&residency, 1), "a refused put drops nothing");
+    assert_eq!(shard.engine.live_entry_count(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
