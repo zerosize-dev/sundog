@@ -16,6 +16,7 @@ mod gauge_lifetime;
 mod gc_task;
 mod hand_off;
 mod inbound;
+mod inbound_acks;
 mod invalidation_fold;
 mod membership_view;
 mod merge_seq;

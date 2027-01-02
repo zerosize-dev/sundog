@@ -11,7 +11,9 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::forward_ack::{ack_frame_fits, acknowledge, answers_of};
+use super::forward_ack::{
+    AckBuffer, ack_frame_fits, answers_of, deliver_acks, flush_due, send_ack,
+};
 use super::turns::{TurnBudget, run_fills_turn};
 use super::{InboundActivity, ShardRegistry, ShardRegistryExt, fan_out};
 use crate::net::{InboundMsg, Mesh, OutFrame, batch_forward};
@@ -74,16 +76,59 @@ struct RunContext<'a> {
     self_node: NodeId,
 }
 
+/// What [`inbound_loop`] carries from one run to the next.
+struct RunState {
+    /// The records handled since the loop last yielded.
+    turn: TurnBudget,
+    /// The answers gathered for remote writers.
+    owed: AckBuffer,
+}
+
+/// Gathers this owner's `answers` for records of `cache` into `owed`, and
+/// delivers at once what does not wait ([`AckBuffer::add`]). With no answers
+/// it reads no clock.
+fn gather_acks(
+    ctx: RunContext<'_>,
+    owed: &mut AckBuffer,
+    cache: &SmolStr,
+    shard: &dyn ShardOps,
+    answers: &ForwardAnswers,
+) {
+    if answers.settled.is_empty() && answers.refused.is_empty() {
+        return;
+    }
+    for group in owed.add(cache, ctx.self_node, answers, Instant::now()) {
+        deliver_acks(ctx.mesh, ctx.self_node, cache, shard, group);
+    }
+}
+
+/// Sends every answer gathered in `owed`.
+fn flush_acks(mesh: &Mesh, owed: &mut AckBuffer) {
+    for (cache, group) in owed.take() {
+        send_ack(mesh, &cache, group);
+    }
+}
+
+/// Sends every answer gathered in `owed` once the oldest is due
+/// ([`flush_due`]). With nothing gathered it reads no clock.
+fn flush_acks_if_due(mesh: &Mesh, owed: &mut AckBuffer) {
+    let due = owed.due();
+    if due.is_some() && flush_due(due, Instant::now()) {
+        flush_acks(mesh, owed);
+    }
+}
+
 /// Applies one accumulated run under one `apply_remote_batch` call, or one
 /// `apply_forward_run_settling` call for a run of forwards, its kept and held
-/// records together, whose answers go to the held records' writers
-/// ([`acknowledge`]). `shard_cache`
+/// records together, whose answers for the held records are gathered for
+/// their writers ([`gather_acks`]). `shard_cache`
 /// memoizes the lookup per drained batch, so a cache name costs at most one
 /// lock acquisition.
 async fn apply_pending_run(
     ctx: RunContext<'_>,
     shard_cache: &mut HashMap<SmolStr, Option<Arc<dyn ShardOps>>>,
     run: PendingRun,
+    owed: &mut AckBuffer,
 ) {
     let PendingRun {
         cache,
@@ -97,7 +142,7 @@ async fn apply_pending_run(
     if let Some(shard) = shard {
         if forwarded {
             let answers = shard.apply_forward_run_settling(recs, kept).await;
-            acknowledge(ctx.mesh, ctx.self_node, &cache, shard.as_ref(), &answers);
+            gather_acks(ctx, owed, &cache, shard.as_ref(), &answers);
         } else {
             shard.apply_remote_batch(recs).await;
         }
@@ -106,17 +151,17 @@ async fn apply_pending_run(
     }
 }
 
-/// [`apply_pending_run`], then charges the run's records to `turn`, which
-/// yields to the runtime once the turn is spent.
+/// [`apply_pending_run`], then charges the run's records to `carried.turn`,
+/// which yields to the runtime once the turn is spent.
 async fn apply_run_in_turn(
     ctx: RunContext<'_>,
     shard_cache: &mut HashMap<SmolStr, Option<Arc<dyn ShardOps>>>,
     run: PendingRun,
-    turn: &mut TurnBudget,
+    carried: &mut RunState,
 ) {
     let records = run.records();
-    apply_pending_run(ctx, shard_cache, run).await;
-    turn.spend(records).await;
+    apply_pending_run(ctx, shard_cache, run, &mut carried.owed).await;
+    carried.turn.spend(records).await;
 }
 
 /// Appends `recs` and `kept` to the pending run for `cache`, or applies the
@@ -129,7 +174,7 @@ async fn queue_run(
     cache: SmolStr,
     forwarded: bool,
     (mut recs, mut kept): (Vec<WireRecord>, Vec<WireRecord>),
-    turn: &mut TurnBudget,
+    carried: &mut RunState,
 ) {
     let joins = same_run(
         pending.as_ref().map(|run| (&run.cache, run.forwarded)),
@@ -143,7 +188,7 @@ async fn queue_run(
         }
         _ => {
             if let Some(old) = pending.take() {
-                apply_run_in_turn(ctx, shard_cache, old, turn).await;
+                apply_run_in_turn(ctx, shard_cache, old, carried).await;
             }
             *pending = Some(PendingRun {
                 cache,
@@ -154,7 +199,7 @@ async fn queue_run(
         }
     }
     if let Some(full) = pending.take_if(|run| run_fills_turn(run.records())) {
-        apply_run_in_turn(ctx, shard_cache, full, turn).await;
+        apply_run_in_turn(ctx, shard_cache, full, carried).await;
     }
 }
 
@@ -283,7 +328,13 @@ fn route_forward(
 /// `ForwardBatch` messages into one `apply_forward_run` call, which holds a
 /// record the shard refuses for clock skew instead of dropping it, unless
 /// its writer kept a copy (see [`writer_kept`]). The owner's answers for the
-/// held records go back to their writers ([`acknowledge`]). A `ForwardResend`
+/// held records are gathered per cache and writer ([`AckBuffer`]) and sent as
+/// one `ForwardAck` each once the oldest has waited
+/// [`FORWARD_ACK_LINGER`](super::forward_ack::FORWARD_ACK_LINGER), checked
+/// between the messages of a drained batch, after it, and by a timer while no
+/// frame arrives, or at once for a writer with a full frame's worth, and all of
+/// them when the loop ends; this node's own records are answered to the shard
+/// at once. A `ForwardResend`
 /// joins a forward run with every record held, after the records too stale to
 /// apply ([`ShardOps::fresh_resends`]) are answered as refused. A
 /// `ForwardAck` is the sender's answer for records this node forwarded; one
@@ -297,9 +348,9 @@ fn route_forward(
 /// it holds a turn's records and yields to the runtime once a turn's worth
 /// of records, invalidations and refresh hints is handled (see
 /// [`turns`](super::turns)), so a burst never keeps a worker from other tasks.
-/// On cancel, or once the channel closes, the loop gives the lanes
-/// [`REFORWARD_DRAIN_DEADLINE`] to hand their batches to the mesh before it
-/// returns.
+/// On cancel, or once the channel closes, the loop sends the answers it has
+/// gathered and gives the lanes [`REFORWARD_DRAIN_DEADLINE`] to hand their
+/// batches to the mesh before it returns.
 #[allow(
     clippy::too_many_lines,
     reason = "one match arm per inbound message kind; splitting it up would obscure the dispatch table"
@@ -319,9 +370,21 @@ pub(super) async fn inbound_loop(
         self_node,
     };
     let mut drained: Vec<InboundMsg> = Vec::with_capacity(INBOUND_DRAIN_CAP);
-    let mut turn = TurnBudget::new();
+    let mut carried = RunState {
+        turn: TurnBudget::new(),
+        owed: AckBuffer::default(),
+    };
+    // Polled only while answers are gathered, and reset to their deadline.
+    let linger = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(linger);
     loop {
         drained.clear();
+        let due = carried.owed.due();
+        if let Some(due) = due
+            && linger.deadline() != due
+        {
+            linger.as_mut().reset(due);
+        }
         tokio::select! {
             biased;
             () = cancel.cancelled() => break,
@@ -329,6 +392,10 @@ pub(super) async fn inbound_loop(
                 if received == 0 {
                     break; // channel closed, nothing left to drain
                 }
+            }
+            () = &mut linger, if due.is_some() => {
+                flush_acks(&mesh, &mut carried.owed);
+                continue;
             }
         }
 
@@ -338,6 +405,9 @@ pub(super) async fn inbound_loop(
         let mut shard_cache: HashMap<SmolStr, Option<Arc<dyn ShardOps>>> = HashMap::new();
         let mut pending: Option<PendingRun> = None;
         for InboundMsg { from, msg } in drained.drain(..) {
+            // The timer arm waits for the whole batch, and never runs while
+            // frames keep arriving.
+            flush_acks_if_due(&mesh, &mut carried.owed);
             match msg {
                 Msg::Replicate { cache, rec } => {
                     queue_run(
@@ -347,7 +417,7 @@ pub(super) async fn inbound_loop(
                         cache,
                         false,
                         (vec![rec], Vec::new()),
-                        &mut turn,
+                        &mut carried,
                     )
                     .await;
                 }
@@ -359,7 +429,7 @@ pub(super) async fn inbound_loop(
                         cache,
                         false,
                         (recs, Vec::new()),
-                        &mut turn,
+                        &mut carried,
                     )
                     .await;
                 }
@@ -385,7 +455,7 @@ pub(super) async fn inbound_loop(
                         cache,
                         true,
                         split,
-                        &mut turn,
+                        &mut carried,
                     )
                     .await;
                 }
@@ -403,9 +473,9 @@ pub(super) async fn inbound_loop(
                             refused: stale,
                             ..ForwardAnswers::default()
                         };
-                        acknowledge(&mesh, self_node, &cache, shard.as_ref(), &answers);
+                        gather_acks(ctx, &mut carried.owed, &cache, shard.as_ref(), &answers);
                         // The fresh records are charged with their run.
-                        turn.spend(answers.refused.len()).await;
+                        carried.turn.spend(answers.refused.len()).await;
                     }
                     let frame = ForwardedFrame {
                         from,
@@ -422,7 +492,7 @@ pub(super) async fn inbound_loop(
                         cache,
                         true,
                         split,
-                        &mut turn,
+                        &mut carried,
                     )
                     .await;
                 }
@@ -439,7 +509,7 @@ pub(super) async fn inbound_loop(
                             ids,
                             "forward ack over the batch bound; dropped"
                         );
-                        turn.spend(1).await;
+                        carried.turn.spend(1).await;
                         continue;
                     }
                     if let Some(shard) = burst_shard(&mut shard_cache, &shards, &cache) {
@@ -447,24 +517,24 @@ pub(super) async fn inbound_loop(
                     } else {
                         tracing::trace!(%cache, %from, "forward ack for unknown cache; dropped");
                     }
-                    turn.spend(ids).await;
+                    carried.turn.spend(ids).await;
                 }
                 Msg::Invalidate { cache, key, ver } => {
                     if let Some(run) = pending.take() {
-                        apply_run_in_turn(ctx, &mut shard_cache, run, &mut turn).await;
+                        apply_run_in_turn(ctx, &mut shard_cache, run, &mut carried).await;
                     }
                     if let Some(shard) = burst_shard(&mut shard_cache, &shards, &cache) {
                         shard.invalidate(key, ver).await;
                     } else {
                         tracing::trace!(%cache, %from, "invalidate for unknown cache; dropped");
                     }
-                    turn.spend(1).await;
+                    carried.turn.spend(1).await;
                 }
                 Msg::RefreshHint { cache, key, ver } => {
                     if let Some(shard) = burst_shard(&mut shard_cache, &shards, &cache) {
                         shard.refresh_hint(key, ver).await;
                     }
-                    turn.spend(1).await;
+                    carried.turn.spend(1).await;
                 }
                 // `Hello` and the request/response messages never reach this
                 // channel.
@@ -502,9 +572,11 @@ pub(super) async fn inbound_loop(
             }
         }
         if let Some(run) = pending.take() {
-            apply_run_in_turn(ctx, &mut shard_cache, run, &mut turn).await;
+            apply_run_in_turn(ctx, &mut shard_cache, run, &mut carried).await;
         }
+        flush_acks_if_due(&mesh, &mut carried.owed);
     }
+    flush_acks(&mesh, &mut carried.owed);
     reforwarder.shutdown().await;
 }
 

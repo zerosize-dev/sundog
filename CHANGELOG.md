@@ -43,18 +43,20 @@ All notable changes to this project are documented in this file. Format follows
   `accepted`. A delete is not among them: it drops the entry and is accepted.
 - **Forwarded writes are acknowledged and resent.** A `Mode::Distributed` node
   that writes a key it does not own retains a copy in memory, at most 65,536
-  records and 32 MiB per shard, counting each record's key, value and 128 bytes,
-  until every owner of the part it sent the record to has settled or refused
-  it. It sends an unanswered record again when its ownership view changes, or
-  after a backoff of 2 s doubling to 60 s. A receiver applies a resend only
-  within `tombstone_ttl` less twice `max_clock_skew` of the record's stamp, and
-  a writer with no `max_clock_skew` retains nothing. A write held for clock
-  skew therefore survives the loss of the owners that hold it while its writer
-  is up, within those bounds. The wire gains `Msg::ForwardAck` and
-  `Msg::ForwardResend`; the library gains the `store::ForwardAnswers` type and
-  the `ShardOps` methods `apply_forward_run_settling`, `fresh_resends`,
-  `forward_answered`, `forwards_unacked_in_flight` and `close_forward_ledger`,
-  each with a default.
+  records and 32 MiB per shard, counting each record's key, value and 128
+  bytes, until every owner of the part it sent the record to has settled or
+  refused it. An owner gathers the answers to arriving forwards for about 5 ms
+  into one frame per cache and writer. The writer sends an unanswered record
+  again when its ownership view changes, or after a backoff of 2 s doubling to
+  60 s. A receiver applies a resend only within `tombstone_ttl` less twice
+  `max_clock_skew` of the record's stamp, and a writer with no
+  `max_clock_skew` retains nothing. A write held for clock skew therefore
+  survives the loss of the owners that hold it while its writer is up, within
+  those bounds. The wire gains `Msg::ForwardAck` and `Msg::ForwardResend`; the
+  library gains the `store::ForwardAnswers` type and the `ShardOps` methods
+  `apply_forward_run_settling`, `fresh_resends`, `forward_answered`,
+  `forwards_unacked_in_flight` and `close_forward_ledger`, each with a
+  default.
 - **Metrics for forwarded writes:** `sundog_forward_retained{cache}`,
   `sundog_forward_retained_bytes{cache}`, `sundog_forward_acked_total{cache}`,
   `sundog_forward_resends_total{cache}`,

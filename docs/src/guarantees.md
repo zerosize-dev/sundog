@@ -125,7 +125,12 @@ owner; a resent delete that old is refused as stale. The record leaves the
 writer once every owner of the part it was last sent to has answered. An owner
 says nothing of a record it holds for clock skew until it applies it, and
 nothing of one it drops for a passing cause, such as a full hold, a part it
-does not own or a cache it has not opened or is closing. A newer write of the
+does not own or a cache it has not opened or is closing. An owner gathers the
+answers to arriving forwards and sends one frame per cache and writer once the
+oldest has waited 5 ms and the message in hand is applied, sooner when one
+writer is owed 4,096 records of one cache, and all it has gathered when it
+shuts down. Its answers for records it releases from the skew
+hold leave as it applies them. A newer write of the
 key from the same writer replaces the retained copy when it is a delete, or
 when the resolver orders records by version alone. The writer sends an
 unanswered record again: when its ownership view changes, a second or more
